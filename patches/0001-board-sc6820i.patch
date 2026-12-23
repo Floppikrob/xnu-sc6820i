@@ -1,0 +1,365 @@
+diff -ruN tree/makedefs/MakeInc.def new/makedefs/MakeInc.def
+--- tree/makedefs/MakeInc.def
++++ new/makedefs/MakeInc.def
+@@ -121,7 +121,7 @@
+ export SUPPORTED_I386_MACHINE_CONFIGS := DEFAULT
+ export SUPPORTED_X86_64_MACHINE_CONFIGS := DEFAULT
+ export SUPPORTED_ARM_MACHINE_CONFIGS := S5L8920X S5L8922X S5L8930X ARMPBA8 SUN4I OMAP3530 OMAP335X RASPBERRYPI \
+-					OMAP3430_RX51 ARM_RVEB_V6 S5L8720X S5L8900XRB MSM8960_TOUCHPAD IMX53
++					OMAP3430_RX51 ARM_RVEB_V6 S5L8720X S5L8900XRB MSM8960_TOUCHPAD IMX53 SC6820I
+ export SUPPORTED_ARM64_MACHINE_CONFIGS := DEFAULT VEXPRESS 
+ 
+ #
+@@ -324,6 +324,7 @@
+ ARCH_FLAGS_ARM_RASPBERRYPI	= -arch armv6
+ ARCH_FLAGS_ARM_ARM_RVEB_V6	= -arch armv6
+ ARCH_FLAGS_ARM_IMX53		= -arch armv7
++ARCH_FLAGS_ARM_SC6820I	= -arch armv7
+ 
+ #
+ # Default CFLAGS
+diff -ruN tree/osfmk/arm/PlatformConfigs.h new/osfmk/arm/PlatformConfigs.h
+--- tree/osfmk/arm/PlatformConfigs.h
++++ new/osfmk/arm/PlatformConfigs.h
+@@ -67,6 +67,12 @@
+ #define __ARM_PROCESSOR_CLASS_CORTEX_A8__		1
+ #endif
+ 
++/* ARMv7 Cortex-A5 platforms. */
++
++#ifdef BOARD_CONFIG_SC6820I
++#define __ARM_PROCESSOR_CLASS_CORTEX_A5__		1
++#endif
++
+ /* ARMv6 ARM11JZF-S platforms. */
+ #ifdef BOARD_CONFIG_S5L8900XRB
+ #define __ARM_PROCESSOR_CLASS_11JZFS__			1
+diff -ruN tree/osfmk/arm/arm_init.c new/osfmk/arm/arm_init.c
+--- tree/osfmk/arm/arm_init.c
++++ new/osfmk/arm/arm_init.c
+@@ -149,6 +149,13 @@
+     /*
+      * After this, we'll no longer be using physical mappings created by the bootloader. 
+      */
++#ifdef BOARD_CONFIG_SC6820I
++    {
++        extern void SC6820i_early_stop(void);
++        PE_early_puts("arm_init: calling arm_vm_init\n");
++        SC6820i_early_stop();   /* the one to one framebuffer mapping goes away */
++    }
++#endif
+     arm_vm_init(maxMem, args);
+ 
+     /*
+diff -ruN tree/pexpert/arm/common/pe_bringup.c new/pexpert/arm/common/pe_bringup.c
+--- tree/pexpert/arm/common/pe_bringup.c
++++ new/pexpert/arm/common/pe_bringup.c
+@@ -47,7 +47,12 @@
+ void PE_early_puts(char *s)
+ {
+     while (*s != '\0') {
++#ifdef BOARD_CONFIG_SC6820I
++        extern void SC6820i_early_putc(int c);
++        SC6820i_early_putc(*s);
++#else
+         PE_semihost_write_char(*s);
++#endif
+         s++;
+     }
+     return;
+diff -ruN tree/pexpert/arm/pe_sc6820i.c new/pexpert/arm/pe_sc6820i.c
+--- tree/pexpert/arm/pe_sc6820i.c
++++ new/pexpert/arm/pe_sc6820i.c
+@@ -0,0 +1,236 @@
++/*
++ * Platform Expert for the Spreadtrum SC6820i (Samsung GT-S7262).
++ *
++ * Register use follows hwtest/stage3 and hwtest/stage4, which ran on the phone:
++ * GIC, gptimer1 as the periodic interrupt, a framebuffer prepared by the loader.
++ */
++
++#if defined(BOARD_CONFIG_SC6820I)
++
++#include <mach/mach_types.h>
++
++#include <pexpert/pexpert.h>
++#include <pexpert/arm/protos.h>
++#include <pexpert/arm/boot.h>
++
++#include <machine/machine_routines.h>
++
++#include <vm/pmap.h>
++#include <arm/pmap.h>
++
++#include "pe_sc6820i.h"
++
++#define KPRINTF_PREFIX  "PE_SC6820i: "
++#define REG(a)          (*(volatile uint32_t *)(a))
++
++extern void rtclock_intr(arm_saved_state_t * regs);
++extern void rtc_configure(uint64_t hz);
++extern unsigned char iso_font[];
++void vcputc(__unused int l, __unused int u, int c);
++
++static vm_offset_t gUartBase, gGicBase, gTimerBase;
++
++uint64_t clock_decrementer = 0;
++static volatile boolean_t clock_had_irq = FALSE;
++static boolean_t clock_initialized = FALSE;
++
++/* 26 MHz down-counter extended to 64 bits and reported as microseconds. */
++static uint32_t timebase_last;
++static uint32_t timebase_rem;
++static uint64_t timebase_us;
++
++/*
++ * Early console: draws straight into the loader's framebuffer, which is mapped
++ * one to one until arm_vm_init switches to the kernel's own page tables.
++ */
++static boolean_t early_enabled = TRUE;
++static uint32_t early_x, early_y;
++
++void SC6820i_early_putc(int c)
++{
++    uint32_t x, y;
++
++    if (!early_enabled)
++        return;
++    if (c == '\n' || early_x >= SC6820I_FB_WIDTH / 8) {
++        early_x = 0;
++        early_y = (early_y + 1) % (SC6820I_FB_HEIGHT / 16);
++        if (c == '\n')
++            return;
++    }
++    for (y = 0; y < 16; y++) {
++        volatile uint32_t *p = (volatile uint32_t *)SC6820I_FB_PHYS
++            + (early_y * 16 + y) * SC6820I_FB_WIDTH + early_x * 8;
++        unsigned char bits = iso_font[(c & 0xFF) * 16 + y];
++        for (x = 0; x < 8; x++)
++            p[x] = (bits & (1 << x)) ? 0x00FFFFFF : 0;
++    }
++    early_x++;
++}
++
++void SC6820i_early_stop(void)
++{
++    early_enabled = FALSE;
++}
++
++void SC6820i_putc(char c)
++{
++    int spin = 0x10000;
++
++    if (!gUartBase)
++        return;
++    if (c == '\n')
++        SC6820i_putc('\r');
++    while (((REG(gUartBase + UART_STS1) >> 8) & 0xFF) && --spin)
++        barrier();
++    REG(gUartBase + UART_TXD) = (unsigned char)c;
++}
++
++int SC6820i_getc(void)
++{
++    if (!gUartBase || !(REG(gUartBase + UART_STS1) & 0xFF))
++        return -1;
++    return REG(gUartBase + UART_RXD) & 0xFF;
++}
++
++static void _fb_putc(char c)
++{
++    vcputc(0, 0, c);
++    SC6820i_putc(c);
++}
++
++void SC6820i_uart_init(void)
++{
++    gUartBase = ml_io_map(SC6820I_UART1_PHYS, PAGE_SIZE);
++    gGicBase = ml_io_map(SC6820I_A5MP_PHYS, 2 * PAGE_SIZE);
++    gTimerBase = ml_io_map(SC6820I_GPTIMER_PHYS, PAGE_SIZE);
++}
++
++void SC6820i_interrupt_init(void)
++{
++    vm_offset_t dist = gGicBase + GIC_DIST_OFF, cpu = gGicBase + GIC_CPU_OFF;
++    int i;
++
++    /* The loader leaves the nanokernel's interrupt sources enabled: drop them all. */
++    for (i = 0; i < 3; i++)
++        REG(dist + GICD_ICENABLER + i * 4) = 0xFFFFFFFF;
++
++    REG(dist + GICD_IPRIORITYR + (IRQ_GPTIMER1 & ~3)) = 0x80808080;
++    REG(dist + GICD_ITARGETSR + (IRQ_GPTIMER1 & ~3)) = 0x01010101;
++    REG(dist + GICD_CTLR) |= 1;
++    REG(cpu + GICC_PMR) = 0xF0;
++    REG(cpu + GICC_CTLR) |= 1;
++    REG(dist + GICD_ISENABLER + (IRQ_GPTIMER1 / 32) * 4) = 1 << (IRQ_GPTIMER1 % 32);
++    kprintf(KPRINTF_PREFIX "GIC ready, type 0x%08x\n", REG(dist + GICD_TYPER));
++}
++
++void SC6820i_timer_enabled(int enable)
++{
++    REG(TIMER_CTL(1)) = enable ? (TIMER_RUN | TIMER_PERIODIC) : TIMER_PERIODIC;
++}
++
++uint64_t SC6820i_timer_value(void)
++{
++    return REG(TIMER_VALUE(1));
++}
++
++uint64_t SC6820i_get_timebase(void)
++{
++    uint32_t now, delta;
++    uint64_t result;
++    boolean_t istate;
++
++    if (!clock_initialized)
++        return 0;
++
++    istate = ml_set_interrupts_enabled(FALSE);
++    now = ~REG(TIMER_VALUE(2));
++    delta = now - timebase_last;            /* wraps every 165 s, read at least 200 times a second */
++    timebase_last = now;
++    timebase_us += delta / SOURCE_MHZ;
++    timebase_rem += delta % SOURCE_MHZ;
++    if (timebase_rem >= SOURCE_MHZ) {
++        timebase_rem -= SOURCE_MHZ;
++        timebase_us++;
++    }
++    result = timebase_us;
++    ml_set_interrupts_enabled(istate);
++    return result;
++}
++
++void SC6820i_timebase_init(void)
++{
++    int spin = 0x4000000;
++
++    /* A 1 MHz timebase: mach_absolute_time multiplies by 10^9 in 64 bits. */
++    gPEClockFrequencyInfo.timebase_frequency_hz = 1000000;
++    clock_decrementer = 1000000 / TICKS_PER_SECOND;
++    rtc_configure(1000000);
++
++    /* gptimer2: free-running time source without an interrupt. */
++    REG(TIMER_INT(2)) = 0;
++    REG(TIMER_CTL(2)) = TIMER_PERIODIC;
++    REG(TIMER_LOAD(2)) = 0xFFFFFFFF;
++    REG(TIMER_CTL(2)) = TIMER_RUN | TIMER_PERIODIC;
++    timebase_last = ~REG(TIMER_VALUE(2));
++    clock_initialized = TRUE;
++
++    /* gptimer1: 32768 Hz periodic interrupt. */
++    SC6820i_timer_enabled(FALSE);
++    REG(TIMER_LOAD(1)) = 32768 / TICKS_PER_SECOND;
++    REG(TIMER_INT(1)) = TIMER_INT_CLEAR | TIMER_INT_ENABLE;
++    SC6820i_timer_enabled(TRUE);
++
++    ml_set_interrupts_enabled(TRUE);
++    while (!clock_had_irq && --spin)
++        barrier();
++    kprintf(KPRINTF_PREFIX "timer interrupt %s\n", clock_had_irq ? "ok" : "NOT RECEIVED");
++}
++
++void SC6820i_handle_interrupt(void *context)
++{
++    vm_offset_t cpu = gGicBase + GIC_CPU_OFF;
++    uint32_t ack = REG(cpu + GICC_IAR), id = ack & 0x3FF;
++
++    if (id >= 1020)                         /* spurious */
++        return;
++    if (id == IRQ_GPTIMER1) {
++        REG(TIMER_INT(1)) |= TIMER_INT_CLEAR;
++        clock_had_irq = TRUE;
++        (void) SC6820i_get_timebase();
++        rtclock_intr((arm_saved_state_t *) context);
++    } else {
++        REG(gGicBase + GIC_DIST_OFF + GICD_ICENABLER + (id / 32) * 4) = 1 << (id % 32);
++        kprintf(KPRINTF_PREFIX "unexpected interrupt %u disabled\n", id);
++    }
++    REG(cpu + GICC_EOIR) = ack;
++}
++
++void SC6820i_framebuffer_init(void)
++{
++    PE_state.video.v_baseAddr = SC6820I_FB_PHYS;
++    PE_state.video.v_rowBytes = SC6820I_FB_WIDTH * 4;
++    PE_state.video.v_width = SC6820I_FB_WIDTH;
++    PE_state.video.v_height = SC6820I_FB_HEIGHT;
++    PE_state.video.v_depth = 32;
++    initialize_screen((void *) &PE_state.video, kPETextMode);
++}
++
++void PE_init_SocSupport_stub(void)
++{
++    gPESocDispatch.uart_getc = SC6820i_getc;
++    gPESocDispatch.uart_putc = _fb_putc;
++    gPESocDispatch.uart_init = SC6820i_uart_init;
++    gPESocDispatch.interrupt_init = SC6820i_interrupt_init;
++    gPESocDispatch.timebase_init = SC6820i_timebase_init;
++    gPESocDispatch.get_timebase = SC6820i_get_timebase;
++    gPESocDispatch.handle_interrupt = SC6820i_handle_interrupt;
++    gPESocDispatch.timer_value = SC6820i_timer_value;
++    gPESocDispatch.timer_enabled = SC6820i_timer_enabled;
++    gPESocDispatch.framebuffer_init = SC6820i_framebuffer_init;
++
++    SC6820i_uart_init();
++    SC6820i_framebuffer_init();
++}
++
++#endif /* BOARD_CONFIG_SC6820I */
+diff -ruN tree/pexpert/arm/pe_sc6820i.h new/pexpert/arm/pe_sc6820i.h
+--- tree/pexpert/arm/pe_sc6820i.h
++++ new/pexpert/arm/pe_sc6820i.h
+@@ -0,0 +1,44 @@
++#ifndef _PEXPERT_ARM_SC6820I_H_
++#define _PEXPERT_ARM_SC6820I_H_
++
++#define SC6820I_UART1_PHYS      0x44000000
++#define SC6820I_A5MP_PHYS       0x10400000
++#define SC6820I_GPTIMER_PHYS    0x41000000
++
++/* Must match the loader; the 2 MB from here up stay outside the kernel's memory. */
++#define SC6820I_FB_PHYS         0x9F000000
++#define SC6820I_FB_WIDTH        480
++#define SC6820I_FB_HEIGHT       800
++
++#define UART_TXD                0x00
++#define UART_RXD                0x04
++#define UART_STS1               0x0C    /* bits 15:8 TX FIFO count, 7:0 RX FIFO count */
++
++#define GIC_CPU_OFF             0x0100
++#define GIC_DIST_OFF            0x1000
++#define GICC_CTLR               0x00
++#define GICC_PMR                0x04
++#define GICC_IAR                0x0C
++#define GICC_EOIR               0x10
++#define GICD_CTLR               0x000
++#define GICD_TYPER              0x004
++#define GICD_ISENABLER          0x100
++#define GICD_ICENABLER          0x180
++#define GICD_IPRIORITYR         0x400
++#define GICD_ITARGETSR          0x800
++
++/* gptimer0 belongs to the modem side. */
++#define IRQ_GPTIMER1            39
++#define TIMER_LOAD(n)           (gTimerBase + 0x20 * (n) + 0x0)
++#define TIMER_VALUE(n)          (gTimerBase + 0x20 * (n) + 0x4)
++#define TIMER_CTL(n)            (gTimerBase + 0x20 * (n) + 0x8)
++#define TIMER_INT(n)            (gTimerBase + 0x20 * (n) + 0xC)
++#define TIMER_PERIODIC          (1 << 6)
++#define TIMER_RUN               (1 << 7)
++#define TIMER_INT_ENABLE        (1 << 0)
++#define TIMER_INT_CLEAR         (1 << 3)
++
++#define TICKS_PER_SECOND        200
++#define SOURCE_MHZ              26      /* value the vendor kernel assumes for gptimer2 */
++
++#endif
+diff -ruN tree/pexpert/conf/files.arm new/pexpert/conf/files.arm
+--- tree/pexpert/conf/files.arm
++++ new/pexpert/conf/files.arm
+@@ -19,3 +19,4 @@
+ pexpert/arm/pe_s5l8930x.c		standard
+ pexpert/arm/pe_apq8060.c		standard
+ pexpert/arm/pe_imx53.c			standard
++pexpert/arm/pe_sc6820i.c		standard
