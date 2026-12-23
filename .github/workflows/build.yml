@@ -1,0 +1,48 @@
+name: build-xnu
+on:
+  workflow_dispatch:
+    inputs:
+      board:
+        description: machine configuration
+        default: armpba8
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      XNU_COMMIT: 707bfdc4e9a46e3612e53994fffc64542d3f7e72
+      BOARD: ${{ inputs.board }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tool versions
+        run: |
+          xcodebuild -version; clang --version | head -2; make --version | head -1
+          for t in mig unifdef nmedit libtool lipo; do printf '%s: ' "$t"; xcrun -sdk iphoneos -find "$t" || true; done
+          xcrun -sdk iphoneos --show-sdk-path
+          echo 'int f(int x){return x+1;}' > t.c
+          clang -arch armv7 -mthumb -c t.c -o t.o && file t.o || echo "armv7 compile FAILED"
+      - name: Fetch source
+        run: |
+          curl -sSfL "https://codeload.github.com/darwin-on-arm/xnu/tar.gz/$XNU_COMMIT" | tar xz
+          mv "xnu-$XNU_COMMIT" xnu-src
+          cd xnu-src
+          for p in ../patches/*.patch; do [ -e "$p" ] || continue; echo "== $p"; patch -p1 < "$p"; done
+      - name: Build
+        run: |
+          cd xnu-src
+          set -o pipefail
+          make -k SDKROOT=iphoneos NO_DTRACE_SYMS=YES TAR=/usr/bin/tar TARGET_CONFIGS="release arm $BOARD" 2>&1 | tee ../build.log | tail -40
+      - name: Error summary
+        if: always()
+        run: |
+          grep -E 'error:|Error [0-9]|No such file|not found|Undefined symbols' build.log | sort | uniq -c | sort -rn | head -60 || true
+          find xnu-src/BUILD -name 'mach_kernel*' -exec ls -l {} \; || true
+          echo "objects: $(find xnu-src/BUILD -name '*.o' | wc -l)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: build.log
+          retention-days: 7
