@@ -3385,7 +3385,7 @@
  extern unsigned char iso_font[];
  
 -static vm_offset_t gUartBase, gGicBase, gTimerBase, gAdiBase;
-+static vm_offset_t gIramBase;
++static vm_offset_t gIramBase, gAhbBase;
 +static vm_offset_t gUartBase, gGicBase, gTimerBase, gAdiBase, gDispcBase;
  
  /*
@@ -3468,16 +3468,17 @@
      if (c == '\t')
          c = ' ';
      if (c == '\n' || early_x >= SC6820I_FB_WIDTH / 8) {
-@@ -125,6 +194,8 @@
+@@ -125,6 +194,9 @@
      gGicBase = ml_io_map(SC6820I_A5MP_PHYS, 2 * PAGE_SIZE);
      gTimerBase = ml_io_map(SC6820I_GPTIMER_PHYS, PAGE_SIZE);
      gAdiBase = ml_io_map(SC6820I_ADI_PHYS, PAGE_SIZE);
 +    gIramBase = ml_io_map(0x7000, PAGE_SIZE);
++    gAhbBase = ml_io_map(0x20900000, PAGE_SIZE);
 +    gDispcBase = ml_io_map(SC6820I_DISPC_PHYS, PAGE_SIZE);
  }
  
  void SC6820i_interrupt_init(void)
-@@ -236,6 +307,7 @@
+@@ -236,6 +308,7 @@
          else
              REG(TIMER_INT(1)) |= TIMER_INT_CLEAR;
          clock_had_irq = TRUE;
@@ -3485,7 +3486,7 @@
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
-@@ -267,6 +339,41 @@
+@@ -267,6 +340,44 @@
      return value & 0xFFFF;
  }
  
@@ -3505,6 +3506,8 @@
 +static void boot_cells(int set)
 +{
 +    if (set) {
++        REG(gAhbBase + 0x218) |= 1;         /* AHB_REMAP: without it this memory is not there */
++        __asm__ volatile("dsb");
 +        REG(gIramBase + 0xF70) = 0x12345678;
 +        REG(gIramBase + 0xF74) = gRecovery ? 0x12345674 : 0x12345670;
 +        __asm__ volatile("dsb");
@@ -3519,6 +3522,7 @@
 +    if (gQemu)
 +        return;
 +    boot_cells(set);
++    SC6820i_log("cells: remap %x", REG(gAhbBase + 0x218));
 +    for (i = 0xF60; i < 0xF90; i += 16)
 +        SC6820i_log("cells %s %x: %x %x %x %x", set ? "after" : "before", 0x7000 + i, REG(gIramBase + i),
 +                    REG(gIramBase + i + 4), REG(gIramBase + i + 8), REG(gIramBase + i + 12));
@@ -3527,7 +3531,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +386,9 @@
+@@ -279,6 +390,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -3537,7 +3541,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +404,109 @@
+@@ -294,6 +408,109 @@
      return 0;
  }
  
