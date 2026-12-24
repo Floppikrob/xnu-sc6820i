@@ -39,9 +39,19 @@ jobs:
       - name: Test the graphics
         run: clang -Wall -Wno-unused-function -fsanitize=address,undefined -g -O1 uitest/test.c -o uitest.out && ./uitest.out && python3 uitest/png.py
       - name: The driver's interface is the same on both sides
-        run: cmp rootfs/sc6820i_ui.h xnu-src/bsd/dev/sc6820i_ui.h
+        run: cmp rootfs/sc6820i_ui.h xnu-src/bsd/dev/sc6820i_ui.h && cmp ext4test/sc6820i_ext4.h xnu-src/bsd/dev/sc6820i_ext4.h
       - name: RAM disk
         run: bash rootfs/build.sh "$PWD/rootfs.img"
+      - name: The volume builder makes volumes that Apple's tools accept
+        run: |
+          python3 tools/mkhfs.py testroot ios.img
+          mkdir -p many/deep/er && for i in $(seq 1 3000); do echo "file $i" > "many/File-$i.txt"; done; ln -s many/File-1.txt many/link; cp -r testroot many/deep/er/
+          python3 tools/mkhfs.py many many.img
+          for v in ios many; do
+            D=$(hdiutil attach -nomount -readonly -imagekey diskimage-class=CRawDiskImage $v.img | awk '{print $1}' | head -1)
+            /sbin/fsck_hfs -fn "$D"; mkdir -p mnt; sudo mount -t hfs -r "$D" mnt; ls mnt | head
+            [ $v = ios ] && S=testroot || S=many; diff -r --no-dereference "$S" mnt -x .fseventsd; echo "$v: contents equal"; sudo umount mnt; hdiutil detach -quiet "$D"
+          done
       - name: Build
         run: bash build.sh xnu-src "$BOARD"
       - name: Error summary
@@ -57,6 +67,7 @@ jobs:
           path: |
             build.log
             rootfs.img
+            ios.img
             uitest/*.png
             xnu-src/BUILD/obj/*/mach_kernel*
             xnu-src/BUILD/obj/*/osfmk/RELEASE/assym.s

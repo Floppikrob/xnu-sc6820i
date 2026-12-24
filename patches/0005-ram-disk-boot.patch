@@ -10,11 +10,69 @@
  
  bsd/dev/unix_startup.c			standard
  
+--- base4/bsd/dev/arm/unix_signals.c
++++ work/bsd/dev/arm/unix_signals.c
+@@ -174,6 +174,7 @@
+     /*
+      * Build the signal context to be used by sigreturn.
+      */
++    bzero(&uctx32, sizeof(uctx32));
+     uctx32.uc_onstack = oonstack;
+     uctx32.uc_sigmask = mask;
+     uctx32.uc_stack.ss_sp = ua_sp;
+@@ -278,15 +279,12 @@
+     tstate32->r[3] = ua_sip;
+     tstate32->sp = ua_sp;
+ 
+-    if (trampact & 0x01) {
+-        tstate32->lr = trampact;
+-        tstate32->cpsr = 0x10;      /* User mode */
+-    } else {
+-        trampact &= ~0x01;
+-        tstate32->lr = trampact;
+-        tstate32->cpsr = 0x10;      /* User mode */
++    /* Enter the trampoline: bit 0 of its address selects Thumb. */
++    tstate32->cpsr = 0x10;          /* User mode */
++    if (trampact & 0x01)
+         tstate32->cpsr |= (1 << 5); /* T-bit */
+-    }
++    tstate32->pc = trampact & ~0x01;
++    tstate32->lr = 0;
+ 
+     /*
+      * Call the trampoline.
+--- base4/bsd/dev/arm/unix_syscalls.c
++++ work/bsd/dev/arm/unix_syscalls.c
+@@ -203,7 +203,9 @@
+         state->cpsr |= (1 << 29);  /* C-bit IIRC, turn this into a Define */
+ 
+     if (error == ERESTART) {
+-        panic("unix_syscall: restarting syscall\n");
++        /* Run the svc instruction again; the registers are still the caller's. */
++        state->cpsr &= ~(1 << 29);
++        state->pc -= (state->cpsr & (1 << 5)) ? 2 : 4;
+     } else if(error != EJUSTRETURN) {
+         if(error) {
+             state->r[0] = error;
+@@ -283,9 +285,12 @@
+     AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+ 
+     if (error == ERESTART) {
+-        panic("unix_syscall: restarting syscall\n");
++        /* Run the svc instruction again; the registers are still the caller's. */
++        state->cpsr &= ~(1 << 29);
++        state->pc -= (state->cpsr & (1 << 5)) ? 2 : 4;
+     } else if(error != EJUSTRETURN) {
+         if(error) {
++            state->cpsr |= (1 << 29);   /* carry: r0 is an errno */
+             state->r[0] = error;
+         } else { /* Not error. */
+             switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,426 @@
 +/*
-+ * /dev/emmc0 and /dev/emmc0pN for the SC6820i. READ ONLY: opening for writing
++ * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. READ ONLY: opening for writing
 + * and every write request fail, and the core below has no command that writes.
 + *
 + * Polled, no DMA and no interrupt, so nothing else has to work first.
@@ -39,7 +97,10 @@
 +#define EMMC_PHYS       0x20F00000
 +#define AHB_PHYS        0x20900000
 +#define AHB_CTL0_EMMC   (1u << 23)
-+#define MAX_PARTS       32
++#define MAX_PARTS       33
++#define IOS_PART        32          /* /dev/ios0: the file ios.img in the top folder of userdata */
++#define SIM_DISK_PHYS   0x81600000  /* the simulator keeps a userdata volume in memory */
++#define SIM_DISK_BYTES  0x1800000
 +
 +extern uint64_t SC6820i_get_timebase(void);
 +void SC6820i_disk_init(void);
@@ -56,6 +117,14 @@
 +static lck_mtx_t *disk_lock;
 +static int disk_bmajor = -1, disk_cmajor = -1;
 +static uint32_t disk_sim;
++static vm_offset_t sim_disk;
++static int userdata_part;
++
++static const void *ext4_sector(uint32_t sector);
++#include "sc6820i_ext4.h"
++#define IOS_RUNS 512
++static struct ext4_run ios_run[IOS_RUNS];
++static int ios_runs;
 +
 +/* The simulator has no such controller: make up a partition table and numbered sectors. */
 +static void sim_read(uint32_t sector, uint32_t blocks, uint32_t *to)
@@ -72,6 +141,13 @@
 +            to[0] = 1; to[8] = 4096; to[10] = 8191;
 +            for (i = 0; i < 7; i++)
 +                ((unsigned char *) to)[56 + i * 2] = name[i];
++        } else if (sector == 4) {
++            to[96] = 1; to[104] = 8192; to[106] = 8191 + SIM_DISK_BYTES / 512;      /* partition 12 */
++            for (i = 0; i < 8; i++)
++                ((unsigned char *) to)[384 + 56 + i * 2] = "userdata"[i];
++        } else if (sector >= 8192 && sector < 8192 + SIM_DISK_BYTES / 512) {
++            for (i = 0; i < 128; i++)
++                to[i] = ((volatile uint32_t *)(sim_disk + (sector - 8192) * 512))[i];
 +        } else {
 +            for (i = 0; i < 128; i++)
 +                to[i] = sector;
@@ -93,6 +169,43 @@
 +        return -1;
 +    }
 +    return 0;
++}
++
++/* Keeps the last few sectors: the ext4 search reads small pieces. Called with disk_lock held. */
++static const void *ext4_sector(uint32_t sector)
++{
++    static uint32_t first, valid;
++
++    if (!valid || sector < first || sector >= first + 8) {
++        valid = 0;
++        first = sector & ~7u;
++        if (disk_read(first, 8))
++            return NULL;
++        valid = 1;
++    }
++    return bounce + (sector - first) * 128;
++}
++
++/* Turns a sector of a partition into one of the disk, and shortens *n to what lies together there. */
++static uint32_t disk_place(int m, uint32_t sector, uint32_t *n)
++{
++    int a = 0, b = ios_runs - 1;
++    uint32_t in;
++
++    if (m != IOS_PART)
++        return part[m].start + sector;
++    while (a < b) {                     /* the last run that starts at or before the sector */
++        int c = (a + b + 1) / 2;
++
++        if (ios_run[c].file <= sector)
++            a = c;
++        else
++            b = c - 1;
++    }
++    in = sector - ios_run[a].file;
++    if (*n > ios_run[a].count - in)
++        *n = ios_run[a].count - in;
++    return ios_run[a].disk + in;
 +}
 +
 +static int disk_open(dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
@@ -123,12 +236,16 @@
 +    if (offset > size || left > size - offset)
 +        return EINVAL;
 +    while (left && !error) {
-+        uint32_t skip = (uint32_t) offset & 511, n = sizeof(bounce) - skip;
++        uint32_t skip = (uint32_t) offset & 511, n = sizeof(bounce) - skip, sectors, at;
 +
 +        if (n > left)
 +            n = left;
++        sectors = (skip + n + 511) >> 9;
++        at = disk_place(m, (uint32_t)(offset >> 9), &sectors);
++        if (n > sectors * 512 - skip)
++            n = sectors * 512 - skip;
 +        lck_mtx_lock(disk_lock);
-+        if (disk_read(part[m].start + (uint32_t)(offset >> 9), (skip + n + 511) >> 9))
++        if (disk_read(at, sectors))
 +            error = EIO;
 +        else if (uio)
 +            error = uiomove((caddr_t) bounce + skip, n, uio);
@@ -249,7 +366,9 @@
 +    part[m].start = start;
 +    part[m].count = count;
 +    part[m].blksize = 512;
-+    if (m)
++    if (m == IOS_PART)
++        snprintf(name, sizeof(name), "ios0");
++    else if (m)
 +        snprintf(name, sizeof(name), "emmc0p%d", m);
 +    else
 +        snprintf(name, sizeof(name), "emmc0");
@@ -270,8 +389,8 @@
 +    }
 +    first = bounce[18];
 +    count = bounce[20];
-+    if (count > MAX_PARTS - 1)
-+        count = MAX_PARTS - 1;
++    if (count > IOS_PART - 1)
++        count = IOS_PART - 1;
 +    if (disk_read(first, 8))
 +        return;
 +    bcopy(bounce, entries, sizeof(entries));
@@ -289,7 +408,33 @@
 +        }
 +        label[36] = 0;
 +        disk_add(i + 1, from, to - from + 1, label);
++        if (!strncmp(label, "userdata", sizeof(label)))
++            userdata_part = i + 1;
 +    }
++}
++
++/* Looks for ios.img; it must hold an HFS+ or HFSX volume. */
++static void disk_find_ios(void)
++{
++    uint32_t sectors, n = 1;
++    const unsigned char *h;
++
++    if (!userdata_part)
++        return;
++    ios_runs = ext4_find(part[userdata_part].start, part[userdata_part].count, "ios.img", ios_run, IOS_RUNS, &sectors);
++    if (ios_runs <= 0) {
++        printf("ios0: %s\n", ext4.why);
++        return;
++    }
++    if (disk_read(disk_place(IOS_PART, 2, &n), 1))
++        return;
++    h = (const unsigned char *) bounce;
++    if (h[0] != 'H' || (h[1] != 'X' && h[1] != '+')) {
++        printf("ios0: ios.img does not hold an HFS volume\n");
++        return;
++    }
++    printf("ios0: ios.img in %d pieces\n", ios_runs);
++    disk_add(IOS_PART, ios_run[0].disk, sectors, "iOS");
 +}
 +
 +void SC6820i_disk_init(void)
@@ -305,6 +450,7 @@
 +    disk_lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
 +    if (PE_parse_boot_argn("qemu", &disk_sim, sizeof(disk_sim)) && disk_sim) {
 +        emmc.sectors = 1 << 20;
++        sim_disk = ml_io_map(SIM_DISK_PHYS, SIM_DISK_BYTES);
 +    } else {
 +        disk_sim = 0;
 +        ahb = ml_io_map(AHB_PHYS, PAGE_SIZE);
@@ -327,19 +473,24 @@
 +    lck_mtx_lock(disk_lock);
 +    disk_add(0, 0, emmc.sectors, "read only");
 +    disk_partitions();
++    disk_find_ios();
 +    lck_mtx_unlock(disk_lock);
 +}
 +
-+/* "emmc0p8" for the rd= boot argument. */
++/* "emmc0p8" or "ios0" for the rd= boot argument. */
 +int SC6820i_disk_lookup(const char *name, dev_t *dev)
 +{
 +    int m = 0;
 +
++    if (!strncmp(name, "ios0", 5) && part[IOS_PART].count) {
++        *dev = makedev(disk_bmajor, IOS_PART);
++        return 1;
++    }
 +    if (strncmp(name, "emmc0p", 6))
 +        return 0;
 +    for (name += 6; *name >= '0' && *name <= '9'; name++)
 +        m = m * 10 + *name - '0';
-+    if (*name || m <= 0 || m >= MAX_PARTS || !part[m].count)
++    if (*name || m <= 0 || m >= IOS_PART || !part[m].count)
 +        return 0;
 +    *dev = makedev(disk_bmajor, m);
 +    return 1;
@@ -577,6 +728,195 @@
 +        return 10;
 +    emmc.ready = 1;
 +    return 0;
++}
+--- base4/bsd/dev/sc6820i_ext4.h
++++ work/bsd/dev/sc6820i_ext4.h
+@@ -0,0 +1,186 @@
++/*
++ * Finds one file in the top folder of an ext4 volume and lists where its data
++ * lies on the disk. Only reads. The includer provides:
++ *   const void *ext4_sector(uint32_t sector);   one 512-byte sector of the disk, or NULL
++ */
++struct ext4_run { uint32_t file, disk, count; };        /* all in sectors of 512 bytes */
++
++static struct {
++    uint32_t start, count;          /* the volume, in sectors */
++    uint32_t spb;                   /* sectors in a block */
++    uint32_t inodes_per_group, inode_size, first_data, groups;
++    struct ext4_run *run;
++    int runs, max;
++    uint32_t next;                  /* the next file sector expected */
++    const char *why;
++} ext4;
++
++#define EXT4_FAIL(text) do { ext4.why = (text); return -1; } while (0)
++
++static uint32_t ext4_16(const uint8_t *p) { return p[0] | (uint32_t) p[1] << 8; }
++static uint32_t ext4_32(const uint8_t *p) { return ext4_16(p) | ext4_16(p + 2) << 16; }
++
++/* Copies bytes that start `skip` bytes into a block. */
++static int ext4_get(uint32_t block, uint32_t skip, uint8_t *to, uint32_t n)
++{
++    while (n) {
++        uint32_t s = skip / 512, o = skip % 512, k = 512 - o;
++        const uint8_t *from;
++
++        if (block >= ext4.count / ext4.spb || s >= ext4.spb)
++            EXT4_FAIL("a block number is outside the volume");
++        if (!(from = ext4_sector(ext4.start + block * ext4.spb + s)))
++            EXT4_FAIL("read error");
++        if (k > n)
++            k = n;
++        for (n -= k, skip += k; k; k--)
++            *to++ = from[o++];
++    }
++    return 0;
++}
++
++static int ext4_inode(uint32_t ino, uint8_t *to)
++{
++    uint32_t group, index, table;
++    uint8_t d[4];
++
++    if (!ino || (group = (ino - 1) / ext4.inodes_per_group) >= ext4.groups)
++        EXT4_FAIL("bad inode number");
++    index = (ino - 1) % ext4.inodes_per_group * ext4.inode_size;
++    if (ext4_get(ext4.first_data + 1 + group * 32 / (ext4.spb * 512), group * 32 % (ext4.spb * 512) + 8, d, 4))
++        return -1;
++    table = ext4_32(d);
++    return ext4_get(table + index / (ext4.spb * 512), index % (ext4.spb * 512), to, 128);
++}
++
++/* One node of the extent tree: 12-byte header, then 12-byte entries. block 0: the node inside the inode. */
++static int ext4_extents(const uint8_t *inode, uint32_t block, int depth)
++{
++    uint8_t h[12], e[12];
++    uint32_t i, n;
++
++    if (inode)
++        for (i = 0; i < 12; i++)
++            h[i] = inode[40 + i];
++    else if (ext4_get(block, 0, h, 12))
++        return -1;
++    n = ext4_16(h + 2);
++    if (ext4_16(h) != 0xF30A || n > ext4_16(h + 4) || n > (inode ? 4 : (ext4.spb * 512 - 12) / 12))
++        EXT4_FAIL("damaged extent tree");
++    if (depth < 0)
++        depth = (int) ext4_16(h + 6);
++    if (depth > 5 || ext4_16(h + 6) != (uint32_t) depth)
++        EXT4_FAIL("damaged extent tree depth");
++    for (i = 0; i < n; i++) {
++        uint32_t k;
++
++        if (inode)
++            for (k = 0; k < 12; k++)
++                e[k] = inode[52 + i * 12 + k];
++        else if (ext4_get(block, 12 + i * 12, e, 12))
++            return -1;
++        if (depth) {
++            if (ext4_16(e + 8) || ext4_extents(0, ext4_32(e + 4), depth - 1))
++                return -1;
++        } else {
++            uint32_t file = ext4_32(e), len = ext4_16(e + 4), disk = ext4_32(e + 8), blocks = ext4.count / ext4.spb;
++            struct ext4_run *r = &ext4.run[ext4.runs - 1];
++
++            if (!len || len > 32768 || ext4_16(e + 6))
++                EXT4_FAIL("the file has reserved, unwritten space");
++            if (disk >= blocks || len > blocks - disk)
++                EXT4_FAIL("an extent is outside the volume");
++            if (file * ext4.spb != ext4.next)
++                EXT4_FAIL("the file has holes");
++            disk = ext4.start + disk * ext4.spb;
++            len *= ext4.spb;
++            if (ext4.runs && r->disk + r->count == disk)
++                r->count += len;
++            else {
++                if (ext4.runs == ext4.max)
++                    EXT4_FAIL("the file is in too many pieces");
++                r[1].file = ext4.next;
++                r[1].disk = disk;
++                r[1].count = len;
++                ext4.runs++;
++            }
++            ext4.next += len;
++        }
++    }
++    return 0;
++}
++
++/* Returns the number of runs, or -1 with the reason in ext4.why. *sectors: the file's size, whole sectors only. */
++static int ext4_find(uint32_t start, uint32_t count, const char *name, struct ext4_run *run, int max, uint32_t *sectors)
++{
++    uint8_t s[128], inode[128], d[8], c[1];
++    uint32_t i, bs, len = 0, ino = 0;
++    int dirs;
++
++    ext4.start = start; ext4.count = count; ext4.spb = 2; ext4.run = run; ext4.max = max;
++    ext4.why = "";
++    if (count < 64 || ext4_get(1, 0, s, 128))
++        EXT4_FAIL("read error");
++    if (ext4_16(s + 56) != 0xEF53)
++        EXT4_FAIL("not ext4");
++    if (ext4_32(s + 24) > 2 || (ext4_32(s + 96) & ~0x246u) || !(ext4_32(s + 96) & 0x40))
++        EXT4_FAIL("ext4 features that are not supported");     /* allowed: types, recover, extents, flex_bg */
++    bs = 1024u << ext4_32(s + 24);
++    ext4.spb = bs / 512;
++    ext4.first_data = ext4_32(s + 20);
++    ext4.inodes_per_group = ext4_32(s + 40);
++    ext4.inode_size = ext4_16(s + 88);
++    if (!ext4.inodes_per_group || ext4.inode_size < 128 || ext4.inode_size > bs || (ext4.inode_size & (ext4.inode_size - 1)))
++        EXT4_FAIL("damaged superblock");
++    ext4.groups = ext4_32(s) / ext4.inodes_per_group;
++    while (name[len])
++        len++;
++
++    /* The top folder is inode 2: use the caller's runs for it first. */
++    ext4.runs = 0; ext4.next = 0;
++    if (ext4_inode(2, inode))
++        return -1;
++    if (!(ext4_32(inode + 32) & 0x80000))
++        EXT4_FAIL("the top folder has no extents");
++    if (ext4_extents(inode, 0, -1))
++        return -1;
++    dirs = ext4.runs;
++    for (i = 0; i < (uint32_t) dirs && !ino; i++) {
++        uint32_t b = (run[i].disk - start) / ext4.spb, left = run[i].count / ext4.spb;
++
++        for (; left && !ino; left--, b++) {
++            uint32_t o = 0, rec, k;
++
++            while (o + 8 <= bs) {
++                if (ext4_get(b, o, d, 8))
++                    return -1;
++                rec = ext4_16(d + 4);
++                if (rec < 8 || (rec & 3) || rec > bs - o)
++                    EXT4_FAIL("damaged folder");
++                if (ext4_32(d) && d[6] == len && len + 8 <= rec) {
++                    for (k = 0; k < len; k++)
++                        if (ext4_get(b, o + 8 + k, c, 1) || c[0] != (uint8_t) name[k])
++                            break;
++                    if (k == len) {
++                        ino = ext4_32(d);
++                        break;
++                    }
++                }
++                o += rec;
++            }
++        }
++    }
++    if (!ino)
++        EXT4_FAIL("no such file");
++    ext4.runs = 0; ext4.next = 0;
++    if (ext4_inode(ino, inode))
++        return -1;
++    if ((ext4_16(inode) & 0xF000) != 0x8000 || !(ext4_32(inode + 32) & 0x80000) || ext4_32(inode + 108) > 1)
++        EXT4_FAIL("not a plain file");
++    if (ext4_extents(inode, 0, -1))
++        return -1;
++    *sectors = ext4_32(inode + 4) / 512 + ext4_32(inode + 108) * (1u << 23);
++    if (!*sectors || *sectors > ext4.next)
++        EXT4_FAIL("the file is not completely written");
++    return ext4.runs;
 +}
 --- base4/bsd/dev/sc6820i_fb.c
 +++ work/bsd/dev/sc6820i_fb.c
@@ -1431,6 +1771,46 @@
  	if (error)
  		panic("Process 1 exec of %s failed, errno %d",
  		      init_program_name, error);
+--- base4/bsd/kern/pthread_synch.c
++++ work/bsd/kern/pthread_synch.c
+@@ -353,11 +353,13 @@
+ 		arm_thread_state_t state;
+ 		arm_thread_state_t *ts = &state;
+ 
++		bzero(&state, sizeof(state));
+ 		/* Set r7 and lr to zero for better stack tracing */
+ 		ts->lr = 0;
+ 		ts->r[7] = 0;
+ 
+-		ts->pc = (uint32_t)p->p_threadstart;
++		ts->pc = (uint32_t)p->p_threadstart & ~1;
++		ts->cpsr = 0x10 | (((uint32_t)p->p_threadstart & 1) ? 0x20 : 0);	/* Thumb */
+ 		ts->sp = (int)((vm_offset_t)(th_stack-C_32_STK_ALIGN));
+ 
+ 		ts->r[0] = (uint32_t)th_pthread;
+@@ -2281,7 +2283,21 @@
+      * Set up ARM registers and call.
+      */
+     {
+-		panic("setup_wqthread");
++		arm_thread_state_t state;
++		arm_thread_state_t *ts = &state;
++		uint32_t top = (uint32_t)(tl->th_stackaddr + PTH_DEFAULT_STACKSIZE + PTH_DEFAULT_GUARDSIZE);
++
++		bzero(&state, sizeof(state));
++		ts->pc = (uint32_t)p->p_wqthread & ~1;
++		ts->cpsr = 0x10 | (((uint32_t)p->p_wqthread & 1) ? 0x20 : 0);	/* Thumb */
++		ts->sp = top - C_32_STK_ALIGN;
++		ts->r[0] = top;					/* the pthread structure is above the stack */
++		ts->r[1] = (uint32_t)tl->th_thport;
++		ts->r[2] = (uint32_t)(tl->th_stackaddr + PTH_DEFAULT_GUARDSIZE);
++		ts->r[3] = 0;
++		ts->r[4] = flags;
++		ts->r[5] = 0;
++		thread_set_wq_state32(th, (thread_state_t)ts);
+     }
+ #else
+ #error setup_wqthread  not defined for this architecture
 --- base4/iokit/bsddev/IOKitBSDInit.cpp
 +++ work/iokit/bsddev/IOKitBSDInit.cpp
 @@ -48,6 +48,12 @@
@@ -1446,7 +1826,7 @@
  extern void mdevremoveall(void);
  extern void di_root_ramfile(IORegistryEntry * entry);
  
-@@ -398,6 +404,18 @@
+@@ -398,6 +404,22 @@
  		}
  	}
  	
@@ -1459,6 +1839,10 @@
 +		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
 +		*oflags = 0;
 +		goto iofrootx;
++	}
++	if (!strncmp(rdBootVar, "ios0", 5)) {	/* no iOS volume on this phone: use the RAM disk */
++		IOLog("no ios0, using md0\n");
++		strlcpy(rdBootVar, "md0", kMaxBootVar);
 +	}
 +#endif
 +
@@ -1547,6 +1931,26 @@
      ldmfd   sp!,{r7,lr}
      bx      lr
  
+--- base4/osfmk/arm/pcb.c
++++ work/osfmk/arm/pcb.c
+@@ -72,7 +72,7 @@
+ void Call_continuation(thread_continue_t continuation, void *parameter,
+                        wait_result_t wresult, vm_offset_t stack);
+ 
+-static void save_vfp_context(thread_t thread);
++void save_vfp_context(thread_t thread);
+ 
+ /**
+  * arm_set_threadpid_user_readonly
+@@ -278,7 +278,7 @@
+  *
+  * Saves current vfp context into thread state.
+  */
+-static void save_vfp_context(thread_t thread)
++void save_vfp_context(thread_t thread)
+ {
+     if (thread->machine.vfp_enable && !thread->machine.vfp_dirty) {
+         vfp_context_save(thread->machine.uvfp);
 --- base4/osfmk/arm/pmap.c
 +++ work/osfmk/arm/pmap.c
 @@ -1292,10 +1292,11 @@
@@ -1580,6 +1984,47 @@
       * Done, now invalidate the TLB for a single page.
       */
      pmap_flush_tlbs(pmap, va, va + PAGE_SIZE);
+--- base4/osfmk/arm/status.c
++++ work/osfmk/arm/status.c
+@@ -60,6 +60,8 @@
+ 
+ #define kprintf(args...)
+ 
++extern void save_vfp_context(thread_t thread);
++
+ /*
+  * thread_userstack:
+  *
+@@ -233,6 +235,9 @@
+             if (*count < ARM_VFP_STATE_COUNT)
+                 return (KERN_INVALID_ARGUMENT);
+ 
++            /* The live registers may be newer than the saved ones. */
++            if (thr_act == current_thread())
++                save_vfp_context(thr_act);
+             state = (struct arm_vfp_state *) tstate;
+             saved_state = (struct arm_vfp_state *) &thr_act->machine.vfp_regs;
+ 
+@@ -357,6 +362,9 @@
+             struct arm_vfp_state *state;
+             struct arm_vfp_state *new_state;
+ 
++            /* Drop the live registers, so that the new ones are loaded at the next use. */
++            if (thread == current_thread())
++                save_vfp_context(thread);
+             new_state = (struct arm_vfp_state *) tstate;
+             state = (struct arm_vfp_state *) &thread->machine.vfp_regs;
+ 
+@@ -477,7 +485,8 @@
+     }
+ 
+     val = ARM_VFP_STATE_COUNT;
+-    if (machine_thread_get_state(thr_act, ARM_THREAD_STATE, (thread_state_t) &ic->fs, &val) != KERN_SUCCESS) {
++    val = ARM_VFP_STATE_COUNT;
++    if (machine_thread_get_state(thr_act, ARM_VFP_STATE, (thread_state_t) &ic->fs, &val) != KERN_SUCCESS) {
+         kfree(ic, sizeof(struct arm_act_context));
+         return(NULL);
+     }
 --- base4/osfmk/arm/trap.c
 +++ work/osfmk/arm/trap.c
 @@ -161,6 +161,193 @@
@@ -1787,6 +2232,66 @@
      /*
       * We do not want anything entering sleh_abort recursively.
       */
+@@ -589,50 +780,20 @@
+                       arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
+                       arm_ctx->pc, arm_ctx->cpsr);
+     } else if (cpsr == 0x10) {
+-        vm_map_t map;
+-        uint32_t instruction, thumb_offset;
+-        /*
+-         * Get the current thread map. 
+-         */
+-        map = thread->map;
+-
+-        /*
+-         * Get the current instruction. Do not let the pmaps change.
+-         */
+-        spl_t spl = splhigh();
+-        thumb_offset = (arm_ctx->cpsr & (1 << 5)) ? 1 : 0;
+-        copyin((uint8_t *) (arm_ctx->pc + thumb_offset), &instruction,
+-               sizeof(uint32_t));
+-        splx(spl);
+-
+-        /* i should really fix this crap properly........ */
++        vm_map_t map = thread->map;
+ 
+         /*
+-         * Check the instruction encoding to see if it's a coprocessor instruction.
++         * VFP and NEON are off until a thread uses them. Turn them on and run
++         * the instruction again; if they were already on, it is really undefined.
+          */
+-        instruction = OSSwapInt32(instruction);
++        if (!thread->machine.vfp_enable) {
++            spl_t spl = splhigh();
+ 
+-        /*
+-         * dyld's faulting one. I really just need to redo all of the VFP detection
+-         * code, which will happen one day... I just hate myself for this.
+-         */
+-        if(instruction != 0xfedeffe7)
+-        {
+-            /*
+-             * NEON instruction.
+-             */
+             thread->machine.vfp_dirty = 0;
+-            if (!thread->machine.vfp_enable) {
+-                /*
+-                 * Enable VFP.
+-                 */
+-                vfp_enable_exception(TRUE);
+-                vfp_context_load(&thread->machine.vfp_regs);
+-                /*
+-                 * Continue user execution.
+-                 */
+-                thread->machine.vfp_enable = TRUE;
+-            }
++            vfp_enable_exception(TRUE);
++            vfp_context_load(&thread->machine.vfp_regs);
++            thread->machine.vfp_enable = TRUE;
++            splx(spl);
+             return;
+         }
+ 
 --- base4/osfmk/arm/traps_lo.s
 +++ work/osfmk/arm/traps_lo.s
 @@ -566,6 +566,9 @@

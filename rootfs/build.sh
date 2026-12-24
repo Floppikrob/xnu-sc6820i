@@ -6,6 +6,17 @@ mkdir -p "$R"/{sbin,dev,etc,tmp,var}
 CLANG=$(xcrun -sdk iphoneos -find clang)
 "$CLANG" -arch armv7 -marm -miphoneos-version-min=6.0 -Os -Wall -ffreestanding -fno-builtin -fno-stack-protector \
     -static -nostdlib -Wl,-ld_classic -Wl,-e,_start -o "$R/sbin/launchd" init.c
+# The test volume for the simulator: our own programs only.
+K=$PWD/../ktest; Q="$(dirname "$OUT")/testroot"; rm -rf "$Q"; mkdir -p "$Q"/{sbin,dev,etc,tmp,test,usr/lib}
+F="-arch armv7 -marm -miphoneos-version-min=6.0 -Os -Wall -Wno-unused-function -ffreestanding -fno-builtin -fno-stack-protector -nostdlib -Wl,-ld_classic"
+"$CLANG" $F -static -Wl,-e,_start -o "$Q/test/basic" "$K/basic.c"
+"$CLANG" $F -Wl,-dylinker -Wl,-dylinker_install_name,/usr/lib/dyld -Wl,-e,_start -Wl,-image_base,0x2fe00000 -o "$Q/usr/lib/dyld" "$K/dyld.c"
+"$CLANG" $F -isysroot "$(xcrun -sdk iphoneos --show-sdk-path)" -lSystem -o "$Q/test/dyn" "$K/dyn.c"
+for f in "$Q/test/basic" "$Q/usr/lib/dyld" "$Q/test/dyn"; do file "$f"; otool -l "$f" | grep -E 'cmd LC|entryoff|  pc|r15'; done
+cp "$R/sbin/launchd" "$Q/sbin/launchd"
+echo "Hello from the test volume" > "$Q/etc/motd"
+printf '/test/basic\n/test/dyn hello\n/no/such/program\n' > "$Q/etc/starplus.run"
+python3 -c "import struct,sys; sys.stdout.buffer.write(b''.join(struct.pack('<I', i * 2654435761 & 0xffffffff) + bytes([i >> 12 & 255]) * 4092 for i in range(0, 1 << 20, 4096)))" > "$Q/test/big"
 file "$R/sbin/launchd"; otool -l "$R/sbin/launchd" | grep -E 'cmd LC|segname|vmaddr|  pc|r15' | sort | uniq -c
 echo "Hello from the RAM disk" > "$R/etc/motd"
 chmod 755 "$R/sbin/launchd"

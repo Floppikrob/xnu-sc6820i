@@ -5,6 +5,7 @@ secs = int(sys.argv[1]) if len(sys.argv) > 1 else 20
 q = subprocess.Popen(['qemu-system-arm', '-M', 'vexpress-a15', '-m', '512', '-display', 'none', '-serial', 'null', '-audio', 'none',
   '-S', '-gdb', 'tcp:127.0.0.1:1234', '-monitor', 'unix:mon,server,nowait', '-d', 'int,guest_errors,unimp', '-D', 'qemu.log',
   '-device', 'loader,file=sim/stub.bin,addr=0x80000000,force-raw=on', '-device', 'loader,file=loader/payload.bin,addr=0x84508000,force-raw=on',
+  '-device', 'loader,file=disk.bin,addr=0x81600000,force-raw=on',
   '-device', 'loader,addr=0x80000000,cpu-num=0'])
 sys.path.insert(0, 'sim'); import gdb; gdb.watch(secs); time.sleep(4)
 if q.poll() is not None: sys.exit('qemu ended early')

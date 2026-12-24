@@ -230,6 +230,104 @@ static void ui_run(void)
     }
 }
 
+/* ---- programs listed in /etc/starplus.run ---- */
+#define SYS_fork     2
+#define SYS_wait4    7
+#define SYS_execve   59
+#define SYS_dup2     90
+#define SYS_kill     37
+#define SYS_exit     1
+
+static int fork_(void)
+{
+    register u32 r0 __asm__("r0") = 0, r1 __asm__("r1") = 0, r12 __asm__("r12") = SYS_fork;
+
+    __asm__ volatile("svc #0x80\n rsbcs r0, r0, #0" : "+r"(r0), "+r"(r1), "+r"(r12) : : "cc", "memory");
+    return (int)r0 >= 0 && r1 ? 0 : (int)r0;    /* r1 is 1 in the child */
+}
+/* One line: NAME=value words for the environment, then the program and its arguments. */
+static void run_line(char *s)
+{
+    char *arg[16], *env[16];
+    int na = 0, ne = 0, pid, r = 0, st = 0;
+    u32 from;
+
+    puts_("\n$ "); puts_(s); puts_("\n");
+    while (*s) {
+        char *w = s;
+        int eq = 0;
+
+        while (*s && *s != ' ') {
+            if (*s == '=')
+                eq = 1;
+            s++;
+        }
+        if (*s)
+            *s++ = 0;
+        if (!*w)
+            continue;
+        if (eq && !na) {
+            if (ne < 15)
+                env[ne++] = w;
+        } else if (na < 15)
+            arg[na++] = w;
+    }
+    arg[na] = env[ne] = 0;
+    if (!na)
+        return;
+    pid = fork_();
+    if (!pid) {
+        r = sys(SYS_execve, (u32)arg[0], (u32)arg, (u32)env, 0, 0, 0);
+        puts_("cannot start: error "); num(-r); puts_("\n");
+        sys(SYS_exit, 127, 0, 0, 0, 0, 0);
+    }
+    if (pid < 0) {
+        puts_("fork: error "); num(-pid); puts_("\n");
+        return;
+    }
+    for (from = millis(); millis() - from < 25000;) {
+        int tv[2] = { 0, 50000 };
+
+        r = sys(SYS_wait4, (u32)pid, (u32)&st, 1, 0, 0, 0);      /* 1: do not wait */
+        if (r)
+            break;
+        sys(SYS_select, 0, 0, 0, 0, (u32)tv, 0);
+    }
+    if (!r) {
+        puts_("[still running after 25 s, stopped]\n");
+        sys(SYS_kill, (u32)pid, 9, 0, 0, 0, 0);
+        return;
+    }
+    if (r < 0) {
+        puts_("[wait: error "); num(-r);
+    } else if (st & 127) {
+        puts_("[ended by signal "); num(st & 127);
+    } else {
+        puts_("[ended with code "); num(st >> 8 & 255);
+    }
+    puts_("]\n");
+}
+static void run_list(void)
+{
+    static char list[2048];
+    int i, from = 0, n, fd = sys(SYS_open, (u32)"/etc/starplus.run", 0, 0, 0, 0, 0);
+
+    if (fd < 0)
+        return;
+    n = sys(SYS_read, (u32)fd, (u32)list, sizeof list - 1, 0, 0, 0);
+    sys(SYS_close, (u32)fd, 0, 0, 0, 0, 0);
+    for (i = 0; i < 3; i++)
+        if (i != console)
+            sys(SYS_dup2, (u32)console, (u32)i, 0, 0, 0, 0);
+    for (i = 0; i < n; i++)
+        if (list[i] == '\n') {
+            list[i] = 0;
+            if (list[from] && list[from] != '#')
+                run_line(list + from);
+            from = i + 1;
+        }
+}
+
 __attribute__((used)) void start_c(void)
 {
     static char buf[512];
@@ -260,6 +358,7 @@ __attribute__((used)) void start_c(void)
     }
 
     storage_test();
+    run_list();
     puts_("clock: "); num((int)millis()); puts_(" ms\ngraphics start in 5 s\n");
     {
         int tv[2] = { 5, 0 };
