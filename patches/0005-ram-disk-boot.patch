@@ -61,6 +61,17 @@
  	mov r0, #0
  #ifdef MULTIPROCESSOR
  	mcr	p15, 0, r0, c8, c3, 0	@ flush I+D tlb all
+--- base4/osfmk/arm/hw_lock.s
++++ work/osfmk/arm/hw_lock.s
+@@ -655,7 +655,7 @@
+     mov     r12, r12, lsl r1
+     LoadLockHardwareRegister(r9)
+     IncrementPreemptLevel(r9, r2)
+-    ldrex    r3, [r0]
++    ldr     r3, [r0]
+     orr     r1, r3, r12
+     ands    r2, r12, r3
+     streq   r1, [r0]
 --- base4/osfmk/arm/pmap.c
 +++ work/osfmk/arm/pmap.c
 @@ -1292,10 +1292,11 @@
@@ -96,7 +107,7 @@
      pmap_flush_tlbs(pmap, va, va + PAGE_SIZE);
 --- base4/osfmk/arm/trap.c
 +++ work/osfmk/arm/trap.c
-@@ -161,6 +161,87 @@
+@@ -161,6 +161,191 @@
   * Handle prefetch and data aborts. (EXC_BAD_ACCESS IS NOT HERE YET)
   */
  static int __abort_count = 0;
@@ -162,15 +173,119 @@
 +    SC6820i_early_putc('\n');
 +}
 +
++/*
++ * Report in characters of twice the size, so that a photo of the screen is
++ * readable: 30 columns, 25 rows, no scrolling.
++ */
++static uint32_t big_x, big_y;
++
++static void big_putc(int c)
++{
++    extern unsigned char iso_font[];
++    volatile uint32_t *fb = (volatile uint32_t *) 0x9F000000;
++    uint32_t x, y;
++
++    if (c == '\n' || big_x >= 30) {
++        big_x = 0;
++        big_y++;
++        if (c == '\n')
++            return;
++    }
++    if (big_y >= 25)
++        return;
++    for (y = 0; y < 32; y++)
++        for (x = 0; x < 16; x++)
++            fb[(big_y * 32 + y) * 480 + big_x * 16 + x] =
++                (iso_font[(c & 0xFF) * 16 + y / 2] & (1 << (x / 2))) ? 0x00FFFFFF : 0;
++    big_x++;
++}
++
++static void big(const char *name, uint32_t value)
++{
++    int i;
++
++    while (*name)
++        big_putc(*name++);
++    for (i = 28; i >= 0; i -= 4)
++        big_putc("0123456789abcdef"[(value >> i) & 15]);
++}
++
++static boolean_t diag_readable(uint32_t va)
++{
++    uint32_t par;
++
++    __asm__ volatile("mcr p15, 0, %1, c7, c8, 0\n isb\n mrc p15, 0, %0, c7, c4, 0":"=r"(par):"r"(va));
++    return !(par & 1);
++}
++
++/* Return addresses of a blocked thread, from the frame pointer Switch_context saved. */
++static void big_stack(thread_t t, int max)
++{
++    uint32_t fp, base = (uint32_t) t->kernel_stack, column = 0;
++
++    if (!base || t->continuation || !t->machine.iss)
++        return;
++    fp = ((uint32_t *) t->machine.iss)[7];
++    while (max-- && !(fp & 3) && fp >= base && fp < base + KERNEL_STACK_SIZE - 8) {
++        uint32_t next = ((uint32_t *) fp)[0];
++        big(column % 3 ? " " : "\n", ((uint32_t *) fp)[1]);
++        column++;
++        if (next <= fp)
++            break;
++        fp = next;
++    }
++}
++
++static void diag_report(void)
++{
++    extern queue_head_t threads;
++    uint32_t i, event = (uint32_t) watched_thread->wait_event, others = 0;
++    volatile uint32_t *fb = (volatile uint32_t *) 0x9F000000;
++    thread_t t;
++
++    for (i = 0; i < 480 * 800; i++)
++        fb[i] = 0;
++    big("INIT ", event);
++    big(" ", (uint32_t) watched_thread);
++    if (event && !(event & 3) && diag_readable(event - 12) && diag_readable(event)) {
++        big("\n", ((uint32_t *) event)[-3]);
++        big(" ", ((uint32_t *) event)[-2]);
++        big(" ", ((uint32_t *) event)[-1]);
++    }
++    big_stack(watched_thread, 15);
++    /* Whoever holds what it waits for is runnable or in an uninterruptible wait itself. */
++    queue_iterate(&threads, t, thread_t, threads) {
++        if (t == watched_thread || t->continuation || !(t->state & (TH_UNINT | TH_RUN)) || (t->state & TH_IDLE))
++            continue;
++        if (++others > 5)
++            break;
++        big("\nT ", (uint32_t) t->wait_event);
++        big(" ", (uint32_t) t);
++        big(" ", t->state);
++        big_stack(t, 9);
++    }
++}
++
 +/* Every ten seconds, six times: where the processor is and what the first program waits for. */
 +void SC6820i_diag_tick(arm_saved_state_t *regs)
 +{
-+    static uint32_t ticks, reports;
++    static uint32_t ticks, reports, last_aborts;
++    static event64_t last_event;
++    uint32_t qemu;
 +
 +    if (!watched_thread || reports >= 6 || ++ticks < 10 * SC6820I_TICKS_PER_SECOND)
 +        return;
 +    ticks = 0;
 +    reports++;
++    /* No progress for ten seconds in an uninterruptible wait: show everything and stop. */
++    if (((watched_thread->state & TH_UNINT) && watched_thread->wait_event == last_event && last_aborts == abort_total)
++        || (reports == 3 && PE_parse_boot_argn("qemu", &qemu, sizeof(qemu)))) {
++        reports = 6;
++        diag_report();
++        return;
++    }
++    last_event = watched_thread->wait_event;
++    last_aborts = abort_total;
 +    diag("TICK pc ", regs->pc);
 +    diag(" lr ", regs->lr);
 +    diag(" aborts ", abort_total);
@@ -184,7 +299,7 @@
  void sleh_abort(void *context, int reason)
  {
      uint32_t dfsr = 0, dfar = 0, ifsr = 0, ifar = 0, cpsr, exception_type =
-@@ -185,6 +266,10 @@
+@@ -185,6 +370,10 @@
          sleh_fatal_exception(arm_ctx, "sleh_abort: weird abort");
      }
  
@@ -195,6 +310,18 @@
      /*
       * We do not want anything entering sleh_abort recursively.
       */
+--- base4/osfmk/arm/traps_lo.s
++++ work/osfmk/arm/traps_lo.s
+@@ -566,6 +566,9 @@
+ 
+     /* The following routine should also be shared with data abort. */
+ restore_kernel_context:
++#ifdef _ARM_ARCH_7
++    clrex                       /* the interrupted code must redo a pending ldrex/strex pair */
++#endif
+     ldmfd   sp, {r0-r12}
+     add     sp, sp, #0x3C
+     rfefd   sp!
 --- base4/osfmk/console/arm/serial_console.c
 +++ work/osfmk/console/arm/serial_console.c
 @@ -190,9 +190,15 @@
