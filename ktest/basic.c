@@ -125,6 +125,11 @@ static void memory(void)
     port = trap(-28, 0, 0, 0, 0, 0); check_r("task port", (int)port, port != 0 && port < 0x10000000);
     { static u32 a64[2]; r = (int)trap(-10, port, (u32)a64, 0x3000, 0, 1); at = a64[0]; }
     check_r("mach_vm_allocate", r, !r && at && !*(u8 *)at && !*(u8 *)(at + 0x2fff));
+    { u32 t0 = trap(-3, 0, 0, 0, 0, 0), t1; sleep_ms(20); t1 = trap(-3, 0, 0, 0, 0, 0) - t0;
+      check_r("the clock call moves with time", (int)t1, t1 >= 19000000u && t1 < 500000000u); }
+    check_r("the shared page of the kernel", *(volatile int *)0xFFFF1020,
+            *(volatile u16 *)0xFFFF101E == 3 && (*(volatile u32 *)0xFFFF1020 >> 16 & 255) == 1 && *(volatile u8 *)0xFFFF1034 == 1
+            && *(volatile u8 *)0xFFFF1036 == 1 && *(volatile u32 *)0xFFFF1038 >= 0x8000000);
     r = (int)trap(-12, port, at, 0, 0x3000, 0); check_r("mach_vm_deallocate", r, !r);
     at = trap(-26, 0, 0, 0, 0, 0); check_r("reply port", (int)at, at != 0);
     { static struct { u32 bits, size, remote, local, reserved, id; u32 pad[20]; } m;

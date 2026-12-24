@@ -1898,6 +1898,131 @@
  	mov r0, #0
  #ifdef MULTIPROCESSOR
  	mcr	p15, 0, r0, c8, c3, 0	@ flush I+D tlb all
+--- base4/osfmk/arm/commpage/commpage.c
++++ work/osfmk/arm/commpage/commpage.c
+@@ -51,7 +51,7 @@
+ 
+     /* Lock the lock and update the global page value */
+     simple_lock(&commpage_active_cpus_lock);
+-    *(uint32_t*)_COMM_PAGE_NCPUS = processor_avail_count;
++    *(uint8_t*)_COMM_PAGE_ACTIVE_CPUS = processor_avail_count ? processor_avail_count : 1;
+ 
+     /* Done. */
+     simple_unlock(&commpage_active_cpus_lock);
+@@ -68,22 +68,21 @@
+     common_page_ptr = (void*)_COMM_PAGE_BASE_ADDRESS;
+ 
+     /* Get the ram size */
+-    ram_size = ml_cpu_cache_size(0);
++    ram_size = max_mem;
+ 
+     /* Start stuffing things into the commonpage. */
+     *(uint32_t*)_COMM_PAGE_CPUFAMILY = CPUFAMILY_ARM_13;     /* Cortex-A8 */
+     *(uint16_t*)_COMM_PAGE_MYSTERY_VALUE = 3;                /* It's a mystery! */
+-    *(uint32_t*)_COMM_PAGE_CPU_CAPABILITIES = kUP;           /* No capabilities, UP system. */
++    *(uint32_t*)_COMM_PAGE_CPU_CAPABILITIES = kUP | kCache32 | kHasNeon | kHasVfp | kHasEvent | (1 << kNumCPUsShift);
++    *(uint16_t*)_COMM_PAGE_CACHE_LINESIZE = 32;
++    *(uint8_t*)_COMM_PAGE_PHYSICAL_CPUS = 1;
++    *(uint8_t*)_COMM_PAGE_LOGICAL_CPUS = 1;
+     *(uint64_t*)_COMM_PAGE_MEMORY_SIZE = ram_size;           /* Set our ram size */
+ 
+     /* Update CPU count */
+     simple_lock_init(&commpage_active_cpus_lock, 0);
+     commpage_update_active_cpus();
+ 
+-    if(*(uint32_t*)_COMM_PAGE_NCPUS == 0) {
+-    	panic("commpage number_of_cpus == 0");
+-    }
+-
+     return;
+ }
+ 
+@@ -94,9 +93,8 @@
+     /* Update the timestamp value. */
+     commpage_timeofday_data_t* tofd = (commpage_timeofday_data_t*)_COMM_PAGE_TIMEOFDAY_DATA;
+ 
+-    tofd->TimeBase = tbr;
+-    tofd->TimeStamp_sec = secs;
+-    tofd->TimeBaseTicks_per_sec = 0;
++    /* A zero time base makes libSystem ask the kernel for the time of day. */
++    tofd->TimeBase = 0;
+ 
+     return;
+ }
+--- base4/osfmk/arm/cpu_capabilities.h
++++ work/osfmk/arm/cpu_capabilities.h
+@@ -10,7 +10,70 @@
+ #endif /* __ASSEMBLER__ */
+ 
+ #define _COMM_PAGE32_AREA_LENGTH    ( 1 * 4096 )    /* reserved length of entire comm area */
+-#define _COMM_PAGE32_BASE_ADDRESS    ( 0x40000000 ) /* base address of allocated memory */
++#define _COMM_PAGE32_BASE_ADDRESS    ( 0xFFFF1000 ) /* where iOS 5 and later look for it: the page after the vectors */
++#define _COMM_PAGE32_START_ADDRESS    ( _COMM_PAGE32_BASE_ADDRESS ) /* address traditional commpage code starts on */
++#define _COMM_PAGE32_AREA_USED        ( 1 * 4096 )  /* this is the amt actually allocated */
++#define _COMM_PAGE32_SIGS_OFFSET        0x8000  /* offset to routine signatures */
++
++#define _COMM_PAGE64_AREA_LENGTH    ( 1 * 4096 )
++#ifdef __ASSEMBLER__
++#define _COMM_PAGE64_BASE_ADDRESS    ( _COMM_PAGE32_BASE_ADDRESS )  /* base address of allocated memory */
++#else                           /* __ASSEMBLER__ */
++#define _COMM_PAGE64_BASE_ADDRESS    ( _COMM_PAGE32_BASE_ADDRESS )  /* base address of allocated memory */
++#endif                          /* __ASSEMBLER__ */
++#define _COMM_PAGE64_START_ADDRESS    ( _COMM_PAGE32_BASE_ADDRESS ) /* address traditional commpage code starts on */
++#define _COMM_PAGE64_AREA_USED        ( 1 * 4096 )  /* this is the amt actually populated */
++
++#define _COMM_PAGE32_OBJC_SIZE        0ULL
++#define _COMM_PAGE32_OBJC_BASE        0ULL
++#define _COMM_PAGE64_OBJC_SIZE        0ULL
++#define _COMM_PAGE64_OBJC_BASE        0ULL
++
++#define _COMM_PAGE_TEXT_START       (_COMM_PAGE_START_ADDRESS+0x1000)
++#define _COMM_PAGE32_TEXT_START     (_COMM_PAGE32_BASE_ADDRESS+0x1000)  /* start of text section */
++#define _COMM_PAGE64_TEXT_START     (_COMM_PAGE64_BASE_ADDRESS+0x1000)
++#define _COMM_PAGE_TEXT_AREA_USED   ( 1 * 4096 )
++#define _COMM_PAGE_TEXT_AREA_LENGTH ( 1 * 4096 )
++
++#define _COMM_PAGE_AREA_LENGTH      _COMM_PAGE32_AREA_LENGTH
++#define _COMM_PAGE_BASE_ADDRESS     _COMM_PAGE32_BASE_ADDRESS
++#define _COMM_PAGE_START_ADDRESS    _COMM_PAGE32_START_ADDRESS
++#define _COMM_PAGE_AREA_USED        _COMM_PAGE32_AREA_USED
++#define _COMM_PAGE_SIGS_OFFSET      _COMM_PAGE32_SIGS_OFFSET
++
++/*
++ * COMMPAGE Definitions
++ */
++#define _COMM_PAGE_MYSTERY_VALUE		(_COMM_PAGE_BASE_ADDRESS + 0x01E)	/* uint16_t: version, 3 */
++#define _COMM_PAGE_CPU_CAPABILITIES		(_COMM_PAGE_BASE_ADDRESS + 0x020)	/* uint32_t */
++#define _COMM_PAGE_CACHE_LINESIZE		(_COMM_PAGE_BASE_ADDRESS + 0x026)	/* uint16_t */
++#define _COMM_PAGE_MEMORY_PRESSURE		(_COMM_PAGE_BASE_ADDRESS + 0x030)	/* uint32_t */
++#define _COMM_PAGE_ACTIVE_CPUS			(_COMM_PAGE_BASE_ADDRESS + 0x034)	/* uint8_t */
++#define _COMM_PAGE_PHYSICAL_CPUS		(_COMM_PAGE_BASE_ADDRESS + 0x035)	/* uint8_t */
++#define _COMM_PAGE_LOGICAL_CPUS			(_COMM_PAGE_BASE_ADDRESS + 0x036)	/* uint8_t */
++#define _COMM_PAGE_MEMORY_SIZE			(_COMM_PAGE_BASE_ADDRESS + 0x038)	/* uint64_t */
++#define _COMM_PAGE_TIMEOFDAY_DATA		(_COMM_PAGE_BASE_ADDRESS + 0x040)
++#define _COMM_PAGE_CPUFAMILY			(_COMM_PAGE_BASE_ADDRESS + 0x080)	/* uint32_t */
++
++/*
++ * CPU definitions.
++ */
++#define kCache32	0x0010
++#define kHasNeon	0x0100
++#define kHasVfp		0x0400
++#define kHasEvent	0x1000
++#define kUP 		0x8000
++#define kNumCPUsShift	16
++
++/* TTBCR.N is 2: a program's own page tables end here. */
++#define USER_PMAP_END	0x40000000
++
++#ifndef	__ASSEMBLER__
++#include <stdint.h>
++#endif /* __ASSEMBLER__ */
++
++#define _COMM_PAGE32_AREA_LENGTH    ( 1 * 4096 )    /* reserved length of entire comm area */
++#define _COMM_PAGE32_BASE_ADDRESS    ( 0xFFFF1000 ) /* where iOS 5 and later look for it: the page after the vectors */
+ #define _COMM_PAGE32_START_ADDRESS    ( _COMM_PAGE32_BASE_ADDRESS ) /* address traditional commpage code starts on */
+ #define _COMM_PAGE32_AREA_USED        ( 1 * 4096 )  /* this is the amt actually allocated */
+ #define _COMM_PAGE32_SIGS_OFFSET        0x8000  /* offset to routine signatures */
 --- base4/osfmk/arm/hw_lock.s
 +++ work/osfmk/arm/hw_lock.s
 @@ -655,7 +655,7 @@
@@ -1980,6 +2105,24 @@
          }
          else
              arm_tlb_flushID();
+@@ -1505,7 +1506,7 @@
+      * This is because the TTBCR is set to 4kB, and all higher page table
+      * address accesses will go to the kernel.
+      */
+-    if (pmap != kernel_pmap && virt >= _COMM_PAGE_BASE_ADDRESS)
++    if (pmap != kernel_pmap && virt >= USER_PMAP_END)
+         return 0;
+ 
+     /*
+@@ -2852,7 +2853,7 @@
+     /*
+      * Only low addresses are supported for user pmaps.
+      */
+-    if (va > _COMM_PAGE_BASE_ADDRESS && pmap != kernel_pmap) {
++    if (va >= USER_PMAP_END && pmap != kernel_pmap) {
+         kprintf("pmap_enter_options: low address 0x%08X is invalid for pmap %p\n", va, pmap);
+         return KERN_INVALID_ARGUMENT;
+     }
 @@ -3113,6 +3114,14 @@
  
   enter_options_done:
@@ -2345,7 +2488,40 @@
           * xxx gate
 --- base4/osfmk/arm/traps_lo.s
 +++ work/osfmk/arm/traps_lo.s
-@@ -566,6 +566,9 @@
+@@ -113,9 +113,6 @@
+  * Call the software interrupt handler.
+  */
+ EnterARM(fleh_swi)
+-    cmn     r12, #3
+-    beq     swi_trap_tb
+-
+     /* Save current registers and spsr */
+     LoadThreadRegister(sp)
+     ldr     sp, [sp, TH_PCB_USS]
+@@ -132,6 +129,9 @@
+ 
+     mov     r11, r12
+     cpsie   i
++    /* mach_absolute_time answers in r0 and r1 */
++    cmn     r11, #3
++    beq     swi_trap_tb
+     /* Is it a trap? */
+     cmp     r11, #0x80000000
+     beq     swi_trap
+@@ -199,8 +199,10 @@
+     b       thread_get_cthread_trap
+ 
+ swi_trap_tb:
+-    /* Fast return */
+-    movs    pc, lr
++    blx     _mach_absolute_time
++    str     r0, [r8]
++    str     r1, [r8, #4]
++    bl      _thread_exception_return
+ 
+ icache_inv_trap:
+     bl      _arm_icache_inv_all
+@@ -566,6 +568,9 @@
  
      /* The following routine should also be shared with data abort. */
  restore_kernel_context:
