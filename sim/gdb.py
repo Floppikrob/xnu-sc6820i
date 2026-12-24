@@ -33,7 +33,7 @@ class G:
             if n <= fp: break
             fp = n
 WAITS = ('_assert_wait_deadline', '_assert_wait_timeout', '_IOSleep', '_delay_for_interval', '_IOKitInitializeTime', '_bsd_autoconf', '_IOFindBSDRoot', '_vfs_mountroot',
-  '_clock_initialize_calendar', '_ubc_init', '_vfsinit', '_mbinit', '_socketinit', '_domaininit', '_setconf', '_IOKitBSDInit', '_delay', '_machine_idle',
+  '_clock_initialize_calendar', '_ubc_init', '_vfsinit', '_mbinit', '_socketinit', '_domaininit', '_setconf', '_IOKitBSDInit', '_delay',
   '__ZN9IOService23syncNotificationHandlerEPvS0_PS_P10IONotifier', '__ZN9IOService14doServiceMatchEm', '__ZN15_IOConfigThread12configThreadEv')
 def watch(secs):
     """Report aborts and panics, then the last timed waits (QEMU has no SC6820i timer, so those never end)."""

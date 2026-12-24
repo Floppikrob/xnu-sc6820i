@@ -100,6 +100,50 @@
  
  # libIOKit
  iokit/Kernel/IOSyncer.cpp                             optional iokitcpp
+--- base3/osfmk/arm/hw_lock.s
++++ work/osfmk/arm/hw_lock.s
+@@ -283,7 +283,7 @@
+     ands        r2, r1, r3
+     beq         rwlsepanic
+     bic         r1, r1, r3
+-    LOAD_ADDR(r12, lck_rw_lock_shared_gen)
++    LOAD_ADDR(r12, lck_rw_lock_shared_to_exclusive_gen)
+     subs        r2, r2, #0x10000
+     bxne        r12
+     ands        r3, r1, #5
+@@ -454,7 +454,7 @@
+     str     r3, [r0]
+     b       __enable_preemption
+ mlckwait:
+-    orr     r3, r3, #0
++    orr     r3, r3, #3          /* interlock + "has waiters": without it unlock never wakes us */
+     str     r3, [r0]
+     blx     _lck_mtx_lock_wait
+     ldmfd   sp!,{r0,r1,r7,lr}
+@@ -677,4 +677,5 @@
+ 
+ LOAD_ADDR_GEN_DEF(thread_wakeup)
+ LOAD_ADDR_GEN_DEF(lck_rw_lock_shared_gen)
++LOAD_ADDR_GEN_DEF(lck_rw_lock_shared_to_exclusive_gen)
+ LOAD_ADDR_GEN_DEF(lck_rw_lock_exclusive_gen)
+--- base3/osfmk/arm/locks_arm.c
++++ work/osfmk/arm/locks_arm.c
+@@ -153,6 +153,7 @@
+ 
+     lck->lck_mtx_data = 0;
+     lck->lck_mtx_waiters = 0;
++    lck->lck_mtx_pri = 0;
+     lck->lck_mtx_state = 0;
+ 
+     lck_grp_reference(grp);
+@@ -190,6 +191,7 @@
+ 
+     lck->lck_mtx_data = 0;
+     lck->lck_mtx_waiters = 0;
++    lck->lck_mtx_pri = 0;
+     lck->lck_mtx_state = 0;
+ 
+     lck_grp_reference(grp);
 --- base3/pexpert/arm/pe_sc6820i.c
 +++ work/pexpert/arm/pe_sc6820i.c
 @@ -9,6 +9,8 @@
