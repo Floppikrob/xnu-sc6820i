@@ -178,23 +178,40 @@ static void threads(void)
     for (i = 0; i < 100 && !w_ran; i++) sleep_ms(10);
     check_r("a work queue thread runs", r, w_ran >= 1);
 }
-/* ---- the shared cache of libraries ---- */
+/* ---- the shared cache of libraries, moved by a random distance as dyld does it ---- */
+#define SLIDE 0x5000u
+static struct { u32 version, toc_offset, toc_count, entry_offset, entry_count, entry_size; u16 toc[64]; u8 entry[2][128]; } slide_info;
 static void shared_cache(void)
 {
-    struct { u32 at[2], size[2], off[2]; int max, init; } map[2] = {
-        { { 0x30000000, 0 }, { 0x80000, 0 }, { 0, 0 }, 5, 5 }, { { 0x30080000, 0 }, { 0x40000, 0 }, { 0x80000, 0 }, 3, 3 } };
-    u32 base[2] = { 0, 0 }; int r, fd, i, ok = 1, pid, st;
+    struct { u32 at[2], size[2], off[2]; int max, init; } map[3] = {
+        { { 0x30000000 + SLIDE, 0 }, { 0x80000, 0 }, { 0, 0 }, 5, 5 },
+        { { 0x30080000 + SLIDE, 0 }, { 0x40000, 0 }, { 0x80000, 0 }, 0x23, 0x23 },      /* data: pointers get the distance added */
+        { { 0x300C0000 + SLIDE, 0 }, { 0x1000, 0 }, { 0x100000, 0 }, 1, 1 } };          /* the file ends inside this page */
+    u32 base[2] = { 0, 0 }, lo = 0x30000000 + SLIDE, rw = 0x30080000 + SLIDE; int r, fd, i, ok = 1, pid, st;
     r = S1(294, base); check_r("no shared cache at first", r, r == -12 || r == -22);
+    slide_info.version = 1; slide_info.toc_offset = 24; slide_info.toc_count = 64; slide_info.entry_offset = 24 + 128;
+    slide_info.entry_count = 2; slide_info.entry_size = 128;
+    for (i = 0; i < 64; i++) slide_info.toc[i] = i & 1;
+    slide_info.entry[1][0] = 1; slide_info.entry[1][127] = 0x80;          /* odd pages: first and last word */
     fd = S3(5, "/test/big", 0, 0);
-    r = sys(438, (u32)fd, 2, (u32)map, 0, 0, 0, 0); check_r("mapping the shared cache", r, r == 0);
+    r = sys(438, (u32)fd, 3, (u32)map, SLIDE, (u32)&slide_info, sizeof slide_info, 0); check_r("mapping the shared cache", r, r == 0);
     if (r) return;
-    r = S1(294, base); check_r("the shared cache is found", r, r == 0 && base[0] == 0x30000000);
-    for (i = 0; i < 0xC0000; i += 4096) ok &= *(volatile u32 *)(0x30000000 + i) == (u32)i * 2654435761u;
-    check("its contents are right", ok);
-    *(volatile u32 *)0x30080000 = 5;
+    r = S1(294, base); check_r("the shared cache is found", r, r == 0 && base[0] == lo);
+    for (i = 0; i < 0x80000; i += 4096) ok &= *(volatile u32 *)(lo + i) == (u32)i * 2654435761u;
+    check("its code is right", ok);
+    for (i = 0, ok = 1; i < 0x40000; i += 4096) {
+        u32 add = (i >> 12 & 1) ? SLIDE : 0, v = (u32)(0x80000 + i), fill = (v >> 12 & 255) * 0x01010101u;
+        ok &= *(volatile u32 *)(rw + i) == v * 2654435761u + add && *(volatile u32 *)(rw + i + 4) == fill && *(volatile u32 *)(rw + i + 4092) == fill + add;
+    }
+    check("pointers in its data are moved", ok);
+    check("the file's last piece", *(volatile u32 *)(0x300C0000 + SLIDE) == 0x5A5A5A5A && !*(volatile u32 *)(0x300C0000 + SLIDE + 4092));
+    *(volatile u32 *)rw = 5;
     pid = fork_();
-    if (!pid) { *(volatile u32 *)0x30080000 = 6; exit_(*(volatile u32 *)0x30001000 != 4096u * 2654435761u); }
-    wait_(pid, &st); check_r("a child sees it, its changes stay private", st, !st && *(volatile u32 *)0x30080000 == 5);
+    if (!pid) {
+        int again = sys(438, (u32)fd, 3, (u32)map, SLIDE, (u32)&slide_info, sizeof slide_info, 0);
+        *(volatile u32 *)rw = 6; exit_(again || *(volatile u32 *)(lo + 0x1000) != 4096u * 2654435761u);
+    }
+    wait_(pid, &st); check_r("a child sees it, its changes stay private", st, !st && *(volatile u32 *)rw == 5);
 }
 __attribute__((used)) void start_c(u32 *sp)
 {

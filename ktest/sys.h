@@ -1,6 +1,7 @@
 /* System calls for the test programs: no libraries. */
 typedef unsigned int u32;
 typedef unsigned char u8;
+typedef unsigned short u16;
 static u32 sys_r1;
 static int sys(int n, u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g)
 {
