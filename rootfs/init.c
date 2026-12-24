@@ -63,6 +63,47 @@ static void show_sysctl(const char *label, int top, int item)
     puts_("\n");
 }
 
+#define SYS_lseek   199
+
+static unsigned char sector[4096];
+/* Reads a sector-aligned piece of a disk into sector[]. */
+static int disk_read(const char *path, u32 offset, u32 length)
+{
+    int r, fd = sys(SYS_open, (u32)path, 0, 0, 0, 0, 0);
+
+    if (fd < 0)
+        return fd;
+    /* the 64-bit offset takes two registers */
+    r = sys(SYS_lseek, (u32)fd, offset, 0, 0, 0, 0);
+    if (r >= 0)
+        r = sys(SYS_read, (u32)fd, (u32)sector, length, 0, 0, 0);
+    sys(SYS_close, (u32)fd, 0, 0, 0, 0, 0);
+    return r;
+}
+static void storage_test(void)
+{
+    static const char *const names[] = { "/dev/remmc0p8", "/dev/remmc0p9", "/dev/remmc0p12" };
+    int i, r = disk_read("/dev/remmc0", 512, 512);
+
+    puts_("eMMC: ");
+    if (r < 0) {
+        puts_("error "); num(-r); puts_("\n");
+        return;
+    }
+    puts_(sector[0] == 'E' && sector[1] == 'F' && sector[2] == 'I' ? "partition table ok\n" : "WRONG DATA\n");
+    /* Android's ext4 volumes carry the magic number ef53 at byte 1080. */
+    for (i = 0; i < 3; i++) {
+        r = disk_read(names[i], 1024, 512);
+        puts_(names[i]);
+        if (r < 0) {
+            puts_(" error "); num(-r); puts_("\n");
+        } else
+            puts_(sector[56] == 0x53 && sector[57] == 0xEF ? " ext4 ok\n" : " not ext4\n");
+    }
+    r = sys(SYS_open, (u32)"/dev/remmc0", 2, 0, 0, 0, 0);
+    puts_(r < 0 ? "writing is refused: ok\n" : "WARNING: opened for writing\n");
+}
+
 __attribute__((used)) void start_c(void)
 {
     static char buf[512];
@@ -91,6 +132,8 @@ __attribute__((used)) void start_c(void)
         }
         sys(SYS_close, (u32)fd, 0, 0, 0, 0, 0);
     }
+
+    storage_test();
 
     for (t = 5;; t += 5) {
         int tv[2] = { 5, 0 };

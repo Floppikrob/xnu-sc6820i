@@ -1,3 +1,581 @@
+--- base4/bsd/conf/files
++++ work/bsd/conf/files
+@@ -151,6 +151,7 @@
+ bsd/dev/random/YarrowCoreLib/src/yarrowUtils.c		standard
+ 
+ bsd/dev/memdev.c			standard
++bsd/dev/sc6820i_disk.c		standard
+ 
+ bsd/dev/unix_startup.c			standard
+ 
+--- base4/bsd/dev/sc6820i_disk.c
++++ work/bsd/dev/sc6820i_disk.c
+@@ -0,0 +1,333 @@
++/*
++ * /dev/emmc0 and /dev/emmc0pN for the SC6820i. READ ONLY: opening for writing
++ * and every write request fail, and the core below has no command that writes.
++ *
++ * Polled, no DMA and no interrupt, so nothing else has to work first.
++ */
++#if defined(BOARD_CONFIG_SC6820I)
++
++#include <sys/param.h>
++#include <sys/kernel.h>
++#include <sys/proc.h>
++#include <sys/buf.h>
++#include <sys/fcntl.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/stat.h>
++#include <sys/uio_internal.h>
++#include <libkern/libkern.h>
++#include <kern/locks.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <miscfs/devfs/devfs.h>
++
++#define EMMC_PHYS       0x20F00000
++#define AHB_PHYS        0x20900000
++#define AHB_CTL0_EMMC   (1u << 23)
++#define MAX_PARTS       32
++
++extern uint64_t SC6820i_get_timebase(void);
++void SC6820i_disk_init(void);
++int SC6820i_disk_lookup(const char *name, dev_t *dev);
++
++static vm_offset_t emmc_base;
++static inline uint32_t emmc_rd(uint32_t off) { return *(volatile uint32_t *)(emmc_base + off); }
++static inline void emmc_wr(uint32_t off, uint32_t value) { *(volatile uint32_t *)(emmc_base + off) = value; }
++static inline uint64_t emmc_us(void) { return SC6820i_get_timebase(); }
++#include "sc6820i_emmc_core.h"
++
++static struct { uint32_t start, count, blksize; } part[MAX_PARTS];
++static uint32_t bounce[EMMC_MAX_BLOCKS * 128];
++static lck_mtx_t *disk_lock;
++static int disk_bmajor = -1, disk_cmajor = -1;
++static uint32_t disk_sim;
++
++/* The simulator has no such controller: make up a partition table and numbered sectors. */
++static void sim_read(uint32_t sector, uint32_t blocks, uint32_t *to)
++{
++    static const unsigned char name[] = "SIMTEST";
++    uint32_t i, n;
++
++    for (n = 0; n < blocks; n++, sector++, to += 128) {
++        bzero(to, 512);
++        if (sector == 1) {
++            bcopy("EFI PART", to, 8);
++            to[18] = 2; to[20] = 128; to[21] = 128;
++        } else if (sector == 2) {
++            to[0] = 1; to[8] = 4096; to[10] = 8191;
++            for (i = 0; i < 7; i++)
++                ((unsigned char *) to)[56 + i * 2] = name[i];
++        } else {
++            for (i = 0; i < 128; i++)
++                to[i] = sector;
++        }
++    }
++}
++
++/* Called with disk_lock held; leaves the sectors in bounce. */
++static int disk_read(uint32_t sector, uint32_t blocks)
++{
++    if (disk_sim) {
++        if (blocks > EMMC_MAX_BLOCKS || sector >= emmc.sectors || blocks > emmc.sectors - sector)
++            return -1;
++        sim_read(sector, blocks, bounce);
++        return 0;
++    }
++    if (emmc_read(sector, blocks, bounce)) {
++        printf("emmc0: read of sector %u failed, command %u, status 0x%08x\n", sector, emmc.last_cmd, emmc.last_status);
++        return -1;
++    }
++    return 0;
++}
++
++static int disk_open(dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++{
++    if (minor(dev) >= MAX_PARTS || !part[minor(dev)].count)
++        return ENXIO;
++    return (flags & FWRITE) ? EROFS : 0;
++}
++
++static int disk_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++    return 0;
++}
++
++static int disk_size(dev_t dev)
++{
++    if (minor(dev) >= MAX_PARTS || !part[minor(dev)].count)
++        return -1;
++    return part[minor(dev)].blksize;
++}
++
++/* Copies out of the partition in pieces that fit the bounce buffer. */
++static int disk_copy(int m, uint64_t offset, uint32_t left, caddr_t to, struct uio *uio)
++{
++    uint64_t size = (uint64_t) part[m].count * 512;
++    int error = 0;
++
++    if (offset > size || left > size - offset)
++        return EINVAL;
++    while (left && !error) {
++        uint32_t skip = (uint32_t) offset & 511, n = sizeof(bounce) - skip;
++
++        if (n > left)
++            n = left;
++        lck_mtx_lock(disk_lock);
++        if (disk_read(part[m].start + (uint32_t)(offset >> 9), (skip + n + 511) >> 9))
++            error = EIO;
++        else if (uio)
++            error = uiomove((caddr_t) bounce + skip, n, uio);
++        else
++            bcopy((caddr_t) bounce + skip, to, n);
++        lck_mtx_unlock(disk_lock);
++        offset += n;
++        left -= n;
++        if (to)
++            to += n;
++    }
++    return error;
++}
++
++static void disk_strategy(struct buf *bp)
++{
++    int m = minor(buf_device(bp)), error = 0;
++    uint32_t count = buf_count(bp), n = count;
++    caddr_t va;
++
++    buf_setresid(bp, count);
++    if (m >= MAX_PARTS || !part[m].count)
++        error = ENXIO;
++    else if (!(buf_flags(bp) & B_READ))
++        error = EROFS;
++    else {
++        uint64_t offset = (uint64_t) buf_blkno(bp) * part[m].blksize, size = (uint64_t) part[m].count * 512;
++
++        if (offset > size)
++            error = EINVAL;
++        else {
++            if (n > size - offset)
++                n = (uint32_t)(size - offset);
++            if (n) {
++                if (buf_map(bp, &va))
++                    error = ENOMEM;
++                else {
++                    error = disk_copy(m, offset, n, va, NULL);
++                    buf_unmap(bp);
++                }
++            }
++        }
++    }
++    if (error)
++        buf_seterror(bp, error);
++    else
++        buf_setresid(bp, count - n);
++    buf_biodone(bp);
++}
++
++static int disk_rw(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++    int m = minor(dev);
++    uint64_t size, left;
++
++    if (m >= MAX_PARTS || !part[m].count)
++        return ENXIO;
++    if (uio_rw(uio) != UIO_READ)
++        return EROFS;
++    size = (uint64_t) part[m].count * 512;
++    if (uio_offset(uio) < 0)
++        return EINVAL;
++    if ((uint64_t) uio_offset(uio) >= size)
++        return 0;
++    left = size - uio_offset(uio);
++    if (left > (uint64_t) uio_resid(uio))
++        left = uio_resid(uio);
++    if (left > 0x1000000)
++        left = 0x1000000;
++    return disk_copy(m, uio_offset(uio), (uint32_t) left, NULL, uio);
++}
++
++static int disk_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag, struct proc *p)
++{
++    int m = minor(dev), error;
++
++    if (m >= MAX_PARTS || !part[m].count)
++        return ENXIO;
++    if ((error = proc_suser(p)))
++        return error;
++    switch (cmd) {
++    case DKIOCGETMAXBLOCKCOUNTREAD:
++        *(uint64_t *) data = EMMC_MAX_BLOCKS;
++        return 0;
++    case DKIOCGETBLOCKSIZE:
++        *(uint32_t *) data = part[m].blksize;
++        return 0;
++    case DKIOCSETBLOCKSIZE:
++        if (*(uint32_t *) data < 512 || (*(uint32_t *) data & 511))
++            return EINVAL;
++        part[m].blksize = *(uint32_t *) data;
++        return 0;
++    case DKIOCISWRITABLE:
++        *(uint32_t *) data = 0;
++        return 0;
++    case DKIOCGETBLOCKCOUNT32:
++        *(uint32_t *) data = part[m].count / (part[m].blksize / 512);
++        return 0;
++    case DKIOCGETBLOCKCOUNT:
++        *(uint64_t *) data = part[m].count / (part[m].blksize / 512);
++        return 0;
++    }
++    return ENOTTY;
++}
++
++static struct bdevsw disk_bdevsw = {
++    disk_open, disk_close, disk_strategy, disk_ioctl, eno_dump, disk_size, D_DISK,
++};
++static struct cdevsw disk_cdevsw = {
++    disk_open, disk_close, disk_rw, disk_rw, disk_ioctl, eno_stop, eno_reset, NULL,
++    eno_select, eno_mmap, eno_strat, eno_getc, eno_putc, D_DISK,
++};
++
++static void disk_add(int m, uint32_t start, uint32_t count, const char *label)
++{
++    char name[16];
++
++    part[m].start = start;
++    part[m].count = count;
++    part[m].blksize = 512;
++    if (m)
++        snprintf(name, sizeof(name), "emmc0p%d", m);
++    else
++        snprintf(name, sizeof(name), "emmc0");
++    (void) devfs_make_node(makedev(disk_bmajor, m), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0400, "%s", name);
++    (void) devfs_make_node(makedev(disk_cmajor, m), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0400, "r%s", name);
++    printf("%s %u+%u %s\n", name, start, count, label);
++}
++
++/* Partition table: header in sector 1, entries of 128 bytes. */
++static void disk_partitions(void)
++{
++    static uint32_t entries[8 * 128];
++    uint32_t i, j, first, count;
++
++    if (disk_read(1, 1) || bcmp(bounce, "EFI PART", 8) || bounce[21] != 128 || bounce[19]) {
++        printf("emmc0: no partition table, sector 1 starts with %08x %08x\n", bounce[0], bounce[1]);
++        return;
++    }
++    first = bounce[18];
++    count = bounce[20];
++    if (count > MAX_PARTS - 1)
++        count = MAX_PARTS - 1;
++    if (disk_read(first, 8))
++        return;
++    bcopy(bounce, entries, sizeof(entries));
++    for (i = 0; i < count; i++) {
++        uint32_t *e = &entries[i * 32], from = e[8], to = e[10];
++        char label[37];
++
++        if (!(e[0] | e[1] | e[2] | e[3]))
++            continue;
++        if (e[9] || e[11] || to < from || to >= emmc.sectors)
++            continue;
++        for (j = 0; j < 36; j++) {
++            char c = ((char *) e)[56 + j * 2];
++            label[j] = (c > ' ' && c < 127) ? c : 0;
++        }
++        label[36] = 0;
++        disk_add(i + 1, from, to - from + 1, label);
++    }
++}
++
++void SC6820i_disk_init(void)
++{
++    static int done;
++    lck_grp_t *grp;
++    vm_offset_t ahb;
++    int step;
++
++    if (done++)
++        return;
++    grp = lck_grp_alloc_init("emmc", LCK_GRP_ATTR_NULL);
++    disk_lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
++    if (PE_parse_boot_argn("qemu", &disk_sim, sizeof(disk_sim)) && disk_sim) {
++        emmc.sectors = 1 << 20;
++    } else {
++        disk_sim = 0;
++        ahb = ml_io_map(AHB_PHYS, PAGE_SIZE);
++        emmc_base = ml_io_map(EMMC_PHYS, PAGE_SIZE);
++        if (!(*(volatile uint32_t *) ahb & AHB_CTL0_EMMC))
++            *(volatile uint32_t *) ahb |= AHB_CTL0_EMMC;
++        printf("emmc0: ver %08x caps %08x host %08x clk %08x\n", emmc_rd(SDHCI_VERSION), emmc_rd(SDHCI_CAPS),
++               emmc_rd(SDHCI_HOST), emmc_rd(SDHCI_CLOCK));
++        if ((step = emmc_init(bounce))) {
++            printf("emmc0: start failed at step %d, command %u, status %08x state %08x\n", step, emmc.last_cmd,
++                   emmc.last_status, emmc_rd(SDHCI_STATE));
++            return;
++        }
++    }
++    disk_bmajor = bdevsw_add(-1, &disk_bdevsw);
++    if (disk_bmajor < 0 || (disk_cmajor = cdevsw_add_with_bdev(-1, &disk_cdevsw, disk_bmajor)) < 0) {
++        printf("emmc0: no device numbers left\n");
++        return;
++    }
++    lck_mtx_lock(disk_lock);
++    disk_add(0, 0, emmc.sectors, "read only");
++    disk_partitions();
++    lck_mtx_unlock(disk_lock);
++}
++
++/* "emmc0p8" for the rd= boot argument. */
++int SC6820i_disk_lookup(const char *name, dev_t *dev)
++{
++    int m = 0;
++
++    if (strncmp(name, "emmc0p", 6))
++        return 0;
++    for (name += 6; *name >= '0' && *name <= '9'; name++)
++        m = m * 10 + *name - '0';
++    if (*name || m <= 0 || m >= MAX_PARTS || !part[m].count)
++        return 0;
++    *dev = makedev(disk_bmajor, m);
++    return 1;
++}
++
++#endif /* BOARD_CONFIG_SC6820I */
+--- base4/bsd/dev/sc6820i_emmc_core.h
++++ work/bsd/dev/sc6820i_emmc_core.h
+@@ -0,0 +1,229 @@
++/*
++ * eMMC on an SDHCI controller: polled, 1 bit wide, READ ONLY.
++ *
++ * The includer supplies emmc_rd(offset), emmc_wr(offset, value) for 32-bit
++ * registers and emmc_us(), a microsecond clock. repo/emmctest runs this file
++ * against a model of the controller.
++ *
++ * Nothing here can change the flash: emmc_cmd refuses every command that is not
++ * on the list below, and the list has no write, erase, lock or SWITCH command.
++ */
++#define SDHCI_BLOCK     0x04
++#define SDHCI_ARG       0x08
++#define SDHCI_CMD       0x0C            /* transfer mode, command << 16 */
++#define SDHCI_RESP      0x10
++#define SDHCI_DATA      0x20
++#define SDHCI_STATE     0x24
++#define SDHCI_HOST      0x28            /* host control, power << 8 */
++#define SDHCI_CLOCK     0x2C            /* clock, timeout << 16, reset << 24 */
++#define SDHCI_INT       0x30            /* status, errors << 16 */
++#define SDHCI_INT_EN    0x34
++#define SDHCI_SIGNAL_EN 0x38
++#define SDHCI_HOST2     0x3C            /* auto command errors, host control 2 << 16 */
++#define SDHCI_CAPS      0x40
++#define SDHCI_VERSION   0xFC            /* version in the high half */
++
++#define INT_CMD         0x00000001u
++#define INT_XFER        0x00000002u
++#define INT_READ_READY  0x00000020u
++#define INT_ERRORS      0xFFFF8000u
++
++#define R_NONE  0x00
++#define R_1     0x1A
++#define R_1B    0x1B
++#define R_2     0x09
++#define R_3     0x02
++#define F_DATA  0x20
++
++#define EMMC_ALLOWED    (1u << 0 | 1u << 1 | 1u << 2 | 1u << 3 | 1u << 7 | 1u << 8 | 1u << 9 \
++                         | 1u << 12 | 1u << 13 | 1u << 17 | 1u << 18)
++#define EMMC_RCA        1u
++#define EMMC_MAX_BLOCKS 128
++
++static struct {
++    uint32_t ready, sectors, sector_addressed, last_status, last_cmd;
++    uint32_t csd[4];
++} emmc;
++
++static int emmc_wait(uint32_t reg, uint32_t mask, uint32_t want, uint32_t us)
++{
++    uint64_t end = emmc_us() + us;
++
++    for (;;) {
++        if ((emmc_rd(reg) & mask) == want)
++            return 0;
++        if (emmc_us() > end)
++            return (emmc_rd(reg) & mask) == want ? 0 : -1;
++    }
++}
++
++static void emmc_delay(uint32_t us)
++{
++    uint64_t end = emmc_us() + us;
++
++    while (emmc_us() < end)
++        continue;
++}
++
++/* Reset the command and data lines; the clock, power and card state stay. */
++static void emmc_reset_lines(void)
++{
++    emmc_wr(SDHCI_CLOCK, emmc_rd(SDHCI_CLOCK) | 0x06000000u);
++    (void) emmc_wait(SDHCI_CLOCK, 0x06000000u, 0, 100000);
++    emmc_wr(SDHCI_INT, 0xFFFFFFFFu);
++}
++
++/* Waits until one of the bits is up. Returns 0, or -1 for an error or a timeout. */
++static int emmc_wait_int(uint32_t bits, uint32_t us)
++{
++    uint64_t end = emmc_us() + us;
++    uint32_t s;
++
++    for (;;) {
++        s = emmc_rd(SDHCI_INT);
++        if (s & INT_ERRORS)
++            break;
++        if (s & bits)
++            return 0;
++        if (emmc_us() > end)
++            break;
++    }
++    emmc.last_status = s;
++    return -1;
++}
++
++static int emmc_cmd(uint32_t index, uint32_t arg, uint32_t flags, uint32_t mode)
++{
++    if (index > 31 || !(EMMC_ALLOWED & (1u << index)))
++        return -1;
++    emmc.last_cmd = index;
++    if (emmc_wait(SDHCI_STATE, (flags & F_DATA) || (flags & 3) == 3 ? 3 : 1, 0, 100000)) {
++        emmc.last_status = 0;
++        return -1;
++    }
++    emmc_wr(SDHCI_INT, 0xFFFFFFFFu);
++    emmc_wr(SDHCI_ARG, arg);
++    emmc_wr(SDHCI_CMD, mode | flags << 16 | index << 24);
++    if (emmc_wait_int(INT_CMD, 200000))
++        return -1;
++    emmc_wr(SDHCI_INT, INT_CMD);
++    if ((flags & 3) == 3) {
++        if (emmc_wait_int(INT_XFER, 1000000))
++            return -1;
++        emmc_wr(SDHCI_INT, INT_XFER);
++    }
++    return 0;
++}
++
++/* CMD8, CMD17 and CMD18: the only commands that move data, all towards us. */
++static int emmc_read_cmd(uint32_t index, uint32_t arg, uint32_t blocks, uint32_t *to)
++{
++    uint32_t i, n;
++
++    emmc_wr(SDHCI_BLOCK, 0x7200u | blocks << 16);       /* 512 byte blocks */
++    if (emmc_cmd(index, arg, R_1 | F_DATA, blocks > 1 ? 0x36 : 0x10))
++        return -1;
++    if (emmc_rd(SDHCI_RESP) & 0xFDF90080u) {            /* error bits of R1 */
++        emmc.last_status = emmc_rd(SDHCI_RESP);
++        return -1;
++    }
++    for (n = 0; n < blocks; n++) {
++        if (emmc_wait_int(INT_READ_READY, 1000000))
++            return -1;
++        emmc_wr(SDHCI_INT, INT_READ_READY);
++        for (i = 0; i < 128; i++)
++            *to++ = emmc_rd(SDHCI_DATA);
++    }
++    if (emmc_wait_int(INT_XFER, 1000000))
++        return -1;
++    emmc_wr(SDHCI_INT, INT_XFER);
++    return 0;
++}
++
++static int emmc_read(uint32_t sector, uint32_t blocks, uint32_t *to)
++{
++    int try;
++
++    if (!emmc.ready || !blocks || blocks > EMMC_MAX_BLOCKS
++        || sector >= emmc.sectors || blocks > emmc.sectors - sector)
++        return -1;
++    for (try = 0; try < 3; try++) {
++        if (!emmc_read_cmd(blocks > 1 ? 18 : 17,
++                           emmc.sector_addressed ? sector : sector * 512, blocks, to))
++            return 0;
++        emmc_reset_lines();
++        (void) emmc_cmd(12, 0, R_1B, 0);                /* out of the data state, if it is there */
++        emmc_reset_lines();
++    }
++    return -1;
++}
++
++/* Base clock divided by 2 * n. The divider only gets larger if the base is lower than thought. */
++static int emmc_clock(uint32_t n)
++{
++    uint32_t v = 0x000E0000u | (n & 0xFF) << 8 | ((n >> 8) & 3) << 6;
++
++    emmc_wr(SDHCI_CLOCK, 0);
++    emmc_wr(SDHCI_CLOCK, v | 1);
++    if (emmc_wait(SDHCI_CLOCK, 2, 2, 100000))
++        return -1;
++    emmc_wr(SDHCI_CLOCK, v | 5);
++    emmc_delay(1000);
++    return 0;
++}
++
++/* Returns 0, or the number of the step that failed. */
++static int emmc_init(uint32_t *buffer)
++{
++    uint32_t ocr = 0, wide = (emmc_rd(SDHCI_VERSION) >> 16 & 0xFF) >= 2;
++    uint64_t end;
++    int i;
++
++    emmc.ready = 0;
++    emmc_wr(SDHCI_SIGNAL_EN, 0);
++    emmc_wr(SDHCI_INT_EN, 0xFFFFFFFFu);
++    /* 1 bit, normal speed, no DDR. The supply stays as the boot loader left it. */
++    emmc_wr(SDHCI_HOST, (emmc_rd(SDHCI_HOST) & ~0x3Fu) | 0x100);
++    emmc_wr(SDHCI_HOST2, emmc_rd(SDHCI_HOST2) & 0xFFF80000u & ~0x00070000u);
++    /* 384 MHz base: 400 kHz to identify the card, old controllers divide by at most 256. */
++    if (emmc_clock(wide ? 480 : 128))
++        return 1;
++    emmc_reset_lines();
++    if (emmc_cmd(0, 0, R_NONE, 0))
++        return 2;
++    emmc_delay(2000);
++    end = emmc_us() + 2000000;
++    do {
++        if (emmc_cmd(1, 0x40FF8080u, R_3, 0)) {
++            emmc_reset_lines();
++            if (emmc_us() > end)
++                return 3;
++            continue;
++        }
++        ocr = emmc_rd(SDHCI_RESP);
++        if (!(ocr & 0x80000000u))
++            emmc_delay(1000);
++    } while (!(ocr & 0x80000000u) && emmc_us() < end);
++    if (!(ocr & 0x80000000u))
++        return 3;
++    emmc.sector_addressed = (ocr >> 30 & 1);
++    if (emmc_cmd(2, 0, R_2, 0))
++        return 4;
++    if (emmc_cmd(3, EMMC_RCA << 16, R_1, 0))
++        return 5;
++    if (emmc_cmd(9, EMMC_RCA << 16, R_2, 0))
++        return 6;
++    for (i = 0; i < 4; i++)
++        emmc.csd[i] = emmc_rd(SDHCI_RESP + i * 4);
++    if (emmc_cmd(7, EMMC_RCA << 16, R_1B, 0))
++        return 7;
++    if (emmc_clock(8))                                  /* 24 MHz: every eMMC takes 26 */
++        return 8;
++    if (emmc_read_cmd(8, 0, 1, buffer))                 /* EXT_CSD */
++        return 9;
++    emmc.sectors = buffer[53];                          /* byte 212: SEC_COUNT */
++    if (!emmc.sectors)
++        return 10;
++    emmc.ready = 1;
++    return 0;
++}
 --- base4/bsd/kern/kern_exec.c
 +++ work/bsd/kern/kern_exec.c
 @@ -3511,6 +3511,12 @@
@@ -23,6 +601,36 @@
  	if (error)
  		panic("Process 1 exec of %s failed, errno %d",
  		      init_program_name, error);
+--- base4/iokit/bsddev/IOKitBSDInit.cpp
++++ work/iokit/bsddev/IOKitBSDInit.cpp
+@@ -48,6 +48,10 @@
+ 
+ extern dev_t mdevadd(int devid, uint64_t base, unsigned int size, int phys);
+ extern dev_t mdevlookup(int devid);
++#ifdef BOARD_CONFIG_SC6820I
++extern void SC6820i_disk_init(void);
++extern int SC6820i_disk_lookup(const char *name, dev_t *dev);
++#endif
+ extern void mdevremoveall(void);
+ extern void di_root_ramfile(IORegistryEntry * entry);
+ 
+@@ -398,6 +402,16 @@
+ 		}
+ 	}
+ 	
++#ifdef BOARD_CONFIG_SC6820I
++	SC6820i_disk_init();
++	if (SC6820i_disk_lookup(rdBootVar, root)) {
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++#endif
++
+ //
+ //	Now check if we are trying to root on a memory device
+ //
 --- base4/osfmk/arm/armv/cpufunc-v7.s
 +++ work/osfmk/arm/armv/cpufunc-v7.s
 @@ -48,22 +48,23 @@

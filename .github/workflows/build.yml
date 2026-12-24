@@ -32,6 +32,8 @@ jobs:
           mv "xnu-$XNU_COMMIT" xnu-src
           cd xnu-src
           for p in ../patches/*.patch; do [ -e "$p" ] || continue; echo "== $p"; patch -p1 < "$p"; done
+      - name: Test the eMMC driver core
+        run: clang -Wall -I xnu-src/bsd/dev emmctest/test.c -o emmctest.out && ./emmctest.out
       - name: Build
         run: bash build.sh xnu-src "$BOARD"
       - name: RAM disk
