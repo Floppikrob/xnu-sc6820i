@@ -153,7 +153,11 @@ void cmain(void){
     a[0] = 1u | (2u << 16); a[1] = VIRT; a[2] = PHYS; a[3] = MEMSZ; a[4] = top;
     a[5] = FB; a[6] = 1; a[7] = 480 * 4; a[8] = 480; a[9] = 800; a[10] = 32;
     a[11] = 0; a[12] = P2V(tree - 0x40000000u); a[13] = dtlen;
+#ifdef SIM
+    static const char cmd[] = "-v debug=0x8 qemu=1";
+#else
     static const char cmd[] = "-v debug=0x8";
+#endif
     for (u32 i = 0; i < sizeof cmd; i++) ((volatile u8 *)&a[14])[i] = (u8)cmd[i];
 
     u32 t = P2L(top); zero(t, 0x4000); volatile u32 *e = (volatile u32 *)t;
