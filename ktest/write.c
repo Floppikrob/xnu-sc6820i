@@ -30,6 +30,16 @@ __attribute__((used)) void start_c(void)
     r = S2(136, "/test/dir", 0755); check_r("a new folder", r, r == 0);
     r = S2(128, "/test/new", "/test/dir/moved"); check_r("rename", r, r == 0);
     r = fd = S3(5, "/test/old", 2, 0); ok = S3(4, fd, "NEW", 3) == 3; S1(6, fd); check_r("three bytes of an old file", r, r >= 0 && ok);
+    r = fd = S3(5, "/test/small", 0x602, 0644);                                     /* pieces of every length and alignment */
+    for (i = 1, ok = r >= 0; i <= 61; i++) { u32 k; u8 *p = (u8 *)page + i % 5; for (k = 0; k < (u32)i; k++) p[k] = (u8)(i * 7 + k);
+        ok &= S3(4, fd, p, i) == i; for (k = 0; k < (u32)i; k++) ok &= p[k] == (u8)(i * 7 + k); }
+    check_r("small pieces written, the program's memory unchanged", r, ok);
+    sys(199, (u32)fd, 0, 0, 0, 0, 0, 0);                                            /* lseek to the start */
+    for (i = 1, ok = r >= 0; i <= 61; i++) { u32 k; u8 *p = (u8 *)page + i % 3; p[i] = 0xEE; ok &= S3(3, fd, p, i) == i;
+        for (k = 0; k < (u32)i; k++) ok &= p[k] == (u8)(i * 7 + k); ok &= p[i] == 0xEE; }
+    check_r("small pieces read back", r, ok);
+    r = S3(4, fd, 0x10, 100); check_r("writing from a bad address", r, r == -14);
+    sys(199, (u32)fd, 0, 0, 0, 0, 0, 0); r = S3(3, fd, 0x10, 100); check_r("reading to a bad address", r, r == -14); S1(6, fd);
     r = S1(10, "/test/gone"); check_r("a file is deleted", r, r == 0);
     r = remount(1); check_r("read-only again", r, r == 0);
     r = S3(5, "/test/new", 0x601, 0644); check_r("writing is refused again", r, r == -30);

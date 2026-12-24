@@ -2077,6 +2077,17 @@
  	mov r0, #0
  #ifdef MULTIPROCESSOR
  	mcr	p15, 0, r0, c8, c3, 0	@ flush I+D tlb all
+--- base4/osfmk/arm/bcopyinout.s
++++ work/osfmk/arm/bcopyinout.s
+@@ -1038,7 +1038,7 @@
+     subs    r2, r2, #2
+     ldrb    r3, [r0], #1
+     ldrbpl  r12, [r0], #1
+-    strb    r3, [r0], #1
++    strb    r3, [r1], #1
+     strbpl  r12, [r1], #1
+     bhi     .Lcopyio_copy2
+ .Lcopyio_exit:
 --- base4/osfmk/arm/commpage/commpage.c
 +++ work/osfmk/arm/commpage/commpage.c
 @@ -51,7 +51,7 @@
@@ -2187,6 +2198,32 @@
      orr     r1, r3, r12
      ands    r2, r12, r3
      streq   r1, [r0]
+--- base4/osfmk/arm/loose_ends.c
++++ work/osfmk/arm/loose_ends.c
+@@ -433,14 +433,16 @@
+         snk64 = phys_to_virt(snk64);
+ 
+     /*
+-     * If it's a kernel copy, use ovbcopy. 
++     * The virtual side belongs to the program unless cppvKmap is set. Its address
++     * may be bad: copyin and copyout notice that.
+      */
+-    if (!(which & (cppvKmap | cppvPsrc)))
+-        copyout(src64, snk64, size);
+-    else if (!(which & (cppvKmap | cppvPsrc)))
+-        copyin(src64, snk64, size);
+-    else
+-        bcopy(src64, snk64, size);
++    if (bothphys || (which & cppvKmap))
++        bcopy((void *)(uintptr_t) src64, (void *)(uintptr_t) snk64, size);
++    else if (which & cppvPsrc) {
++        if (copyout((void *)(uintptr_t) src64, (user_addr_t) snk64, size))
++            return KERN_FAILURE;
++    } else if (copyin((user_addr_t) src64, (char *)(uintptr_t) snk64, size))
++        return KERN_FAILURE;
+ 
+     return KERN_SUCCESS;
+ }
 --- base4/osfmk/arm/machine_routines_asm.s
 +++ work/osfmk/arm/machine_routines_asm.s
 @@ -199,15 +199,18 @@
