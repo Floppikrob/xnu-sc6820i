@@ -63,7 +63,10 @@ def watch(secs):
             if 'panic' in f: break
         g.cmd('z0,%x,%d' % (r[15], size)); g.cmd('s'); g.cmd('Z0,%x,%d' % (r[15], size))
     if bad == 0:
-        g.s.sendall(b'\x03'); g.recv(10); r = g.regs(); print('pc', nm(r[15]), 'lr', nm(r[14]), 'sp %x' % r[13]); g.bt(r[7])
+        g.s.sendall(b'\x03')
+        try: print('stop reply', g.recv(3))
+        except (socket.timeout, TimeoutError): print('already stopped')
+        r = g.regs(); print('pc', nm(r[15]), 'lr', nm(r[14]), 'sp %x' % r[13]); g.bt(r[7])
         for name, sp in stacks.items():
             print('stack of', name, '%x' % sp); m = g.mem(sp - 0x300, 0x300) or b''; w = struct.unpack('<%dI' % (len(m) // 4), m)
             for i, x in enumerate(w):
