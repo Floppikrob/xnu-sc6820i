@@ -68,6 +68,7 @@ jobs:
             build.log
             rootfs.img
             ios.img
+            testroot/sbin/launchd
             uitest/*.png
             xnu-src/BUILD/obj/*/mach_kernel*
             xnu-src/BUILD/obj/*/osfmk/RELEASE/assym.s

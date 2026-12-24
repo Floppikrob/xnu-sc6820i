@@ -16,7 +16,7 @@ static u32 skip;
 __attribute__((used)) void handler_c(void (*fn)(int), int style, int sig, int *info, struct uctx *u)
 {
     u32 *m = (u32 *)u->mctx;            /* exception state (3 words), then r0-r12, sp, lr, pc, cpsr */
-    __asm__ volatile(".fpu neon\n vmov.i8 q4, #0x55\n vmov.i8 q5, #0x55" : : : "d8", "d9", "d10", "d11");
+    __asm__ volatile("vmov.i8 q4, #0x55\n vmov.i8 q5, #0x55" : : : "d8", "d9", "d10", "d11");
     got_sig = sig; got_style = style; info_sig = info[0];
     uctx_ok = u->mcsize == (3 + 17 + 65) * 4;
     m[3 + 15] += skip;                  /* step over the bad instruction */
@@ -38,9 +38,9 @@ static void signals(void)
     S2(37, S0(20), 30);
     check("signal, ARM entry", got_sig == 30 && info_sig == 30 && uctx_ok);
     got_sig = 0; catch_(31, tramp_thumb, 0x40);
-    __asm__ volatile(".fpu neon\n vdup.32 q4, %0" : : "r"(keep) : "d8", "d9");
+    __asm__ volatile("vdup.32 q4, %0" : : "r"(keep) : "d8", "d9");
     S2(37, S0(20), 31);
-    __asm__ volatile(".fpu neon\n vmov %0, s17" : "=r"(r) : : );
+    __asm__ volatile("vmov %0, s17" : "=r"(r) : : );
     check("signal, Thumb entry", got_sig == 31);
     check_r("signal keeps NEON registers", r, (u32)r == keep);
     got_sig = 0; skip = 4; catch_(11, tramp_arm, 0x40); catch_(10, tramp_arm, 0x40);
@@ -85,10 +85,10 @@ static void neon(void)
     for (i = 0; i < 3; i++)
         if (!(pid[i] = fork_())) {
             u32 v = 0x1111u * (u32)(i + 1), w;
-            __asm__ volatile(".fpu neon\n vdup.32 q8, %0\n vdup.32 q1, %0" : : "r"(v) : "d16", "d17", "d2", "d3");
+            __asm__ volatile("vdup.32 q8, %0\n vdup.32 q1, %0" : : "r"(v) : "d16", "d17", "d2", "d3");
             for (k = 0; k < 20; k++) {
                 sleep_ms(5);
-                __asm__ volatile(".fpu neon\n vadd.i32 q9, q8, q1\n vmov.32 %0, d19[1]" : "=r"(w) : : "d18", "d19");
+                __asm__ volatile("vadd.i32 q9, q8, q1\n vmov.32 %0, d19[1]" : "=r"(w) : : "d18", "d19");
                 if (w != v * 2) exit_(1);
             }
             exit_(0);
