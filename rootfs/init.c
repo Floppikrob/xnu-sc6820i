@@ -321,10 +321,33 @@ static void run_line(char *s)
     }
     puts_("]\n");
 }
+/* Another program takes this one's place. A child keeps the watchdog away for five minutes. */
+static void hand_over(char *path)
+{
+    static char *arg[2], *env[1];
+    int i, r;
+
+    arg[0] = path;
+    puts_("\n*** "); puts_(path); puts_(" becomes process "); num(sys(SYS_getpid, 0, 0, 0, 0, 0, 0)); puts_(" ***\n");
+    if (!fork_()) {
+        for (i = 3; i < 32; i++)
+            if (i != alive)
+                sys(SYS_close, (u32)i, 0, 0, 0, 0, 0);
+        rest(300000);
+        sys(SYS_exit, 0, 0, 0, 0, 0, 0);
+    }
+    for (i = 3; i < 32; i++)
+        sys(SYS_close, (u32)i, 0, 0, 0, 0, 0);
+    r = sys(SYS_execve, (u32)path, (u32)arg, (u32)env, 0, 0, 0);
+    puts_("cannot start: error "); num(-r); puts_("\n");
+}
+
+/* The same program as a service of launchd: reads its own list and then shows the graphics. */
+static const char *list_name = "/etc/starplus.run";
 static void run_list(void)
 {
     static char list[2048];
-    int i, from = 0, n, fd = sys(SYS_open, (u32)"/etc/starplus.run", 0, 0, 0, 0, 0);
+    int i, from = 0, n, fd = sys(SYS_open, (u32)list_name, 0, 0, 0, 0, 0);
 
     if (fd < 0)
         return;
@@ -344,7 +367,9 @@ static void run_list(void)
                     s = s * 10 + list[k] - '0';
                 puts_("\nnext in "); num(s); puts_(" s\n");
                 rest(s * 1000);
-            } else if (list[from] && list[from] != '#')
+            } else if (list[from] == '=')          /* =/sbin/launchd.apple: becomes process 1 */
+                hand_over(list + from + 1);
+            else if (list[from] && list[from] != '#')
                 run_line(list + from);
             from = i + 1;
         }
@@ -361,6 +386,13 @@ __attribute__((used)) void start_c(void)
     if (console < 0)        /* no way to print: stop where the kernel reports it */
         *(volatile int *)4 = console;
 
+    if (sys(SYS_getpid, 0, 0, 0, 0, 0, 0) != 1) {
+        puts_("\n*** THE STAR PLUS SERVICE IS RUNNING, pid "); num(sys(SYS_getpid, 0, 0, 0, 0, 0, 0)); puts_(" ***\n");
+        list_name = "/etc/starplus.service";
+        run_list();
+        ui_run();
+        sys(SYS_exit, 1, 0, 0, 0, 0, 0);
+    }
     puts_("\n*** FIRST PROGRAM IS RUNNING ON GT-S7262 ***\n");
     puts_("pid: "); num(sys(SYS_getpid, 0, 0, 0, 0, 0, 0)); puts_("\n");
     show_sysctl("system: ", 1, 1);

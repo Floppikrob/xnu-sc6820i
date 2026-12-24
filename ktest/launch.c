@@ -1,0 +1,120 @@
+/* What launchd needs: Mach ports in a kqueue, the bootstrap port, audit sessions, spawning with attributes. */
+#include "sys.h"
+static int bad;
+static void check_r(const char *what, int r, int ok) { puts_(ok ? "  ok     " : "  FAILED "); puts_(what); puts_("\n"); if (!ok) { bad++; puts_("         result "); hex((u32)r); puts_("\n"); } }
+struct kev { u32 ident; short filter; u16 flags; u32 fflags; int data; u32 udata; };
+static int kev(int kq, const struct kev *in, struct kev *out, int sec) { int t[2] = { sec, 0 }; return sys(363, (u32)kq, (u32)in, in ? 1 : 0, (u32)out, out ? 1 : 0, (u32)t, 0); }
+static u32 task(void) { return trap(-28, 0, 0, 0, 0, 0); }
+static u32 msg_(void *m, u32 opt, u32 send, u32 recv, u32 port, u32 ms) { return (u32)call_(-31, (u32)m, opt, send, recv, port, ms, 0, 1); }
+static u32 new_port(u32 right) { u32 n = 0, r = trap(-16, task(), right, (u32)&n, 0, 0); return r ? 0 : n; }
+static u32 send_id(u32 port, int id) { u32 m[6] = { 19, 24, port, 0, 0, (u32)id }; return msg_(m, 1, 24, 0, 0, 0); }
+static u32 take_id(u32 port, u32 ms) { u32 m[32]; u32 r = msg_(m, 0x102, 0, sizeof m, port, ms); return r ? r : m[5]; }
+/* task_set_special_port and task_get_special_port, 4: the bootstrap port */
+static u32 set_bootstrap(u32 port)
+{
+    u32 reply = trap(-26, 0, 0, 0, 0, 0), r;
+    u32 m[32] = { 0x80000000u | 0x1513, 52, task(), reply, 0, 3410, 1, port, 0, 19u << 16, 0, 1, 4 };
+    r = msg_(m, 3, 52, sizeof m, reply, 0); return r ? r : m[8];
+}
+static u32 get_bootstrap(void)
+{
+    u32 reply = trap(-26, 0, 0, 0, 0, 0);
+    u32 m[32] = { 0x1513, 36, task(), reply, 0, 3409, 0, 1, 4 };
+    if (msg_(m, 3, 36, sizeof m, reply, 0) || !(m[0] >> 31)) return 0;
+    return m[7];
+}
+/* Laid out the way iOS 6's libSystem does it: 72 bytes. */
+struct attr { u16 flags, pad; u32 sigdef, sigmask, pgroup, bin[4], pcontrol, apptype, cpu[4], ports; u16 jflags, pad2; int prio, high; };
+struct action { u32 type, mask, port, behavior, flavor, which; };
+struct actions { int alloc, count; struct action a[2]; };
+static int spawn(int *pid, u16 flags, struct actions *acts)
+{
+    static struct attr at; static u32 d[6]; static char *av[] = { "/test/basic", "child", 0 }, *ev[] = { "X=1", 0 };
+    at.flags = flags | 4 | 8; at.sigdef = 0xFFFFFFFFu; at.apptype = 0; at.cpu[0] = 0xfe; at.jflags = 0; at.prio = -100; at.high = -1;
+    d[0] = sizeof at; d[1] = (u32)&at; d[2] = d[3] = 0; d[4] = acts ? 8 + 24 * (u32)acts->count : 0; d[5] = (u32)acts;
+    return sys(244, (u32)pid, (u32)av[0], (u32)d, (u32)av, (u32)ev, 0, 0);
+}
+static int remount(int flags)
+{
+    static u32 args[16]; int i;
+    for (i = 0; i < 16; i++) args[i] = 0;
+    args[1] = args[2] = 0xFFFFFFFFu; args[3] = 0xFFFF; args[4] = 0xFFFFFFFFu;
+    return S4(167, "hfs", "/", 0x10000 | flags, args);
+}
+static void ports(int kq)
+{
+    struct kev e = { 0, -8, 1, 0, 0, 77 }, o; u32 set = new_port(3), p = new_port(1), r; int pid, st;
+    check_r("a port set and a port", (int)p, set && p);
+    r = trap(-21, task(), p, p, 20, 0); check_r("a send right", (int)r, r == 0);
+    r = trap(-20, task(), p, set, 0, 0); check_r("the port joins the set", (int)r, r == 0);
+    e.ident = set; r = (u32)kev(kq, &e, 0, 0); check_r("kqueue watches the set", (int)r, r == 0);
+    r = (u32)kev(kq, 0, &o, 0); check_r("nothing there yet", (int)r, r == 0);
+    r = send_id(p, 1001); check_r("a message is sent", (int)r, r == 0);
+    r = (u32)kev(kq, 0, &o, 3); check_r("kqueue reports it", (int)r, r == 1 && o.ident == set && o.filter == -8 && o.udata == 77);
+    check_r("and names the port", o.data, (u32)o.data == p);
+    r = take_id(set, 1000); check_r("the message is taken from the set", (int)r, r == 1001);
+    r = set_bootstrap(p); check_r("the bootstrap port is set", (int)r, r == 0);
+    if (!(pid = fork_())) { u32 b = get_bootstrap(); exit_(b ? (int)(send_id(b, 1002) & 127) : 99); }
+    r = take_id(set, 3000); wait_(pid, &st);
+    check_r("a child talks to its parent through it", (int)r, r == 1002 && !st);
+    r = set_bootstrap(0); check_r("the bootstrap port is cleared", (int)r, r == 0);
+}
+static void children(int kq)
+{
+    struct kev e = { 0, -5, 1, 0x80000000u | 0x40000000u | 0x20000000u, 0, 5 }, o; int pid, st = 0, r; u32 rec[3] = { 0, 0, 0 }, info[40]; int pids[64];
+    if (!(pid = fork_())) { sleep_ms(200); exit_(7); }
+    e.ident = (u32)pid; r = kev(kq, &e, 0, 0); check_r("kqueue watches a child", r, r == 0);
+    r = sys(336, 2, (u32)pid, 3, 0, 0, (u32)info, 136); check_r("information about it", r, r == 136 && info[3] == (u32)pid && info[4] == (u32)S0(20));
+    r = sys(336, 1, 1, 0, 0, 0, (u32)pids, sizeof pids); check_r("a list of all processes", r, r >= 12);
+    r = sys(440, 2, (u32)pid, 0, (u32)rec, 12, 0, 0); check_r("a memory priority", r, r == 0);
+    r = sys(440, 2, (u32)pid, 0, (u32)rec, 8, 0, 0); check_r("a bad one is refused", r, r == -22);
+    r = kev(kq, 0, &o, 3); check_r("its end is reported", r, r == 1 && o.ident == (u32)pid && o.fflags >> 31);
+    wait_(pid, &st); check_r("its code", st, st == 7 << 8);
+}
+static void sessions(void)
+{
+    static u32 ai[12]; struct actions a; u32 port, p = new_port(1); int r, pid = 0, st = 0;
+    r = S2(357, ai, 48); check_r("getaudit_addr", r, r == 0);
+    port = (u32)S0(428); check_r("audit_session_self", (int)port, (int)port > 0);
+    r = S1(429, port); check_r("audit_session_join", r, r >= 0);
+    r = spawn(&pid, 0, 0); check_r("posix_spawn with attributes", r, r == 0 && pid > 1);
+    if (!r) { wait_(pid, &st); check_r("it ran", st, st == 42 << 8); }
+    trap(-21, task(), p, p, 20, 0);
+    a.alloc = a.count = 2; memset(a.a, 0, sizeof a.a); a.a[0].type = 2; a.a[0].port = port; a.a[1].type = 3; a.a[1].port = p;
+    pid = 0; r = spawn(&pid, 0, &a); check_r("posix_spawn into a session", r, r == 0 && pid > 1);
+    if (!r) { wait_(pid, &st); check_r("it ran", st, st == 42 << 8); }
+    if (!(pid = fork_())) { r = spawn(0, 0x40, 0); exit_(-r); }
+    wait_(pid, &st); check_r("fork, then posix_spawn in place", st, st == 42 << 8);
+    if (!(pid = fork_())) { r = spawn(&st, 0x40 | 0x80, 0); exit_(-r); }
+    sleep_ms(300); r = S4(7, pid, &st, 1, 0); check_r("a program that starts suspended waits", r, r == 0);
+    S2(37, pid, 19); r = wait_(pid, &st); check_r("and goes on when told", st, r == pid && st == 42 << 8);
+}
+static void sockets(int kq)
+{
+    static struct { u8 len, family; char path[104]; } sa = { 106, 1, "/tmp/launchd-test" };
+    struct kev e = { 0, -1, 1, 0, 0, 9 }, o; int s, r, fd, c, pid, st; u32 port = 0; char b[8];
+    r = remount(0); check_r("the volume is writable", r, r == 0);
+    s = S3(97, 1, 1, 0); check_r("a local socket", s, s >= 0);
+    r = S3(104, s, &sa, 106); check_r("bind", r, r == 0);
+    r = S2(106, s, 128); check_r("listen", r, r == 0);
+    e.ident = (u32)s; r = kev(kq, &e, 0, 0); check_r("kqueue watches it", r, r == 0);
+    if (!(pid = fork_())) { c = S3(97, 1, 1, 0); r = S3(98, c, &sa, 106); S3(4, c, "hello", 5); exit_(r ? 1 : 0); }
+    r = kev(kq, 0, &o, 3); check_r("a caller is reported", r, r == 1 && o.ident == (u32)s);
+    c = S3(30, s, 0, 0); check_r("accept", c, c >= 0);
+    r = S3(3, c, b, 8); check_r("its words", r, r == 5 && same((u8 *)b, (const u8 *)"hello", 5)); wait_(pid, &st);
+    r = S2(430, s, &port); check_r("a file as a port", r, r == 0 && port);
+    fd = S1(431, port); check_r("and back", fd, fd > s);
+    S1(6, s); S1(6, c); S1(6, fd); r = S1(10, sa.path); check_r("unlink", r, r == 0);
+    r = remount(1); check_r("the volume is read-only again", r, r == 0);
+}
+__attribute__((used)) void start_c(void)
+{
+    int kq, r, id[2] = { 0, 0 };
+    puts_("launchd checks\n");
+    kq = S0(362); check_r("kqueue", kq, kq >= 0);
+    ports(kq); children(kq); sessions(); sockets(kq);
+    r = S1(50, "root"); check_r("setlogin", r, r == 0 || r == -1); (void)id;
+    puts_(bad ? "SOME LAUNCHD CHECKS FAILED\n" : "ALL LAUNCHD CHECKS PASSED\n");
+    exit_(bad);
+}
+__asm__(".text\n.arm\n.align 2\n.globl _start\n_start:\n sub sp, sp, #16\n bic sp, sp, #7\n mov r7, #0\n bl _start_c\n b .\n");

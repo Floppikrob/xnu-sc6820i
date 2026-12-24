@@ -1917,7 +1917,18 @@
 +#endif
 --- base4/bsd/kern/kern_exec.c
 +++ work/bsd/kern/kern_exec.c
-@@ -3511,6 +3511,12 @@
+@@ -1454,6 +1454,10 @@
+ 			ret = audit_session_spawnjoin(p, port);
+ 			break;
+ #endif
++		case PSPA_IMP_WATCHPORTS:
++			/* a hint for the scheduler, which has no use for it */
++			ipc_port_release_send(port);
++			break;
+ 		default:
+ 			ret = EINVAL;
+ 			break;
+@@ -3511,6 +3515,12 @@
      	strncpy(init_program_name, "/sbin/launchd", sizeof("/sbin/launchd"));
  
      kprintf("attempting to start init of %s\n", init_program_name);
@@ -1930,7 +1941,7 @@
  
  	(void) copyout((caddr_t) init_program_name, CAST_USER_ADDR_T(init_addr),
  			(unsigned) sizeof(init_program_name)+1);
-@@ -3559,7 +3565,9 @@
+@@ -3559,7 +3569,9 @@
  	 */
  	set_security_token(p);
  
@@ -1940,6 +1951,41 @@
  	if (error)
  		panic("Process 1 exec of %s failed, errno %d",
  		      init_program_name, error);
+--- base4/bsd/kern/proc_info.c
++++ work/bsd/kern/proc_info.c
+@@ -159,6 +159,32 @@
+ }
+ 
+ 
++/*
++ * iOS 6: launchd gives every service a memory priority (command 2, a 12-byte record).
++ * Nothing here kills programs by that priority yet, so it is only checked.
++ */
++int
++memorystatus_control(struct proc *p, struct memorystatus_control_args *uap, int32_t *retval)
++{
++	uint32_t record[3];
++	proc_t target;
++	int error;
++
++	if ((error = proc_suser(p)))
++		return error;
++	if (uap->command != 2)
++		return ENOTSUP;
++	if (uap->buffersize != sizeof(record))
++		return EINVAL;
++	if ((error = copyin(uap->buffer, record, sizeof(record))))
++		return error;
++	if ((target = proc_find(uap->pid)) == PROC_NULL)
++		return ESRCH;
++	proc_rele(target);
++	*retval = 0;
++	return 0;
++}
++
+ int 
+ proc_info_internal(int callnum, int pid, int flavor, uint64_t arg, user_addr_t buffer, uint32_t  buffersize, int32_t * retval)
+ {
 --- base4/bsd/kern/pthread_synch.c
 +++ work/bsd/kern/pthread_synch.c
 @@ -353,11 +353,13 @@
@@ -1980,6 +2026,23 @@
      }
  #else
  #error setup_wqthread  not defined for this architecture
+--- base4/bsd/kern/syscalls.master
++++ work/bsd/kern/syscalls.master
+@@ -670,3 +670,4 @@
+ 437	AUE_NULL	ALL	{ int nosys(void); } { old shared_region_slide_np }
+ 438	AUE_NULL	ALL	{ int shared_region_map_and_slide_np(int fd, uint32_t count, const struct shared_file_mapping_np *mappings, uint32_t slide, uint64_t* slide_start, uint32_t slide_size) NO_SYSCALL_STUB; }
+ 439	AUE_NULL	ALL	{ int kas_info(int selector, void *value, size_t *size); }
++440	AUE_NULL	ALL	{ int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, user_addr_t buffer, size_t buffersize) NO_SYSCALL_STUB; }
+--- base4/bsd/sys/spawn_internal.h
++++ work/bsd/sys/spawn_internal.h
+@@ -54,6 +54,7 @@
+ 	PSPA_SPECIAL = 0,
+ 	PSPA_EXCEPTION = 1,
+ 	PSPA_AU_SESSION = 2,
++	PSPA_IMP_WATCHPORTS = 3,	/* iOS 6 */
+ } pspa_t;
+ 
+ /*
 --- base4/config/IOKit.arm.exports
 +++ work/config/IOKit.arm.exports
 @@ -233,7 +233,7 @@
