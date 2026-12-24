@@ -2525,18 +2525,23 @@
  void cnputc_unbuffered(char c) {
 --- base4/osfmk/ipc/mach_msg.c
 +++ work/osfmk/ipc/mach_msg.c
-@@ -487,11 +487,11 @@
+@@ -487,11 +487,16 @@
  mach_msg_trap(
  	struct mach_msg_overwrite_trap_args *args)
  {
 -	kern_return_t kr;
 -	args->rcv_msg = (mach_vm_address_t)0;
 +	/* On ARM args are the caller's saved registers (rcv_msg is r8): leave them alone. */
-+	struct mach_msg_overwrite_trap_args own = *args;
-+	own.rcv_msg = (mach_vm_address_t)0;
++	struct mach_msg_overwrite_trap_args own;
++	const volatile uint32_t *from = (const volatile uint32_t *)args;	/* word by word: no NEON in the kernel */
++	unsigned int i;
  
 - 	kr = mach_msg_overwrite_trap(args);
 -	return kr;
++	for (i = 0; i < sizeof(own) / sizeof(uint32_t); i++)
++		((volatile uint32_t *)&own)[i] = from[i];
++	own.rcv_msg = (mach_vm_address_t)0;
++
 +	return mach_msg_overwrite_trap(&own);
  }
   
