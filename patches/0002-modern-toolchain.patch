@@ -220,6 +220,24 @@
  
  ${SOBJS}: assym.s
  
+--- base1/osfmk/kern/ipc_mig.c
++++ work/osfmk/kern/ipc_mig.c
+@@ -860,3 +860,15 @@
+  * The implementation of this part of MIG objects is coming
+  * "Real Soon Now"(TM).
+  */
++
++/*
++ * Current versions of mig call this when a reply fails its type check. The mig
++ * these sources were written for returned the error without any cleanup, so
++ * keep that behaviour: a malformed reply leaks its rights but is never used.
++ */
++void mach_msg_destroy_from_kernel(mach_msg_header_t *msg);
++
++void
++mach_msg_destroy_from_kernel(__unused mach_msg_header_t *msg)
++{
++}
 --- base1/osfmk/vm/vm_pageout.c
 +++ work/osfmk/vm/vm_pageout.c
 @@ -3022,7 +3022,7 @@
