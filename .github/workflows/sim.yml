@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Tools
         run: |
-          sudo apt-get update -q && sudo apt-get install -qy qemu-system-arm > /dev/null & 
+          sudo apt-get update -q && sudo apt-get install -qy qemu-system-arm hfsprogs > /dev/null & 
           pip install -q ziglang==0.17.1 capstone; wait
           gh run download "$RUN" -n build-log -D art; find art -name 'mach_kernel*' -type f -size +1M -exec cp {} kernel/ \;; cp $(find art -name rootfs.img) kernel/
           mkdir -p vol && cp $(find art -name ios.img) vol/ && echo 1 > vol/other && truncate -s 24M disk.bin
@@ -33,6 +33,9 @@ jobs:
           python -m ziglang cc -target arm-freestanding-eabi -mcpu=cortex_a5 -nostdlib -static -Wl,-T,sim/stub.ld sim/stub.S -o sim/stub.elf
           python -m ziglang objcopy -O binary -j .text sim/stub.elf sim/stub.bin; ls -l sim/stub.bin
           python sim/run.py ${{ inputs.seconds }}
+          echo "---- disk"; debugfs -R "blocks /ios.img" disk.bin 2>/dev/null > blocks.txt; ./ext4test.out after.bin ios.img after.img
+          python sim/check_disk.py disk.bin after.bin after.img blocks.txt && echo "DISK OK" || echo "DISK WRONG"
+          fsck.hfsplus -fn after.img && echo "FSCK OK" || echo "FSCK FAILED"
           echo "---- exceptions"; grep -c 'Taking exception' qemu.log || true; grep -A6 'Taking exception' qemu.log | head -60; grep -vE 'exception|^\.\.\.' qemu.log | sort | uniq -c | sort -rn | head -20
       - uses: actions/upload-artifact@v4
         if: always()

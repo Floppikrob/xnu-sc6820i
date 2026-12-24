@@ -13,6 +13,7 @@ static struct {
     int runs, max;
     uint32_t next;                  /* the next file sector expected */
     const char *why;
+    int recover;                    /* not unmounted cleanly: the journal may still move files */
 } ext4;
 
 #define EXT4_FAIL(text) do { ext4.why = (text); return -1; } while (0)
@@ -125,6 +126,7 @@ static int ext4_find(uint32_t start, uint32_t count, const char *name, struct ex
         EXT4_FAIL("not ext4");
     if (ext4_32(s + 24) > 2 || (ext4_32(s + 96) & ~0x246u) || !(ext4_32(s + 96) & 0x40))
         EXT4_FAIL("ext4 features that are not supported");     /* allowed: types, recover, extents, flex_bg */
+    ext4.recover = (ext4_32(s + 96) & 4) != 0;
     bs = 1024u << ext4_32(s + 24);
     ext4.spb = bs / 512;
     ext4.first_data = ext4_32(s + 20);

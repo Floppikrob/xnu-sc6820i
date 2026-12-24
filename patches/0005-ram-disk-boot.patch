@@ -70,10 +70,11 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,426 @@
+@@ -0,0 +1,511 @@
 +/*
-+ * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. READ ONLY: opening for writing
-+ * and every write request fail, and the core below has no command that writes.
++ * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. Only ios0 can be written:
++ * writing the others fails here, and the core below asks emmc_may_write, which
++ * knows no sectors but those of the iOS volume.
 + *
 + * Polled, no DMA and no interrupt, so nothing else has to work first.
 + */
@@ -110,6 +111,7 @@
 +static inline uint32_t emmc_rd(uint32_t off) { return *(volatile uint32_t *)(emmc_base + off); }
 +static inline void emmc_wr(uint32_t off, uint32_t value) { *(volatile uint32_t *)(emmc_base + off) = value; }
 +static inline uint64_t emmc_us(void) { return SC6820i_get_timebase(); }
++static int emmc_may_write(uint32_t sector, uint32_t blocks);
 +#include "sc6820i_emmc_core.h"
 +
 +static struct { uint32_t start, count, blksize; } part[MAX_PARTS];
@@ -118,13 +120,13 @@
 +static int disk_bmajor = -1, disk_cmajor = -1;
 +static uint32_t disk_sim;
 +static vm_offset_t sim_disk;
-+static int userdata_part;
++static int userdata_part, system_part;
 +
 +static const void *ext4_sector(uint32_t sector);
 +#include "sc6820i_ext4.h"
 +#define IOS_RUNS 512
 +static struct ext4_run ios_run[IOS_RUNS];
-+static int ios_runs;
++static int ios_runs, ios_writable;
 +
 +/* The simulator has no such controller: make up a partition table and numbered sectors. */
 +static void sim_read(uint32_t sector, uint32_t blocks, uint32_t *to)
@@ -153,6 +155,40 @@
 +                to[i] = sector;
 +        }
 +    }
++}
++
++/* The sectors must lie inside one piece of the iOS volume. */
++static int emmc_may_write(uint32_t sector, uint32_t blocks)
++{
++    int i;
++
++    if (!ios_writable || !blocks)
++        return 0;
++    for (i = 0; i < ios_runs; i++)
++        if (sector >= ios_run[i].disk && sector - ios_run[i].disk < ios_run[i].count
++            && blocks <= ios_run[i].count - (sector - ios_run[i].disk))
++            return 1;
++    return 0;
++}
++
++/* Called with disk_lock held; writes the sectors in bounce. */
++static int disk_write(uint32_t sector, uint32_t blocks)
++{
++    uint32_t i;
++
++    if (disk_sim) {
++        if (blocks > EMMC_MAX_BLOCKS || !emmc_may_write(sector, blocks) || sector < 8192
++            || sector + blocks > 8192 + SIM_DISK_BYTES / 512)
++            return -1;
++        for (i = 0; i < blocks * 128; i++)
++            ((volatile uint32_t *)(sim_disk + (sector - 8192) * 512))[i] = bounce[i];
++        return 0;
++    }
++    if (emmc_write(sector, blocks, bounce)) {
++        printf("emmc0: write of sector %u failed, command %u, status 0x%08x\n", sector, emmc.last_cmd, emmc.last_status);
++        return -1;
++    }
++    return 0;
 +}
 +
 +/* Called with disk_lock held; leaves the sectors in bounce. */
@@ -212,7 +248,7 @@
 +{
 +    if (minor(dev) >= MAX_PARTS || !part[minor(dev)].count)
 +        return ENXIO;
-+    return (flags & FWRITE) ? EROFS : 0;
++    return (flags & FWRITE) && !(minor(dev) == IOS_PART && ios_writable) ? EROFS : 0;
 +}
 +
 +static int disk_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
@@ -227,14 +263,16 @@
 +    return part[minor(dev)].blksize;
 +}
 +
-+/* Copies out of the partition in pieces that fit the bounce buffer. */
-+static int disk_copy(int m, uint64_t offset, uint32_t left, caddr_t to, struct uio *uio)
++/* Copies out of the partition, or into it, in pieces that fit the bounce buffer. */
++static int disk_copy(int m, uint64_t offset, uint32_t left, caddr_t to, struct uio *uio, int write)
 +{
 +    uint64_t size = (uint64_t) part[m].count * 512;
 +    int error = 0;
 +
 +    if (offset > size || left > size - offset)
 +        return EINVAL;
++    if (write && (m != IOS_PART || !ios_writable))
++        return EROFS;
 +    while (left && !error) {
 +        uint32_t skip = (uint32_t) offset & 511, n = sizeof(bounce) - skip, sectors, at;
 +
@@ -245,7 +283,17 @@
 +        if (n > sectors * 512 - skip)
 +            n = sectors * 512 - skip;
 +        lck_mtx_lock(disk_lock);
-+        if (disk_read(at, sectors))
++        if (write) {
++            /* A piece that does not fill its sectors needs what is there now. */
++            if ((skip || (n & 511)) && disk_read(at, sectors))
++                error = EIO;
++            else if (uio)
++                error = uiomove((caddr_t) bounce + skip, n, uio);
++            else
++                bcopy(to, (caddr_t) bounce + skip, n);
++            if (!error && disk_write(at, sectors))
++                error = EIO;
++        } else if (disk_read(at, sectors))
 +            error = EIO;
 +        else if (uio)
 +            error = uiomove((caddr_t) bounce + skip, n, uio);
@@ -262,14 +310,14 @@
 +
 +static void disk_strategy(struct buf *bp)
 +{
-+    int m = minor(buf_device(bp)), error = 0;
++    int m = minor(buf_device(bp)), error = 0, write = !(buf_flags(bp) & B_READ);
 +    uint32_t count = buf_count(bp), n = count;
 +    caddr_t va;
 +
 +    buf_setresid(bp, count);
 +    if (m >= MAX_PARTS || !part[m].count)
 +        error = ENXIO;
-+    else if (!(buf_flags(bp) & B_READ))
++    else if (write && (m != IOS_PART || !ios_writable))
 +        error = EROFS;
 +    else {
 +        uint64_t offset = (uint64_t) buf_blkno(bp) * part[m].blksize, size = (uint64_t) part[m].count * 512;
@@ -283,7 +331,7 @@
 +                if (buf_map(bp, &va))
 +                    error = ENOMEM;
 +                else {
-+                    error = disk_copy(m, offset, n, va, NULL);
++                    error = disk_copy(m, offset, n, va, NULL, write);
 +                    buf_unmap(bp);
 +                }
 +            }
@@ -298,24 +346,24 @@
 +
 +static int disk_rw(dev_t dev, struct uio *uio, __unused int ioflag)
 +{
-+    int m = minor(dev);
++    int m = minor(dev), write = uio_rw(uio) == UIO_WRITE;
 +    uint64_t size, left;
 +
 +    if (m >= MAX_PARTS || !part[m].count)
 +        return ENXIO;
-+    if (uio_rw(uio) != UIO_READ)
++    if (write && (m != IOS_PART || !ios_writable))
 +        return EROFS;
 +    size = (uint64_t) part[m].count * 512;
 +    if (uio_offset(uio) < 0)
 +        return EINVAL;
 +    if ((uint64_t) uio_offset(uio) >= size)
-+        return 0;
++        return write ? ENOSPC : 0;
 +    left = size - uio_offset(uio);
 +    if (left > (uint64_t) uio_resid(uio))
 +        left = uio_resid(uio);
 +    if (left > 0x1000000)
 +        left = 0x1000000;
-+    return disk_copy(m, uio_offset(uio), (uint32_t) left, NULL, uio);
++    return disk_copy(m, uio_offset(uio), (uint32_t) left, NULL, uio, write);
 +}
 +
 +static int disk_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag, struct proc *p)
@@ -339,7 +387,12 @@
 +        part[m].blksize = *(uint32_t *) data;
 +        return 0;
 +    case DKIOCISWRITABLE:
-+        *(uint32_t *) data = 0;
++        *(uint32_t *) data = m == IOS_PART && ios_writable;
++        return 0;
++    case DKIOCSYNCHRONIZECACHE:         /* every write waits for the card, whose cache stays off */
++        return 0;
++    case DKIOCGETMAXBLOCKCOUNTWRITE:
++        *(uint64_t *) data = EMMC_MAX_BLOCKS;
 +        return 0;
 +    case DKIOCGETBLOCKCOUNT32:
 +        *(uint32_t *) data = part[m].count / (part[m].blksize / 512);
@@ -372,8 +425,8 @@
 +        snprintf(name, sizeof(name), "emmc0p%d", m);
 +    else
 +        snprintf(name, sizeof(name), "emmc0");
-+    (void) devfs_make_node(makedev(disk_bmajor, m), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0400, "%s", name);
-+    (void) devfs_make_node(makedev(disk_cmajor, m), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0400, "r%s", name);
++    (void) devfs_make_node(makedev(disk_bmajor, m), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, m == IOS_PART ? 0600 : 0400, "%s", name);
++    (void) devfs_make_node(makedev(disk_cmajor, m), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, m == IOS_PART ? 0600 : 0400, "r%s", name);
 +    printf("%s %u+%u %s\n", name, start, count, label);
 +}
 +
@@ -410,16 +463,43 @@
 +        disk_add(i + 1, from, to - from + 1, label);
 +        if (!strncmp(label, "userdata", sizeof(label)))
 +            userdata_part = i + 1;
++        if (!strncmp(label, "system", sizeof(label)))
++            system_part = i + 1;
 +    }
 +}
 +
-+/* Looks for ios.img; it must hold an HFS+ or HFSX volume. */
++/* An iOS volume that fills a whole partition, in place of Android's. Called with disk_lock held. */
++static int disk_ios_partition(int m)
++{
++    const unsigned char *h = (const unsigned char *) bounce;
++    uint32_t bs, blocks;
++
++    if (!m || part[m].count < 64 || disk_read(part[m].start + 2, 1) || h[0] != 'H' || (h[1] != 'X' && h[1] != '+'))
++        return 0;
++    bs = (uint32_t) h[40] << 24 | h[41] << 16 | h[42] << 8 | h[43];
++    blocks = (uint32_t) h[44] << 24 | h[45] << 16 | h[46] << 8 | h[47];
++    if (bs < 512 || (bs & (bs - 1)) || !blocks || (uint64_t) bs / 512 * blocks > part[m].count) {
++        printf("ios0: the volume in partition %d has a wrong size\n", m);
++        return 0;
++    }
++    ios_run[0].file = 0;
++    ios_run[0].disk = part[m].start;
++    ios_run[0].count = bs / 512 * blocks;
++    ios_runs = 1;
++    ios_writable = 1;
++    printf("ios0: partition %d\n", m);
++    disk_add(IOS_PART, ios_run[0].disk, ios_run[0].count, "iOS, writable");
++    return 1;
++}
++
++/* Looks for a volume in a partition, then for ios.img; it must hold an HFS+ or HFSX volume. */
 +static void disk_find_ios(void)
 +{
 +    uint32_t sectors, n = 1;
 +    const unsigned char *h;
++    int i;
 +
-+    if (!userdata_part)
++    if (disk_ios_partition(system_part) || disk_ios_partition(userdata_part) || !userdata_part)
 +        return;
 +    ios_runs = ext4_find(part[userdata_part].start, part[userdata_part].count, "ios.img", ios_run, IOS_RUNS, &sectors);
 +    if (ios_runs <= 0) {
@@ -434,7 +514,12 @@
 +        return;
 +    }
 +    printf("ios0: ios.img in %d pieces\n", ios_runs);
-+    disk_add(IOS_PART, ios_run[0].disk, sectors, "iOS");
++    /* The pieces must be apart from everything else, and settled: no journal left to replay. */
++    for (i = 0, ios_writable = !ext4.recover; i < ios_runs; i++)
++        if (ios_run[i].disk < part[userdata_part].start || ios_run[i].count > part[userdata_part].count
++            || ios_run[i].disk - part[userdata_part].start > part[userdata_part].count - ios_run[i].count)
++            ios_writable = 0;
++    disk_add(IOS_PART, ios_run[0].disk, sectors, ios_writable ? "iOS, writable" : "iOS, read only");
 +}
 +
 +void SC6820i_disk_init(void)
@@ -499,16 +584,17 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_emmc_core.h
 +++ work/bsd/dev/sc6820i_emmc_core.h
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,300 @@
 +/*
-+ * eMMC on an SDHCI controller: polled, 1 bit wide, READ ONLY.
++ * eMMC on an SDHCI controller: polled, 1 bit wide.
 + *
 + * The includer supplies emmc_rd(offset), emmc_wr(offset, value) for 32-bit
-+ * registers and emmc_us(), a microsecond clock. repo/emmctest runs this file
++ * registers, emmc_us(), a microsecond clock, and emmc_may_write(sector, blocks). repo/emmctest runs this file
 + * against a model of the controller.
 + *
-+ * Nothing here can change the flash: emmc_cmd refuses every command that is not
-+ * on the list below, and the list has no write, erase, lock or SWITCH command.
++ * Only emmc_write can change the flash, and only sectors that emmc_may_write
++ * allows. emmc_cmd refuses every command that is not on the list below: there is
++ * no erase, lock or SWITCH command, and the write commands need emmc.writing.
 + */
 +#define SDHCI_BLOCK     0x04
 +#define SDHCI_ARG       0x08
@@ -527,6 +613,7 @@
 +
 +#define INT_CMD         0x00000001u
 +#define INT_XFER        0x00000002u
++#define INT_WRITE_READY 0x00000010u
 +#define INT_READ_READY  0x00000020u
 +#define INT_ERRORS      0xFFFF8000u
 +
@@ -539,11 +626,12 @@
 +
 +#define EMMC_ALLOWED    (1u << 0 | 1u << 1 | 1u << 2 | 1u << 3 | 1u << 7 | 1u << 8 | 1u << 9 \
 +                         | 1u << 12 | 1u << 13 | 1u << 17 | 1u << 18)
++#define EMMC_WRITES     (1u << 24 | 1u << 25)
 +#define EMMC_RCA        1u
 +#define EMMC_MAX_BLOCKS 128
 +
 +static struct {
-+    uint32_t ready, sectors, sector_addressed, last_status, last_cmd;
++    uint32_t ready, sectors, sector_addressed, last_status, last_cmd, writing;
 +    uint32_t csd[4];
 +} emmc;
 +
@@ -596,7 +684,7 @@
 +
 +static int emmc_cmd(uint32_t index, uint32_t arg, uint32_t flags, uint32_t mode)
 +{
-+    if (index > 31 || !(EMMC_ALLOWED & (1u << index)))
++    if (index > 31 || !((EMMC_ALLOWED | (emmc.writing ? EMMC_WRITES : 0)) & (1u << index)))
 +        return -1;
 +    emmc.last_cmd = index;
 +    if (emmc_wait(SDHCI_STATE, (flags & F_DATA) || (flags & 3) == 3 ? 3 : 1, 0, 100000)) {
@@ -617,7 +705,7 @@
 +    return 0;
 +}
 +
-+/* CMD8, CMD17 and CMD18: the only commands that move data, all towards us. */
++/* CMD8, CMD17 and CMD18: data towards us. */
 +static int emmc_read_cmd(uint32_t index, uint32_t arg, uint32_t blocks, uint32_t *to)
 +{
 +    uint32_t i, n;
@@ -658,6 +746,74 @@
 +        emmc_reset_lines();
 +    }
 +    return -1;
++}
++
++/* The card has finished programming and reports no error. */
++static int emmc_settled(void)
++{
++    uint64_t end = emmc_us() + 5000000;
++    uint32_t s;
++
++    do {
++        if (emmc_cmd(13, EMMC_RCA << 16, R_1, 0))
++            return -1;
++        s = emmc_rd(SDHCI_RESP);
++        if (s & 0xFDF90080u) {
++            emmc.last_status = s;
++            return -1;
++        }
++        if ((s & 0x1F00) == 0x900)                      /* transfer state, ready for data */
++            return 0;
++    } while (emmc_us() < end);
++    emmc.last_status = s;
++    return -1;
++}
++
++/* CMD24 and CMD25: data to the card. */
++static int emmc_write_cmd(uint32_t index, uint32_t arg, uint32_t blocks, const uint32_t *from)
++{
++    uint32_t i, n;
++
++    emmc_wr(SDHCI_BLOCK, 0x7200u | blocks << 16);
++    if (emmc_cmd(index, arg, R_1 | F_DATA, blocks > 1 ? 0x26 : 0))
++        return -1;
++    if (emmc_rd(SDHCI_RESP) & 0xFDF90080u) {
++        emmc.last_status = emmc_rd(SDHCI_RESP);
++        return -1;
++    }
++    for (n = 0; n < blocks; n++) {
++        if (emmc_wait_int(INT_WRITE_READY, 2000000))
++            return -1;
++        emmc_wr(SDHCI_INT, INT_WRITE_READY);
++        for (i = 0; i < 128; i++)
++            emmc_wr(SDHCI_DATA, *from++);
++    }
++    if (emmc_wait_int(INT_XFER, 5000000))
++        return -1;
++    emmc_wr(SDHCI_INT, INT_XFER);
++    return emmc_settled();
++}
++
++static int emmc_write(uint32_t sector, uint32_t blocks, const uint32_t *from)
++{
++    int try, r = -1;
++
++    if (!emmc.ready || !blocks || blocks > EMMC_MAX_BLOCKS
++        || sector >= emmc.sectors || blocks > emmc.sectors - sector || !emmc_may_write(sector, blocks))
++        return -1;
++    for (try = 0; try < 3 && r; try++) {
++        emmc.writing = 1;
++        r = emmc_write_cmd(blocks > 1 ? 25 : 24,
++                           emmc.sector_addressed ? sector : sector * 512, blocks, from);
++        emmc.writing = 0;
++        if (r) {
++            emmc_reset_lines();
++            (void) emmc_cmd(12, 0, R_1B, 0);
++            emmc_reset_lines();
++            (void) emmc_settled();
++        }
++    }
++    return r;
 +}
 +
 +/* Base clock divided by 2 * n. The divider only gets larger if the base is lower than thought. */
@@ -731,7 +887,7 @@
 +}
 --- base4/bsd/dev/sc6820i_ext4.h
 +++ work/bsd/dev/sc6820i_ext4.h
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,188 @@
 +/*
 + * Finds one file in the top folder of an ext4 volume and lists where its data
 + * lies on the disk. Only reads. The includer provides:
@@ -747,6 +903,7 @@
 +    int runs, max;
 +    uint32_t next;                  /* the next file sector expected */
 +    const char *why;
++    int recover;                    /* not unmounted cleanly: the journal may still move files */
 +} ext4;
 +
 +#define EXT4_FAIL(text) do { ext4.why = (text); return -1; } while (0)
@@ -859,6 +1016,7 @@
 +        EXT4_FAIL("not ext4");
 +    if (ext4_32(s + 24) > 2 || (ext4_32(s + 96) & ~0x246u) || !(ext4_32(s + 96) & 0x40))
 +        EXT4_FAIL("ext4 features that are not supported");     /* allowed: types, recover, extents, flex_bg */
++    ext4.recover = (ext4_32(s + 96) & 4) != 0;
 +    bs = 1024u << ext4_32(s + 24);
 +    ext4.spb = bs / 512;
 +    ext4.first_data = ext4_32(s + 20);

@@ -16,7 +16,7 @@ for i in range(8): cmd('pmemsave 0x9f200000 1536000 ui%d.bin' % i); time.sleep(1
 print(cmd('info registers')); cmd('stop'); cmd('pmemsave 0x9f000000 1536000 fb.bin'); time.sleep(1); 
 for n in ('_debug_buf', '_smsg_bufc', '_msgbufc', '_smsg'):
     if n in k.S: cmd('pmemsave 0x%x 32768 %s.mem' % (k.S[n][0] + 0x6000000, n))
-s.sendall(b'quit\n'); q.wait(20)
+cmd('pmemsave 0x81600000 25165824 after.bin'); s.sendall(b'quit\n'); q.wait(20)
 ch = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
 def png(src, dst):
     px = struct.unpack('<384000I', open(src, 'rb').read())
