@@ -44,7 +44,8 @@ def watch(secs):
     end = time.time() + secs; bad = 0; seen = {}
     while bad < 3 and time.time() < end:
         try: g.cmd('c', max(1, end - time.time()))
-        except (socket.timeout, TimeoutError): print('no more stops, looking where it is')
+        except (socket.timeout, TimeoutError):
+            print('no more stops, looking where it is')
             for _ in range(4):
                 g.s.sendall(b'\x03'); g.recv(5); r = g.regs(); print('pc', '%08x' % r[15], nm(r[15]), 'lr', nm(r[14]), 'cpsr', g.cmd('p19')); g.bt(r[7]); g.s.sendall(b'$c#63'); time.sleep(.3)
             g.s.sendall(b'\x03'); g.recv(5); break
