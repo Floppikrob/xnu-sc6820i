@@ -601,8 +601,10 @@ static void ui_event(int kind, int id, int x, int y)
         else if (was == 101) {
             fill(0, HEAD, W, 728 - HEAD, 0xFFFFFF);
             redraw(0, 0, W, H);
-        } else if (was == 102)
+        } else if (was == 102) {
+            show_target(was);
             host_restart();
+        }
     }
 }
 
