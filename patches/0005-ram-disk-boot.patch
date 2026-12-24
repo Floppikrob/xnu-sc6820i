@@ -2385,6 +2385,230 @@
  __ZN18IOMemoryDescriptor17getVirtualSegmentEmPm
  __ZN18IOMemoryDescriptor17withAddressRangesEP14IOAddressRangemmP4task
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
+--- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iKeyStore.cpp
++++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iKeyStore.cpp
+@@ -0,0 +1,206 @@
++/*
++ * A stand-in for Apple's AppleKeyStore driver on the Samsung GT-S7262.
++ *
++ * iOS services (keybagd, securityd, SpringBoard) ask this driver for the state of
++ * the key bag and let it wrap keys. An iPhone does that with keys burned into its
++ * processor; this phone has none. So there is one system key bag, always unlocked
++ * and without a passcode, and "wrapping" only packs a key together with a check
++ * value. THIS PROTECTS NOTHING: whoever can read the flash can read the keys.
++ *
++ * Command numbers and shapes follow from the way keybagd, securityd and
++ * MobileKeyBag call the driver.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++
++extern "C" void SC6820i_log(const char *fmt, ...);
++
++enum {
++    kInit = 0, kLockState = 7, kLock = 8, kUnlock = 9, kWrap = 10, kUnwrap = 11,
++    kUnlockBag = 12, kGetSystemBag = 14, kDeviceState = 17, kCopyUUID = 23
++};
++enum { kStateNoPin = 2, kStateBeenUnlocked = 4 };       /* bits of kLockState; 1 would mean locked */
++enum { kDeviceUnlocked = 0 };
++enum { kSystemBag = 0, kCheckSize = 8, kMaxKey = 256 };
++
++class AppleKeyStore : public IOService {
++    OSDeclareDefaultStructors(AppleKeyStore);
++ public:
++    virtual bool start(IOService *provider);
++};
++
++class AppleKeyStoreUserClient : public IOUserClient {
++    OSDeclareDefaultStructors(AppleKeyStoreUserClient);
++    AppleKeyStore *owner;
++    mach_port_t port;
++ public:
++    virtual bool start(IOService *provider);
++    virtual IOReturn clientClose(void);
++    virtual void free(void);
++    virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon);
++    virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++                                    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference);
++};
++
++/* A check value, so that damaged or foreign data is refused. */
++static void key_check(const uint8_t *key, uint32_t size, uint32_t cls, uint8_t *out)
++{
++    uint32_t h = 2166136261u ^ cls, i;
++
++    for (i = 0; i < size; i++)
++        h = (h ^ key[i]) * 16777619u;
++    out[0] = 'S'; out[1] = 'T'; out[2] = 'A'; out[3] = 'R';
++    for (i = 0; i < 4; i++)
++        out[4 + i] = h >> (8 * i);
++}
++
++static IOReturn key_store_call(uint32_t selector, IOExternalMethodArguments *a)
++{
++    const uint8_t *in = (const uint8_t *) a->structureInput;
++    uint8_t *out = (uint8_t *) a->structureOutput, check[kCheckSize];
++    uint32_t n = a->structureInputSize, room = a->structureOutputSize;
++    static const uint8_t uuid[16] = { 0x53, 0x54, 0x41, 0x52, 0x50, 0x4c, 0x40, 0x55, 0x80, 0x53, 0x37, 0x32, 0x36, 0x32, 0, 1 };
++
++    switch (selector) {
++    case kInit:
++    case kLock:                         /* without a passcode there is nothing to lock */
++    case kUnlock:
++    case kUnlockBag:
++        return kIOReturnSuccess;
++    case kLockState:
++        if (a->scalarOutputCount < 1)
++            return kIOReturnBadArgument;
++        a->scalarOutput[0] = kStateNoPin | kStateBeenUnlocked;
++        return kIOReturnSuccess;
++    case kGetSystemBag:
++        if (a->scalarOutputCount < 1)
++            return kIOReturnBadArgument;
++        a->scalarOutput[0] = kSystemBag;
++        return kIOReturnSuccess;
++    case kDeviceState:
++        if (a->scalarOutputCount < 1)
++            return kIOReturnBadArgument;
++        a->scalarOutput[0] = kDeviceUnlocked;
++        return kIOReturnSuccess;
++    case kCopyUUID:
++        if (!out || room < sizeof(uuid))
++            return kIOReturnBadArgument;
++        bcopy(uuid, out, sizeof(uuid));
++        a->structureOutputSize = sizeof(uuid);
++        return kIOReturnSuccess;
++    case kWrap:
++        if (a->scalarInputCount < 2 || !in || !out || !n || n > kMaxKey || room < n + kCheckSize)
++            return kIOReturnBadArgument;
++        key_check(in, n, (uint32_t) a->scalarInput[1], check);
++        bcopy(in, out + kCheckSize, n);
++        bcopy(check, out, kCheckSize);
++        a->structureOutputSize = n + kCheckSize;
++        return kIOReturnSuccess;
++    case kUnwrap:
++        if (a->scalarInputCount < 2 || !in || !out || n <= kCheckSize || n > kMaxKey + kCheckSize || room < n - kCheckSize)
++            return kIOReturnBadArgument;
++        key_check(in + kCheckSize, n - kCheckSize, (uint32_t) a->scalarInput[1], check);
++        if (bcmp(check, in, kCheckSize))
++            return kIOReturnNotPermitted;
++        bcopy(in + kCheckSize, out, n - kCheckSize);
++        a->structureOutputSize = n - kCheckSize;
++        return kIOReturnSuccess;
++    }
++    return kIOReturnUnsupported;        /* backup and escrow key bags, passcode changes */
++}
++
++#define super IOService
++OSDefineMetaClassAndStructors(AppleKeyStore, IOService);
++
++/* The driver's own check: every start proves that wrapped keys come back. */
++static bool key_store_test(void)
++{
++    IOExternalMethodArguments a;
++    uint64_t in[2] = { kSystemBag, 6 }, state = 99;
++    uint8_t key[32], wrapped[48], back[48];
++    uint32_t i;
++
++    for (i = 0; i < sizeof(key); i++)
++        key[i] = i * 7 + 1;
++    bzero(&a, sizeof(a));
++    a.scalarInput = in; a.scalarInputCount = 2;
++    a.structureInput = key; a.structureInputSize = sizeof(key);
++    a.structureOutput = wrapped; a.structureOutputSize = sizeof(wrapped);
++    if (key_store_call(kWrap, &a) || a.structureOutputSize != 40)
++        return false;
++    a.structureInput = wrapped; a.structureInputSize = 40;
++    a.structureOutput = back; a.structureOutputSize = sizeof(back);
++    if (key_store_call(kUnwrap, &a) || a.structureOutputSize != 32 || bcmp(key, back, 32))
++        return false;
++    in[1] = 7;                          /* another class must be refused */
++    a.structureOutputSize = sizeof(back);
++    if (key_store_call(kUnwrap, &a) != kIOReturnNotPermitted)
++        return false;
++    in[1] = 6; wrapped[20] ^= 1;        /* so must damaged data */
++    a.structureOutputSize = sizeof(back);
++    if (key_store_call(kUnwrap, &a) != kIOReturnNotPermitted)
++        return false;
++    a.structureOutputSize = 31; wrapped[20] ^= 1;       /* and too little room */
++    if (key_store_call(kUnwrap, &a) != kIOReturnBadArgument)
++        return false;
++    a.scalarOutput = &state; a.scalarOutputCount = 1;
++    return !key_store_call(kGetSystemBag, &a) && state == kSystemBag && key_store_call(2, &a) == kIOReturnUnsupported;
++}
++
++bool AppleKeyStore::start(IOService *provider)
++{
++    if (!super::start(provider))
++        return false;
++    IOLog("AppleKeyStore: stand-in without protection, self test %s\n", key_store_test() ? "OK" : "FAILED");
++    setProperty("IOUserClientClass", "AppleKeyStoreUserClient");
++    registerService();
++    return true;
++}
++
++#undef super
++#define super IOUserClient
++OSDefineMetaClassAndStructors(AppleKeyStoreUserClient, IOUserClient);
++
++bool AppleKeyStoreUserClient::start(IOService *provider)
++{
++    owner = OSDynamicCast(AppleKeyStore, provider);
++    return owner && super::start(provider);
++}
++
++IOReturn AppleKeyStoreUserClient::clientClose(void)
++{
++    terminate();
++    return kIOReturnSuccess;
++}
++
++void AppleKeyStoreUserClient::free(void)
++{
++    if (port)
++        releaseNotificationPort(port);
++    port = MACH_PORT_NULL;
++    super::free();
++}
++
++/* The state never changes, so nothing is ever sent; the port is only kept. */
++IOReturn AppleKeyStoreUserClient::registerNotificationPort(mach_port_t newPort, UInt32 type, UInt32 refCon)
++{
++    if (port)
++        releaseNotificationPort(port);
++    port = newPort;
++    return kIOReturnSuccess;
++}
++
++IOReturn AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++                                                 IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
++{
++    IOReturn r = key_store_call(selector, a);
++
++    SC6820i_log("keystore: command %d, %d numbers %d bytes in, room %d: %x", selector, a->scalarInputCount,
++                a->structureInputSize, a->structureOutputSize, r);
++    return r;
++}
++
++#endif
+--- base4/iokit/KernelConfigTables.cpp
++++ work/iokit/KernelConfigTables.cpp
+@@ -47,6 +47,12 @@
+ "     'IOProviderClass' = IOPlatformExpertDevice;"
+ "     'IOProbeScore'    = 1000:32;"
+ "   },"
++"   {"
++"     'IOClass'         = AppleKeyStore;"
++"     'IOProviderClass' = IOResources;"
++"     'IOResourceMatch' = IOKit;"
++"     'IOMatchCategory' = AppleKeyStore;"
++"   },"
+ #endif
+ "   {"
+ "     'IOClass'         = AppleARMPE;"
 --- base4/iokit/bsddev/IOKitBSDInit.cpp
 +++ work/iokit/bsddev/IOKitBSDInit.cpp
 @@ -48,6 +48,12 @@
@@ -2423,6 +2647,16 @@
  //
  //	Now check if we are trying to root on a memory device
  //
+--- base4/iokit/conf/files.arm
++++ work/iokit/conf/files.arm
+@@ -16,6 +16,7 @@
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMNMI.cpp        optional iokitcpp
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMCHRPNVRAM.cpp  optional iokitcpp
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp         optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iKeyStore.cpp   optional iokitcpp
+ 
+ # libIOKit
+ iokit/Kernel/IOSyncer.cpp                             optional iokitcpp
 --- base4/osfmk/arm/arm_vm_init.c
 +++ work/osfmk/arm/arm_vm_init.c
 @@ -378,6 +378,7 @@
