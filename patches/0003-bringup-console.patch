@@ -28,6 +28,29 @@
      /*
       * Clean caches and flush TLBs.. 
       */
+--- base2/osfmk/console/video_console.c
++++ work/osfmk/console/video_console.c
+@@ -2574,6 +2574,10 @@
+ 	boolean_t graphics_now;
+ 	ppnum_t fbppage;
+ 
++#ifdef BOARD_CONFIG_SC6820I
++	return;	/* bring-up: the board code draws the text itself */
++#endif
++
+ 	if ( boot_vinfo )
+ 	{
+ 		struct vc_info new_vinfo = vinfo;
+@@ -2831,6 +2835,9 @@
+ void
+ vcattach(void)
+ {
++#ifdef BOARD_CONFIG_SC6820I
++	return;	/* bring-up: the board code draws the text itself */
++#endif
+ #ifdef __arm__
+ 	/* Print out video console information to serial and screen */
+ 	printf("%svideo console at 0x%lx (%ldx%ldx%ld)\n", (vinfo.v_depth >= 8) ? "\033[31mC\033[32mO\033[33mL\033[34mO\033[35mR\033[0m " : "",
 --- base2/osfmk/kern/printf.c
 +++ work/osfmk/kern/printf.c
 @@ -683,6 +683,10 @@
