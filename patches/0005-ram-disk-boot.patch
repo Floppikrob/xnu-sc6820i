@@ -1,3 +1,200 @@
+--- base4/bsd/kern/kern_exec.c
++++ work/bsd/kern/kern_exec.c
+@@ -3511,6 +3511,12 @@
+     	strncpy(init_program_name, "/sbin/launchd", sizeof("/sbin/launchd"));
+ 
+     kprintf("attempting to start init of %s\n", init_program_name);
++#ifdef BOARD_CONFIG_SC6820I
++	{
++		extern void SC6820i_watch_thread(void *thread);
++		SC6820i_watch_thread(current_thread());
++	}
++#endif
+ 
+ 	(void) copyout((caddr_t) init_program_name, CAST_USER_ADDR_T(init_addr),
+ 			(unsigned) sizeof(init_program_name)+1);
+@@ -3559,7 +3565,9 @@
+ 	 */
+ 	set_security_token(p);
+ 
++	kprintf("init: arguments copied, starting execve\n");
+ 	error = execve(p,&init_exec_args,retval);
++	kprintf("init: execve returned %d\n", error);
+ 	if (error)
+ 		panic("Process 1 exec of %s failed, errno %d",
+ 		      init_program_name, error);
+--- base4/osfmk/arm/armv/cpufunc-v7.s
++++ work/osfmk/arm/armv/cpufunc-v7.s
+@@ -48,22 +48,23 @@
+ 
+ ENTRY(arm_context_switch)
+ 	dsb				@ data synchronization barrier
+-	mrc	p15, 0, r2, c0, c0, 5	@ get MPIDR
+-	cmp	r2, #0
+-	orrlt	r0, r0, #0x5b		@ MP, cachable (Normal WB)
+-	orrge	r0, r0, #0x1b		@ Non-MP, cacheable, normal WB
++	orr	r0, r0, #0x18		@ same walk attributes as set_mmu_ttb: tables are write-through
+ 	mcr	p15, 0, r0, c2, c0, 0 	@ set the new TTB
+ #ifdef MULTIPROCESSOR
+ 	mcr	p15, 0, r0, c8, c3, 0	@ flush the I+D
+ #else
++	isb
+ 	mcr	p15, 0, r0, c8, c7, 0	@ flush the I+D
+ #endif
++	mcr	p15, 0, r0, c7, c5, 0	@ code of the previous program may be cached
++	mcr	p15, 0, r0, c7, c5, 6	@ and its branches
+ 	dsb
+ 	isb
+ 	bx	lr
+ END(arm_context_switch)
+ 
+ ENTRY(arm_tlb_flushID_ASID)
++	dsb				@ table writes must be visible before the flush
+ #ifdef MULTIPROCESSOR
+ 	mcr	p15, 0, r0, c8, c3, 2	@ flush I+D tlb per ASID inner
+ #else
+@@ -75,6 +76,7 @@
+ END(arm_tlb_flushID_ASID)
+ 
+ ENTRY(arm_tlb_flushID)
++	dsb				@ table writes must be visible before the flush
+ 	mov r0, #0
+ #ifdef MULTIPROCESSOR
+ 	mcr	p15, 0, r0, c8, c3, 0	@ flush I+D tlb all
+--- base4/osfmk/arm/pmap.c
++++ work/osfmk/arm/pmap.c
+@@ -1292,10 +1292,11 @@
+     if (flush_self) {
+         if (pmap_asid_ncpus) {
+             pmap_asid_validate_cpu(pmap, my_cpu);
+-            if (pmap_is_shared)
+-                arm_tlb_flushID();
+-            else
+-                arm_tlb_flushID_ASID(pmap->pm_asid & 0xFF);
++            /*
++             * User mappings are entered without the nG bit, so they are global and
++             * a flush by ASID leaves them in the TLB on real hardware.
++             */
++            arm_tlb_flushID();
+         }
+         else
+             arm_tlb_flushID();
+@@ -3113,6 +3114,14 @@
+ 
+  enter_options_done:
+     /*
++     * The page may hold new code: make it visible to instruction fetches.
++     */
++    if ((prot & VM_PROT_EXECUTE) && pmap != kernel_pmap && pmap_valid_page(pa)) {
++        arm_dcache_wb_range(phys_to_virt(pa << PAGE_SHIFT), PAGE_SIZE);
++        __asm__ volatile("mcr p15, 0, %0, c7, c5, 0\n mcr p15, 0, %0, c7, c5, 6\n dsb\n isb"::"r"(0):"memory");
++    }
++
++    /*
+      * Done, now invalidate the TLB for a single page.
+      */
+     pmap_flush_tlbs(pmap, va, va + PAGE_SIZE);
+--- base4/osfmk/arm/trap.c
++++ work/osfmk/arm/trap.c
+@@ -161,6 +161,87 @@
+  * Handle prefetch and data aborts. (EXC_BAD_ACCESS IS NOT HERE YET)
+  */
+ static int __abort_count = 0;
++#ifdef BOARD_CONFIG_SC6820I
++extern void SC6820i_early_putc(int c);
++#define SC6820I_TICKS_PER_SECOND 200     /* TICKS_PER_SECOND in pe_sc6820i.h */
++
++/*
++ * Reports for a boot that stops without a panic. They print straight to the
++ * screen, so they work with interrupts off and with any lock held.
++ */
++static thread_t watched_thread;
++static uint32_t abort_total, abort_repeat, abort_pc, abort_far;
++
++static void diag(const char *name, uint32_t value)
++{
++    int i;
++
++    while (*name)
++        SC6820i_early_putc(*name++);
++    for (i = 28; i >= 0; i -= 4)
++        SC6820i_early_putc("0123456789abcdef"[(value >> i) & 15]);
++}
++
++void SC6820i_watch_thread(void *thread)
++{
++    watched_thread = (thread_t) thread;
++}
++
++/* The first faults after the first program starts, and any fault that repeats. */
++void SC6820i_note_abort(uint32_t pc, uint32_t far, uint32_t fsr, uint32_t cpsr, int reason)
++{
++    uint32_t ttbr, par, *l1, l1e = 0;
++    pmap_t map;
++
++    if (!watched_thread)
++        return;
++    abort_total++;
++    abort_repeat = (pc == abort_pc && far == abort_far) ? abort_repeat + 1 : 0;
++    abort_pc = pc;
++    abort_far = far;
++    if (abort_total <= 8 || abort_repeat == 20) {
++        diag(reason == 4 ? "D " : "I ", far);
++        diag(" pc ", pc);
++        diag(" fsr ", fsr);
++        diag(" cpsr ", cpsr);
++        SC6820i_early_putc('\n');
++    }
++    if (abort_repeat != 20)
++        return;
++    __asm__ volatile("mrc p15, 0, %0, c2, c0, 0":"=r"(ttbr));
++    __asm__ volatile("mcr p15, 0, %1, c7, c8, 0\n isb\n mrc p15, 0, %0, c7, c4, 0":"=r"(par):"r"(far));
++    map = vm_map_pmap(current_thread()->map);
++    l1 = (uint32_t *) map->pm_l1_virt;
++    if ((far >> 20) * 4 < map->pm_l1_size)
++        l1e = l1[far >> 20];
++    diag("SAME FAULT AGAIN: ttbr ", ttbr);
++    diag(" pmap ", map->pm_l1_phys);
++    diag(" l1 ", l1e);
++    if ((l1e & 3) == 1)
++        diag(" l2 ", ((uint32_t *) phys_to_virt(l1e & ~0x3FF))[(far >> 12) & 0xFF]);
++    diag(" par ", par);
++    SC6820i_early_putc('\n');
++}
++
++/* Every ten seconds, six times: where the processor is and what the first program waits for. */
++void SC6820i_diag_tick(arm_saved_state_t *regs)
++{
++    static uint32_t ticks, reports;
++
++    if (!watched_thread || reports >= 6 || ++ticks < 10 * SC6820I_TICKS_PER_SECOND)
++        return;
++    ticks = 0;
++    reports++;
++    diag("TICK pc ", regs->pc);
++    diag(" lr ", regs->lr);
++    diag(" aborts ", abort_total);
++    diag(" init state ", watched_thread->state);
++    diag(" wait ", (uint32_t) watched_thread->wait_event);
++    diag(" cont ", (uint32_t) watched_thread->continuation);
++    SC6820i_early_putc('\n');
++}
++#endif
++
+ void sleh_abort(void *context, int reason)
+ {
+     uint32_t dfsr = 0, dfar = 0, ifsr = 0, ifar = 0, cpsr, exception_type =
+@@ -185,6 +266,10 @@
+         sleh_fatal_exception(arm_ctx, "sleh_abort: weird abort");
+     }
+ 
++#ifdef BOARD_CONFIG_SC6820I
++    SC6820i_note_abort(arm_ctx->pc, arm_ctx->far, arm_ctx->fsr, arm_ctx->cpsr, reason);
++#endif
++
+     /*
+      * We do not want anything entering sleh_abort recursively.
+      */
 --- base4/osfmk/console/arm/serial_console.c
 +++ work/osfmk/console/arm/serial_console.c
 @@ -190,9 +190,15 @@
@@ -16,3 +213,21 @@
  }
  
  void cnputc_unbuffered(char c) {
+--- base4/pexpert/arm/pe_sc6820i.c
++++ work/pexpert/arm/pe_sc6820i.c
+@@ -27,6 +27,7 @@
+ 
+ extern void rtclock_intr(arm_saved_state_t * regs);
+ extern void rtc_configure(uint64_t hz);
++extern void SC6820i_diag_tick(arm_saved_state_t * regs);
+ extern unsigned char iso_font[];
+ 
+ static vm_offset_t gUartBase, gGicBase, gTimerBase, gAdiBase;
+@@ -236,6 +237,7 @@
+         else
+             REG(TIMER_INT(1)) |= TIMER_INT_CLEAR;
+         clock_had_irq = TRUE;
++        SC6820i_diag_tick((arm_saved_state_t *) context);
+         (void) SC6820i_get_timebase();
+         rtclock_intr((arm_saved_state_t *) context);
+     } else {
