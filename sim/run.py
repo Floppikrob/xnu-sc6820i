@@ -11,14 +11,19 @@ if q.poll() is not None: sys.exit('qemu ended early')
 s = socket.socket(socket.AF_UNIX); s.connect('mon')
 def cmd(c):
     s.sendall(c.encode() + b'\n'); time.sleep(1); return s.recv(1 << 20).decode(errors='replace')
+for i in range(8): cmd('pmemsave 0x9f200000 1536000 ui%d.bin' % i); time.sleep(1.2)
 print(cmd('info registers')); cmd('stop'); cmd('pmemsave 0x9f000000 1536000 fb.bin'); time.sleep(1); 
 for n in ('_debug_buf', '_smsg_bufc', '_msgbufc', '_smsg'):
     if n in k.S: cmd('pmemsave 0x%x 32768 %s.mem' % (k.S[n][0] + 0x6000000, n))
 s.sendall(b'quit\n'); q.wait(20)
-fb = open('fb.bin', 'rb').read(); px = struct.unpack('<384000I', fb)
-raw = b''.join(b'\0' + b''.join(struct.pack('>I', p & 0xFFFFFF)[1:] for p in px[y*480:y*480+480]) for y in range(800))
 ch = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
-open('screen.png', 'wb').write(b'\x89PNG\r\n\x1a\n' + ch(b'IHDR', struct.pack('>IIBBBBB', 480, 800, 8, 2, 0, 0, 0)) + ch(b'IDAT', zlib.compress(raw)) + ch(b'IEND', b''))
+def png(src, dst):
+    px = struct.unpack('<384000I', open(src, 'rb').read())
+    raw = b''.join(b'\0' + b''.join(struct.pack('>I', p & 0xFFFFFF)[1:] for p in px[y*480:y*480+480]) for y in range(800))
+    open(dst, 'wb').write(b'\x89PNG\r\n\x1a\n' + ch(b'IHDR', struct.pack('>IIBBBBB', 480, 800, 8, 2, 0, 0, 0)) + ch(b'IDAT', zlib.compress(raw)) + ch(b'IEND', b''))
+    return px
+px = png('fb.bin', 'screen.png')
+for i in range(8): png('ui%d.bin' % i, 'screen-ui%d.png' % i)
 f = k.rd(k.S['_iso_font'][0], 4096); G = {}
 for c in range(32, 127): G.setdefault(f[c*16:c*16+16], chr(c))
 print('---- screen ----')

@@ -104,6 +104,129 @@ static void storage_test(void)
     puts_(r < 0 ? "writing is refused: ok\n" : "WARNING: opened for writing\n");
 }
 
+/* ---- graphics ---- */
+#include "sc6820i_ui.h"
+#define FONT_ROW(c, y) font[(c) * 16 + (y)]
+#define FONT_BIT(x) (0x80 >> (x))
+#include "ui.c"
+#include "../loader/font.h"
+
+#define SYS_reboot          55
+#define SYS_ioctl           54
+#define SYS_gettimeofday    116
+
+/* The compiler may ask for these; there is no library. */
+__attribute__((used)) void *memset(void *to, int c, unsigned long n)
+{
+    volatile unsigned char *p = to;
+    while (n--)
+        *p++ = (unsigned char) c;
+    return to;
+}
+__attribute__((used)) void *memcpy(void *to, const void *from, unsigned long n)
+{
+    volatile unsigned char *p = to;
+    const unsigned char *q = from;
+    while (n--)
+        *p++ = *q++;
+    return to;
+}
+
+static int fb, touch;
+
+static u32 millis(void)
+{
+    static int first = -1;
+    int tv[2] = { 0, 0 };
+
+    sys(SYS_gettimeofday, (u32)tv, 0, 0, 0, 0, 0);
+    if (first < 0)
+        first = tv[0];
+    return (u32)(tv[0] - first) * 1000 + udiv((u32)tv[1], 1000, 0);
+}
+static int host_text(int what, char *to, int size)
+{
+    static const int name[4][2] = { { 1, 1 }, { 1, 2 }, { 6, 1 }, { 6, 5 } };   /* kern.ostype, osrelease, hw.machine, physmem */
+    int mib[2] = { name[what][0], name[what][1] };
+    u32 value = 0, n = what == 3 ? 4 : (u32)size - 1;
+
+    if (sys(SYS_sysctl, (u32)mib, 2, what == 3 ? (u32)&value : (u32)to, (u32)&n, 0, 0) < 0)
+        return -1;
+    if (what == 3)
+        put(put_num(to, value >> 20, 1), " MB");
+    else
+        to[n] = 0;
+    return 0;
+}
+static int host_disk(u32 *to)
+{
+    int i, r = disk_read("/dev/remmc0", 1024, 4096);
+
+    for (i = 0; r == 4096 && i < 1024; i++)
+        to[i] = ((u32 *)(void *)sector)[i];
+    return r;
+}
+static void host_restart(void) { sys(SYS_reboot, 0, 0, 0, 0, 0, 0); }
+static void host_blit(int x, int y, int w, int h)
+{
+    struct sc_fb_blit b = { (u32)(px + y * W + x), W, (u32)x, (u32)y, (u32)w, (u32)h };
+
+    sys(SYS_ioctl, (u32)fb, FBIOBLIT, (u32)&b, 0, 0, 0);
+}
+static void host_flip(void) { sys(SYS_ioctl, (u32)fb, FBIOFLIP, (u32)&late_flips, 0, 0, 0); }
+
+/* 1: something to read */
+static int wait_touch(u32 ms)
+{
+    u32 set = 1u << touch, rest;
+    int tv[2];
+
+    tv[0] = (int)udiv(ms, 1000, &rest);
+    tv[1] = (int)(rest * 1000);
+    return sys(SYS_select, (u32)touch + 1, (u32)&set, 0, 0, (u32)tv, 0) > 0;
+}
+/* Shows the kernel's text until the screen is touched. */
+static void host_show_log(void)
+{
+    struct sc_touch_event e;
+
+    sys(SYS_close, (u32)fb, 0, 0, 0, 0, 0);
+    do
+        if (sys(SYS_read, (u32)touch, (u32)&e, sizeof e, 0, 0, 0) != sizeof e)
+            break;
+    while (e.kind != TOUCH_UP && e.kind != TOUCH_KEY_UP);
+    fb = sys(SYS_open, (u32)"/dev/fb0", 2, 0, 0, 0, 0);
+}
+static void ui_run(void)
+{
+    static struct sc_touch_event e[16];
+    int i, n;
+
+    touch = sys(SYS_open, (u32)"/dev/touch0", 0, 0, 0, 0, 0);
+    fb = sys(SYS_open, (u32)"/dev/fb0", 2, 0, 0, 0, 0);
+    if (touch < 0 || fb < 0) {
+        puts_("graphics: touch "); num(touch); puts_(" screen "); num(fb); puts_("\n");
+        if (fb >= 0)
+            sys(SYS_close, (u32)fb, 0, 0, 0, 0, 0);
+        return;
+    }
+    now_ms = millis();
+    go(HOME);
+    for (;;) {
+        u32 wait = ui_tick(millis());
+
+        present();
+        while (wait_touch(wait)) {
+            n = sys(SYS_read, (u32)touch, (u32)e, sizeof e, 0, 0, 0);
+            if (n <= 0)
+                break;
+            for (i = 0; i < n / (int)sizeof e[0]; i++)
+                ui_event(e[i].kind, e[i].id, e[i].x, e[i].y);
+            wait = 0;
+        }
+    }
+}
+
 __attribute__((used)) void start_c(void)
 {
     static char buf[512];
@@ -134,6 +257,12 @@ __attribute__((used)) void start_c(void)
     }
 
     storage_test();
+    puts_("graphics start in 5 s\n");
+    {
+        int tv[2] = { 5, 0 };
+        sys(SYS_select, 0, 0, 0, 0, (u32)tv, 0);
+    }
+    ui_run();
 
     for (t = 5;; t += 5) {
         int tv[2] = { 5, 0 };

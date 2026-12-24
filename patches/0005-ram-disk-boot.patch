@@ -1,10 +1,12 @@
 --- base4/bsd/conf/files
 +++ work/bsd/conf/files
-@@ -151,6 +151,7 @@
+@@ -151,6 +151,9 @@
  bsd/dev/random/YarrowCoreLib/src/yarrowUtils.c		standard
  
  bsd/dev/memdev.c			standard
 +bsd/dev/sc6820i_disk.c		standard
++bsd/dev/sc6820i_fb.c		standard
++bsd/dev/sc6820i_touch.c		standard
  
  bsd/dev/unix_startup.c			standard
  
@@ -576,6 +578,833 @@
 +    emmc.ready = 1;
 +    return 0;
 +}
+--- base4/bsd/dev/sc6820i_fb.c
++++ work/bsd/dev/sc6820i_fb.c
+@@ -0,0 +1,199 @@
++/*
++ * /dev/fb0: the screen of the GT-S7262 for one program at a time.
++ *
++ * The kernel's text stays in its own frame. A program draws into two other
++ * frames in turn, so what it draws appears whole. Closing the device, or a
++ * panic, brings the text back.
++ */
++#if defined(BOARD_CONFIG_SC6820I)
++
++#include <sys/param.h>
++#include <sys/kernel.h>
++#include <sys/proc.h>
++#include <sys/fcntl.h>
++#include <sys/conf.h>
++#include <sys/stat.h>
++#include <sys/uio_internal.h>
++#include <libkern/libkern.h>
++#include <kern/locks.h>
++#include <machine/machine_routines.h>
++#include <miscfs/devfs/devfs.h>
++
++#include "sc6820i_ui.h"
++
++#define FB_CONSOLE      0x9F000000      /* frames are 2 MB apart, all above the kernel's memory */
++#define FB_FRAME(n)     (FB_CONSOLE + 0x200000 * ((n) + 1))
++#define FB_WIDTH        480
++#define FB_HEIGHT       800
++#define FB_BYTES        (FB_WIDTH * FB_HEIGHT * 4)
++
++extern void SC6820i_display(uint32_t phys);
++extern int SC6820i_display_pending(void);
++extern void SC6820i_backlight(uint32_t level);
++extern void SC6820i_watchdog_feed(void);
++extern void IOSleep(unsigned int ms);
++void SC6820i_fb_init(void);
++
++static volatile uint32_t *frame[2];
++static int hidden, fb_open_count;
++static uint32_t late;
++static uint32_t row[FB_WIDTH];
++static lck_mtx_t *fb_lock;
++
++static void fb_clear(int n)
++{
++    uint32_t i;
++
++    for (i = 0; i < FB_WIDTH * FB_HEIGHT; i++)
++        frame[n][i] = 0;
++}
++
++/* Waits for the previous change to reach the panel. */
++static void fb_wait(void)
++{
++    int i;
++
++    for (i = 0; i < 40 && SC6820i_display_pending(); i++)
++        IOSleep(1);
++    if (i == 40)
++        late++;
++}
++
++static int fb_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++    int error = 0;
++
++    lck_mtx_lock(fb_lock);
++    if (fb_open_count)
++        error = EBUSY;
++    else {
++        fb_open_count = 1;
++        fb_clear(0);
++        fb_clear(1);
++        SC6820i_display(FB_FRAME(0));
++        hidden = 1;
++    }
++    lck_mtx_unlock(fb_lock);
++    return error;
++}
++
++static int fb_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++    lck_mtx_lock(fb_lock);
++    SC6820i_display(FB_CONSOLE);
++    fb_open_count = 0;
++    lck_mtx_unlock(fb_lock);
++    return 0;
++}
++
++/* Frames are device memory: whole, aligned words only, hence the copy through row[]. */
++static int fb_rw(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++    int error = 0;
++
++    if (uio_offset(uio) < 0 || (uio_offset(uio) & 3) || (uio_resid(uio) & 3))
++        return EINVAL;
++    lck_mtx_lock(fb_lock);
++    while (!error && uio_resid(uio) > 0 && uio_offset(uio) < FB_BYTES) {
++        uint32_t at = (uint32_t) uio_offset(uio) / 4, n = FB_WIDTH, i;
++
++        if (n > FB_BYTES / 4 - at)
++            n = FB_BYTES / 4 - at;
++        if (n > (uint32_t) uio_resid(uio) / 4)
++            n = (uint32_t) uio_resid(uio) / 4;
++        if (uio_rw(uio) == UIO_READ) {
++            for (i = 0; i < n; i++)
++                row[i] = frame[hidden][at + i];
++            error = uiomove((caddr_t) row, n * 4, uio);
++        } else {
++            error = uiomove((caddr_t) row, n * 4, uio);
++            for (i = 0; !error && i < n; i++)
++                frame[hidden][at + i] = row[i];
++        }
++    }
++    lck_mtx_unlock(fb_lock);
++    return error;
++}
++
++static int fb_blit(const struct sc_fb_blit *b)
++{
++    uint32_t y, i;
++    int error;
++
++    if (b->x >= FB_WIDTH || b->y >= FB_HEIGHT || !b->w || !b->h || b->w > FB_WIDTH - b->x
++        || b->h > FB_HEIGHT - b->y || b->stride < b->w || b->stride > 0x4000 || (b->pixels & 3))
++        return EINVAL;
++    for (y = 0; y < b->h; y++) {
++        volatile uint32_t *to = frame[hidden] + (b->y + y) * FB_WIDTH + b->x;
++
++        /* copyin checks every address, also one that wrapped around */
++        if ((error = copyin(CAST_USER_ADDR_T(b->pixels + y * b->stride * 4), row, b->w * 4)))
++            return error;
++        for (i = 0; i < b->w; i++)
++            to[i] = row[i];
++    }
++    return 0;
++}
++
++static int fb_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
++{
++    int error = 0;
++
++    lck_mtx_lock(fb_lock);
++    switch ((unsigned int) cmd) {
++    case FBIOINFO: {
++        struct sc_fb_info *info = (struct sc_fb_info *) data;
++
++        info->width = FB_WIDTH;
++        info->height = FB_HEIGHT;
++        info->row_bytes = FB_WIDTH * 4;
++        info->depth = 32;
++        break;
++    }
++    case FBIOBLIT:
++        error = fb_blit((struct sc_fb_blit *) data);
++        break;
++    case FBIOFLIP:
++        __asm__ volatile("dsb");
++        SC6820i_display(FB_FRAME(hidden));
++        hidden ^= 1;
++        fb_wait();                      /* the frame that is hidden now may be drawn on again */
++        SC6820i_watchdog_feed();
++        *(unsigned int *) data = late;
++        break;
++    case FBIOBACKLIGHT:
++        SC6820i_backlight(*(unsigned int *) data);
++        break;
++    default:
++        error = ENOTTY;
++    }
++    lck_mtx_unlock(fb_lock);
++    return error;
++}
++
++static struct cdevsw fb_cdevsw = {
++    fb_open, fb_close, fb_rw, fb_rw, fb_ioctl, eno_stop, eno_reset, NULL,
++    eno_select, eno_mmap, eno_strat, eno_getc, eno_putc, 0,
++};
++
++void SC6820i_fb_init(void)
++{
++    int major, i;
++
++    if (fb_lock)
++        return;
++    fb_lock = lck_mtx_alloc_init(lck_grp_alloc_init("fb", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
++    for (i = 0; i < 2; i++)
++        if (!(frame[i] = (volatile uint32_t *) ml_io_map(FB_FRAME(i), 0x200000))) {
++            printf("fb0: no address space\n");
++            return;
++        }
++    if ((major = cdevsw_add(-1, &fb_cdevsw)) < 0) {
++        printf("fb0: no device number left\n");
++        return;
++    }
++    (void) devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "fb0");
++    printf("fb0: %dx%d, two frames\n", FB_WIDTH, FB_HEIGHT);
++}
++
++#endif /* BOARD_CONFIG_SC6820I */
+--- base4/bsd/dev/sc6820i_touch.c
++++ work/bsd/dev/sc6820i_touch.c
+@@ -0,0 +1,284 @@
++/*
++ * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
++ * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
++ */
++#if defined(BOARD_CONFIG_SC6820I)
++
++#include <sys/param.h>
++#include <sys/kernel.h>
++#include <sys/proc.h>
++#include <sys/fcntl.h>
++#include <sys/conf.h>
++#include <sys/stat.h>
++#include <sys/select.h>
++#include <sys/uio_internal.h>
++#include <libkern/libkern.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <miscfs/devfs/devfs.h>
++
++#include "sc6820i_ui.h"
++
++#define I2C0_PHYS       0x46000000
++#define GPIO_PHYS       0x4A000000
++#define GREG_PHYS       0x4B000000
++#define PIN_PHYS        0x4C000000
++#define WIDTH           480
++#define HEIGHT          800
++#define QUEUE           64
++
++#define GLB_GEN0        0x08            /* bit 4: clock of I2C0 */
++#define GLB_SOFT_RST    0x4C            /* bit 0: reset of I2C0 */
++#define PIN_SCL0        0x2A0
++#define PIN_SDA0        0x2A4
++#define PIN_GPIO141     0x2E0
++#define GPIO_IRQ        141
++#define GPIO_GROUP      (GPIO_IRQ / 16 * 0x80)
++#define GPIO_BIT        (1u << (GPIO_IRQ % 16))
++
++extern uint64_t SC6820i_get_timebase(void);
++extern void SC6820i_touch_power(int on);
++extern void IOSleep(unsigned int ms);
++void SC6820i_touch_init(void);
++
++static vm_offset_t i2c_base, gpio_base;
++#define REG(a) (*(volatile uint32_t *)(a))
++static inline uint32_t i2c_rd(uint32_t off) { return REG(i2c_base + off); }
++static inline void i2c_wr(uint32_t off, uint32_t value) { REG(i2c_base + off) = value; __asm__ volatile("dsb"); }
++static inline uint64_t touch_us(void) { return SC6820i_get_timebase(); }
++static inline int touch_irq_low(void) { return !(REG(gpio_base + GPIO_GROUP) & GPIO_BIT); }
++#include "sc6820i_touch_core.h"
++
++static struct sc_touch_event queue[QUEUE];
++static uint32_t q_in, q_out;            /* counters; the difference is the number of waiting events */
++static int touch_opened;
++static uint32_t touch_sim;
++static lck_mtx_t *touch_lock;
++static struct selinfo touch_sel;
++
++static void post(int kind, int id, const struct zt_finger *f)
++{
++    static uint32_t shown;
++    struct sc_touch_event *e;
++
++    lck_mtx_lock(touch_lock);
++    if (touch_opened) {
++        /* When nobody reads, drop movement first: a lost "up" would leave a finger stuck. */
++        if (q_in - q_out < QUEUE - 8 || (kind != TOUCH_MOVE && q_in - q_out < QUEUE)) {
++            e = &queue[q_in++ % QUEUE];
++            bzero(e, sizeof(*e));
++            e->ms = (uint32_t)(touch_us() / 1000);
++            e->kind = (unsigned short) kind;
++            e->id = (unsigned short) id;
++            if (f) {
++                e->x = f->x;
++                e->y = f->y;
++                e->width = f->width;
++            }
++        }
++    }
++    lck_mtx_unlock(touch_lock);
++    wakeup(&q_in);
++    selwakeup(&touch_sel);
++    if (kind != TOUCH_MOVE && shown < 12) {
++        shown++;
++        printf("touch0: %s %d at %d,%d\n", kind == TOUCH_DOWN ? "finger down" : kind == TOUCH_UP ? "finger up"
++               : kind == TOUCH_KEY_DOWN ? "key down" : "key up", id, f ? f->x : 0, f ? f->y : 0);
++    }
++}
++
++static void report(const struct zt_state *was, const struct zt_state *is)
++{
++    int i;
++
++    for (i = 0; i < ZT_FINGERS; i++) {
++        const struct zt_finger *a = &was->finger[i], *b = &is->finger[i];
++
++        if (!a->down && b->down)
++            post(TOUCH_DOWN, i, b);
++        else if (a->down && !b->down)
++            post(TOUCH_UP, i, a);
++        else if (b->down && (a->x != b->x || a->y != b->y))
++            post(TOUCH_MOVE, i, b);
++    }
++    for (i = 0; i < ZT_BUTTONS; i++)
++        if ((was->buttons ^ is->buttons) & (1u << i))
++            post((is->buttons & (1u << i)) ? TOUCH_KEY_DOWN : TOUCH_KEY_UP, i, NULL);
++}
++
++/* Simulation: tap at (120,190), draw a diagonal line, press Back; over again. */
++static int sim_poll(struct zt_state *s)
++{
++    static uint32_t t;
++    uint32_t n = t++ % 600;
++
++    s->finger[0].down = (n >= 200 && n < 210) || (n >= 300 && n < 400);
++    if (s->finger[0].down) {
++        s->finger[0].x = (uint16_t)(n < 300 ? 120 : 60 + (n - 300) * 3);
++        s->finger[0].y = (uint16_t)(n < 300 ? 190 : 250 + (n - 300) * 4);
++        s->finger[0].width = 10;
++    }
++    s->buttons = (n >= 560 && n < 570) ? 2 : 0;
++    return 1;
++}
++
++/* Power, pins and clocks that Linux would have set up; then the chip itself. */
++static int touch_start(void)
++{
++    static vm_offset_t glb, pin;
++    int step;
++
++    if (!glb) {
++        glb = ml_io_map(GREG_PHYS, PAGE_SIZE);
++        pin = ml_io_map(PIN_PHYS, PAGE_SIZE);
++        i2c_base = ml_io_map(I2C0_PHYS, PAGE_SIZE);
++        gpio_base = ml_io_map(GPIO_PHYS, PAGE_SIZE);
++    }
++    REG(pin + PIN_SCL0) = 0x188;        /* function 0, pull-up */
++    REG(pin + PIN_SDA0) = 0x188;
++    REG(pin + PIN_GPIO141) = 0x10A;
++    REG(gpio_base + GPIO_GROUP + 0x04) |= GPIO_BIT;     /* data mask */
++    REG(gpio_base + GPIO_GROUP + 0x08) &= ~GPIO_BIT;    /* input */
++    REG(gpio_base + GPIO_GROUP + 0x28) |= GPIO_BIT;
++    REG(glb + GLB_GEN0) |= 1u << 4;
++    REG(glb + GLB_SOFT_RST) |= 1u;
++    touch_delay(10);
++    REG(glb + GLB_SOFT_RST) &= ~1u;
++    __asm__ volatile("dsb");
++
++    SC6820i_touch_power(0);
++    IOSleep(50);
++    SC6820i_touch_power(1);
++    IOSleep(20);
++    i2c_setup(26000000 / (4 * 100000) - 1);
++    if ((step = zt_start(WIDTH, HEIGHT)))
++        return step;
++    i2c_wr(I2C_CTL, 0);
++    i2c_wr(I2C_CLKD0, 0x13);            /* about 325 kHz; the vendor runs it at 400 */
++    i2c_wr(I2C_CTL, I2C_CTL_EN | I2C_CTL_IE);
++    return 0;
++}
++
++static void touch_thread(__unused void *arg, __unused wait_result_t w)
++{
++    struct zt_state was, is;
++    int step = 0, tries, errors = 0, r;
++
++    bzero(&was, sizeof(was));
++    bzero(&is, sizeof(is));
++    for (tries = 0; !touch_sim; tries++) {
++        if (!(step = touch_start()))
++            break;
++        printf("touch0: start failed at step %d, chip %04x, bus %08x %08x\n", step, zt.chip, i2c_rd(I2C_CTL),
++               i2c_rd(I2C_CMD));
++        if (tries == 2) {
++            SC6820i_touch_power(0);
++            thread_terminate(current_thread());
++            return;
++        }
++        IOSleep(100);
++    }
++    if (!touch_sim)
++        printf("touch0: chip %04x hw %04x firmware %u checksum %u\n", zt.chip, zt.hw_id, zt.firmware, zt.use_sum);
++    for (;;) {
++        IOSleep(10);
++        r = touch_sim ? sim_poll(&is) : zt_poll(&is, WIDTH, HEIGHT);
++        if (r < 0 && ++errors >= 50) {
++            errors = 0;
++            bzero(&is, sizeof(is));
++            printf("touch0: no sense from the chip (%d), restarting it: %d\n", r, touch_start());
++            r = 1;
++        }
++        if (r > 0) {
++            errors = 0;
++            report(&was, &is);
++            was = is;
++        }
++    }
++}
++
++static int touch_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++    int error = 0;
++
++    lck_mtx_lock(touch_lock);
++    if (touch_opened)
++        error = EBUSY;
++    else {
++        touch_opened = 1;
++        q_out = q_in;
++    }
++    lck_mtx_unlock(touch_lock);
++    return error;
++}
++
++static int touch_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++    lck_mtx_lock(touch_lock);
++    touch_opened = 0;
++    lck_mtx_unlock(touch_lock);
++    return 0;
++}
++
++static int touch_read(__unused dev_t dev, struct uio *uio, int ioflag)
++{
++    struct sc_touch_event e;
++    int error = 0;
++
++    if (uio_resid(uio) < (user_ssize_t) sizeof(e))
++        return EINVAL;
++    lck_mtx_lock(touch_lock);
++    while (!error && q_in == q_out)
++        error = (ioflag & IO_NDELAY) ? EWOULDBLOCK : msleep(&q_in, touch_lock, PZERO | PCATCH, "touch", NULL);
++    while (!error && q_in != q_out && uio_resid(uio) >= (user_ssize_t) sizeof(e)) {
++        e = queue[q_out++ % QUEUE];
++        lck_mtx_unlock(touch_lock);
++        error = uiomove((caddr_t) &e, sizeof(e), uio);
++        lck_mtx_lock(touch_lock);
++    }
++    lck_mtx_unlock(touch_lock);
++    return error;
++}
++
++static int touch_select(__unused dev_t dev, int which, void *wql, struct proc *p)
++{
++    int ready = 0;
++
++    if (which != FREAD)
++        return 0;
++    lck_mtx_lock(touch_lock);
++    if (q_in != q_out)
++        ready = 1;
++    else
++        selrecord(p, &touch_sel, wql);
++    lck_mtx_unlock(touch_lock);
++    return ready;
++}
++
++static struct cdevsw touch_cdevsw = {
++    touch_open, touch_close, touch_read, eno_rdwrt, eno_ioctl, eno_stop, eno_reset, NULL,
++    touch_select, eno_mmap, eno_strat, eno_getc, eno_putc, 0,
++};
++
++void SC6820i_touch_init(void)
++{
++    thread_t thread;
++    int major;
++
++    if (touch_lock)
++        return;
++    touch_lock = lck_mtx_alloc_init(lck_grp_alloc_init("touch", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
++    if (!PE_parse_boot_argn("qemu", &touch_sim, sizeof(touch_sim)))
++        touch_sim = 0;
++    if ((major = cdevsw_add(-1, &touch_cdevsw)) < 0) {
++        printf("touch0: no device number left\n");
++        return;
++    }
++    (void) devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "touch0");
++    if (kernel_thread_start(touch_thread, NULL, &thread) == KERN_SUCCESS)
++        thread_deallocate(thread);
++}
++
++#endif /* BOARD_CONFIG_SC6820I */
+--- base4/bsd/dev/sc6820i_touch_core.h
++++ work/bsd/dev/sc6820i_touch_core.h
+@@ -0,0 +1,312 @@
++/*
++ * Zinitix BT4xx touch controller on the Spreadtrum I2C block: polled, no interrupt.
++ *
++ * The includer supplies i2c_rd(offset), i2c_wr(offset, value), touch_us() (a
++ * microsecond clock) and touch_irq_low(). repo/touchtest runs this file against
++ * a model of the bus and the chip.
++ *
++ * zt_write refuses registers that are not on the list below. The list has no
++ * flash, firmware or calibration-saving register, so the chip's stored firmware
++ * and factory calibration cannot be changed from here.
++ */
++#define I2C_CTL         0x00
++#define I2C_CMD         0x04
++#define I2C_CLKD0       0x08
++#define I2C_CLKD1       0x0C
++#define I2C_RST         0x10
++
++#define I2C_CTL_INT     (1u << 0)
++#define I2C_CTL_IE      (1u << 3)
++#define I2C_CTL_EN      (1u << 4)
++#define I2C_CMD_INT_ACK (1u << 0)
++#define I2C_CMD_TX_NACK (1u << 1)
++#define I2C_CMD_WRITE   (1u << 2)
++#define I2C_CMD_READ    (1u << 3)
++#define I2C_CMD_STOP    (1u << 4)
++#define I2C_CMD_START   (1u << 5)
++#define I2C_CMD_NACKED  (1u << 6)
++#define I2C_CMD_BUSY    (1u << 7)
++
++#define ZT_ADDR         0x20
++#define ZT_FINGERS      2
++#define ZT_BUTTONS      2
++
++#define ZT_RESET        0x0000
++#define ZT_CLEAR_INT    0x0003
++#define ZT_CALIBRATE    0x0006          /* soft calibration, lost at power off */
++#define ZT_STATUS       0x0080
++#define ZT_ICONS        0x00AA
++#define ZT_INT_MASK     0x00F0
++#define ZT_FLAGS        0x011E
++#define ZT_CHECKSUM     0x012C
++#define ZT_SUM_COUNT    0x016A
++#define ZT_SUM_RESULT   0x016C
++
++#define ZT_ST_EXIST     (1u << 11)
++#define ZT_ST_ZERO      (1u << 13)
++#define ZT_ST_ICON      (1u << 15)
++
++struct zt_finger { uint16_t down, x, y, width; };
++struct zt_state { struct zt_finger finger[ZT_FINGERS]; uint32_t buttons; };
++
++static struct {
++    uint16_t chip, hw_id, firmware, use_sum;
++    uint32_t errors;
++} zt;
++
++static void touch_delay(uint32_t us)
++{
++    uint64_t end = touch_us() + us;
++
++    while (touch_us() < end)
++        continue;
++}
++
++static void i2c_setup(uint32_t divider)
++{
++    i2c_wr(I2C_CTL, 0);
++    i2c_wr(I2C_RST, 1);
++    i2c_wr(I2C_RST, 0);
++    i2c_wr(I2C_CLKD0, divider);
++    i2c_wr(I2C_CLKD1, 0);
++    i2c_wr(I2C_CTL, I2C_CTL_EN | I2C_CTL_IE);
++    i2c_wr(I2C_CMD, I2C_CMD_INT_ACK);
++}
++
++/* One byte on the bus. Returns 0, -1 for a timeout or -2 when nobody acknowledged. */
++static int i2c_step(uint32_t cmd)
++{
++    uint64_t end = touch_us() + 5000;
++
++    i2c_wr(I2C_CMD, cmd);
++    while (!(i2c_rd(I2C_CTL) & I2C_CTL_INT))
++        if (touch_us() > end)
++            return -1;
++    while (i2c_rd(I2C_CMD) & I2C_CMD_BUSY)
++        if (touch_us() > end)
++            return -1;
++    if ((cmd & I2C_CMD_WRITE) && (i2c_rd(I2C_CMD) & I2C_CMD_NACKED)) {
++        i2c_wr(I2C_CMD, (i2c_rd(I2C_CMD) & 0xFF00) | I2C_CMD_INT_ACK);
++        return -2;
++    }
++    return 0;
++}
++
++static void i2c_done(void)
++{
++    i2c_wr(I2C_CMD, (i2c_rd(I2C_CMD) & 0xFF00) | I2C_CMD_INT_ACK);
++}
++
++/* After a failure the bus must be freed, or the next transfer starts in the middle of this one. */
++static int i2c_abort(int error)
++{
++    zt.errors++;
++    i2c_wr(I2C_CMD, I2C_CMD_STOP);
++    touch_delay(100);
++    i2c_wr(I2C_RST, 1);
++    i2c_wr(I2C_RST, 0);
++    i2c_wr(I2C_CMD, I2C_CMD_INT_ACK);
++    return error;
++}
++
++static int i2c_send(const uint8_t *data, uint32_t n)
++{
++    uint32_t i;
++    int e;
++
++    if ((e = i2c_step((ZT_ADDR << 1) << 8 | I2C_CMD_START | I2C_CMD_WRITE)))
++        return i2c_abort(e);
++    i2c_done();
++    for (i = 0; i < n; i++) {
++        if ((e = i2c_step((uint32_t) data[i] << 8 | I2C_CMD_WRITE | (i == n - 1 ? I2C_CMD_STOP : 0))))
++            return i2c_abort(e);
++        i2c_done();
++    }
++    return 0;
++}
++
++static int i2c_receive(uint8_t *data, uint32_t n)
++{
++    uint32_t i;
++    int e;
++
++    if ((e = i2c_step((ZT_ADDR << 1 | 1) << 8 | I2C_CMD_START | I2C_CMD_WRITE)))
++        return i2c_abort(e);
++    i2c_done();
++    for (i = 0; i < n; i++) {
++        if ((e = i2c_step(I2C_CMD_READ | (i == n - 1 ? I2C_CMD_STOP | I2C_CMD_TX_NACK : 0))))
++            return i2c_abort(e);
++        i2c_done();
++        data[i] = (uint8_t)(i2c_rd(I2C_CMD) >> 8);
++    }
++    return 0;
++}
++
++static int zt_allowed(uint16_t reg)
++{
++    static const uint16_t list[] = {
++        ZT_RESET, ZT_CLEAR_INT, ZT_CALIBRATE, 0x0010, 0x0015, 0x0019, 0x0037, 0x00B0, 0x00C0, 0x00C1,
++        ZT_INT_MASK, 0x00F1, 0x00FD, 0x0105, 0x0109, ZT_FLAGS, ZT_SUM_COUNT, 0xC000, 0xC001, 0xC002, 0xC004,
++    };
++    uint32_t i;
++
++    for (i = 0; i < sizeof(list) / sizeof(list[0]); i++)
++        if (list[i] == reg)
++            return 1;
++    return 0;
++}
++
++static int zt_command(uint16_t reg)
++{
++    uint8_t b[2] = { (uint8_t) reg, (uint8_t)(reg >> 8) };
++    int e;
++
++    if (!zt_allowed(reg))
++        return -3;
++    e = i2c_send(b, 2);
++    touch_delay(10);
++    return e;
++}
++
++static int zt_write(uint16_t reg, uint16_t value)
++{
++    uint8_t b[4] = { (uint8_t) reg, (uint8_t)(reg >> 8), (uint8_t) value, (uint8_t)(value >> 8) };
++    int e;
++
++    if (!zt_allowed(reg))
++        return -3;
++    e = i2c_send(b, 4);
++    touch_delay(10);
++    return e;
++}
++
++static int zt_read(uint16_t reg, uint8_t *to, uint32_t n)
++{
++    uint8_t b[2] = { (uint8_t) reg, (uint8_t)(reg >> 8) };
++    int e;
++
++    if ((e = i2c_send(b, 2)))
++        return e;
++    touch_delay(50);
++    e = i2c_receive(to, n);
++    touch_delay(10);
++    return e;
++}
++
++static int zt_read16(uint16_t reg, uint16_t *value)
++{
++    uint8_t b[2];
++    int e = zt_read(reg, b, 2);
++
++    if (!e)
++        *value = (uint16_t)(b[0] | b[1] << 8);
++    return e;
++}
++
++/* Chip start after its supply has been on for 15 ms or more. Returns 0 or the failing step. */
++static int zt_start(uint16_t width, uint16_t height)
++{
++    static const uint16_t tail[][2] = {     /* the vendor's values for this panel, held in RAM */
++        { 0x00FD, 2400 }, { 0x0109, (uint16_t) -2400 }, { 0x0105, 2400 }, { ZT_FLAGS, 0x9D17 },
++    };
++    uint16_t v;
++    uint32_t i;
++
++    if (zt_write(0xC000, 1))
++        return 1;
++    if (zt_read16(0xCC00, &zt.chip))
++        return 2;
++    if (zt.chip != 0xE200 && zt.chip != 0xF400)
++        return 3;
++    if (zt_command(0xC004) || zt_write(0xC002, 1))
++        return 4;
++    touch_delay(2000);
++    if (zt_write(0xC001, 1))
++        return 5;
++    touch_delay(40000);
++    if (zt_read16(ZT_CHECKSUM, &v))
++        return 6;
++    if (v != 0x55AA)
++        return 7;
++    if (zt_command(ZT_RESET) || zt_write(ZT_INT_MASK, 0) || zt_command(ZT_RESET))
++        return 8;
++    if (zt_read16(0x0014, &zt.hw_id) || zt_read16(0x0012, &zt.firmware))
++        return 9;
++    if (zt_write(0x00C0, width) || zt_write(0x00C1, height) || zt_write(0x00B0, ZT_BUTTONS)
++        || zt_write(0x0015, ZT_FINGERS) || zt_write(0x0019, 0) || zt_write(0x0010, 0))
++        return 10;
++    if (zt_command(ZT_CALIBRATE) || zt_write(ZT_INT_MASK, 0x800F))
++        return 11;
++    if (zt.hw_id == 0x21)
++        for (i = 0; i < sizeof(tail) / sizeof(tail[0]); i++)
++            if (zt_write(tail[i][0], tail[i][1]))
++                return 12;
++    if (zt_read16(ZT_FLAGS, &v))
++        return 13;
++    zt.use_sum = v >> 15;
++    for (i = 0; i < 10; i++)
++        (void) zt_command(ZT_CLEAR_INT);
++    if (zt_write(0x00F1, 160) || zt_write(0x0037, 0x3020))
++        return 14;
++    return 0;
++}
++
++/*
++ * Updates s from the chip when it has something to report.
++ * Returns 1 for a new state, 0 for nothing new, negative for an error.
++ */
++static int zt_poll(struct zt_state *s, uint16_t width, uint16_t height)
++{
++    uint8_t b[4 + ZT_FINGERS * 6] = { 0 };
++    uint16_t status, icons = 0, sum = 0, want;
++    uint32_t i;
++    int e = 0;
++
++    if (!touch_irq_low())
++        return 0;
++    if (zt.use_sum)
++        e = zt_write(ZT_SUM_COUNT, sizeof(b) / 2);
++    if (!e)
++        e = zt_read(ZT_STATUS, b, sizeof(b));
++    if (!e && zt.use_sum) {
++        for (i = 0; i < sizeof(b); i += 2)
++            sum = (uint16_t)(sum + (b[i] | b[i + 1] << 8));
++        e = zt_read16(ZT_SUM_RESULT, &want);
++        if (!e && want != sum)
++            e = -4;
++    }
++    status = (uint16_t)(b[0] | b[1] << 8);
++    if (!e && (status == 0xFFFF || status == 1 || (status & ZT_ST_ZERO)))
++        e = -5;
++    if (!e && (status & ZT_ST_ICON))
++        e = zt_read16(ZT_ICONS, &icons);
++    if (e)
++        return e;                       /* the line stays low, so the next poll tries again */
++    if ((e = zt_command(ZT_CLEAR_INT)))
++        return e;
++    if (!status)
++        return 0;                       /* the chip's periodic sign of life */
++
++    for (i = 0; i < ZT_BUTTONS; i++) {
++        if (icons & (1u << i))
++            s->buttons |= 1u << i;
++        if (icons & (1u << (8 + i)))
++            s->buttons &= ~(1u << i);
++    }
++    for (i = 0; i < ZT_FINGERS; i++) {
++        const uint8_t *c = b + 4 + i * 6;
++        uint16_t x = (uint16_t)(c[0] | c[1] << 8), y = (uint16_t)(c[2] | c[3] << 8);
++
++        if (!(status & ZT_ST_EXIST) || !(c[5] & 1) || (status & ZT_ST_ICON)) {
++            s->finger[i].down = 0;
++            continue;
++        }
++        if (x > width || y > height)
++            continue;
++        s->finger[i].down = 1;
++        s->finger[i].x = x < width ? x : (uint16_t)(width - 1);
++        s->finger[i].y = y < height ? y : (uint16_t)(height - 1);
++        s->finger[i].width = c[4];
++    }
++    return 1;
++}
+--- base4/bsd/dev/sc6820i_ui.h
++++ work/bsd/dev/sc6820i_ui.h
+@@ -0,0 +1,20 @@
++/* Interface of /dev/fb0 and /dev/touch0, shared with user programs. */
++#ifndef _SC6820I_UI_H_
++#define _SC6820I_UI_H_
++
++struct sc_fb_info { unsigned int width, height, row_bytes, depth; };
++
++/* Copies w x h pixels from pixels (stride in pixels) into the hidden frame. */
++struct sc_fb_blit { unsigned int pixels, stride, x, y, w, h; };
++
++#define FBIOINFO        0x40105301u     /* _IOR('S', 1, struct sc_fb_info) */
++#define FBIOBLIT        0x80185302u     /* _IOW('S', 2, struct sc_fb_blit) */
++#define FBIOFLIP        0x40045303u     /* _IOR('S', 3, unsigned int): shows the hidden frame, returns flips that timed out */
++#define FBIOBACKLIGHT   0x80045304u     /* _IOW('S', 4, unsigned int): 0..255 */
++
++enum { TOUCH_UP, TOUCH_DOWN, TOUCH_MOVE, TOUCH_KEY_UP, TOUCH_KEY_DOWN };
++
++/* read() returns whole events and waits for the first; key 0 is Menu, key 1 is Back. */
++struct sc_touch_event { unsigned int ms; unsigned short kind, id, x, y, width, zero; };
++
++#endif
 --- base4/bsd/kern/kern_exec.c
 +++ work/bsd/kern/kern_exec.c
 @@ -3511,6 +3511,12 @@
@@ -603,22 +1432,26 @@
  		      init_program_name, error);
 --- base4/iokit/bsddev/IOKitBSDInit.cpp
 +++ work/iokit/bsddev/IOKitBSDInit.cpp
-@@ -48,6 +48,10 @@
+@@ -48,6 +48,12 @@
  
  extern dev_t mdevadd(int devid, uint64_t base, unsigned int size, int phys);
  extern dev_t mdevlookup(int devid);
 +#ifdef BOARD_CONFIG_SC6820I
 +extern void SC6820i_disk_init(void);
++extern void SC6820i_fb_init(void);
++extern void SC6820i_touch_init(void);
 +extern int SC6820i_disk_lookup(const char *name, dev_t *dev);
 +#endif
  extern void mdevremoveall(void);
  extern void di_root_ramfile(IORegistryEntry * entry);
  
-@@ -398,6 +402,16 @@
+@@ -398,6 +404,18 @@
  		}
  	}
  	
 +#ifdef BOARD_CONFIG_SC6820I
++	SC6820i_fb_init();
++	SC6820i_touch_init();
 +	SC6820i_disk_init();
 +	if (SC6820i_disk_lookup(rdBootVar, root)) {
 +		strlcpy(rootName, rdBootVar, rootNameSize);
@@ -715,7 +1548,7 @@
      pmap_flush_tlbs(pmap, va, va + PAGE_SIZE);
 --- base4/osfmk/arm/trap.c
 +++ work/osfmk/arm/trap.c
-@@ -161,6 +161,191 @@
+@@ -161,6 +161,193 @@
   * Handle prefetch and data aborts. (EXC_BAD_ACCESS IS NOT HERE YET)
   */
  static int __abort_count = 0;
@@ -849,8 +1682,10 @@
 +    extern queue_head_t threads;
 +    uint32_t i, event = (uint32_t) watched_thread->wait_event, others = 0;
 +    volatile uint32_t *fb = (volatile uint32_t *) 0x9F000000;
++    extern void SC6820i_show_console(void);
 +    thread_t t;
 +
++    SC6820i_show_console();
 +    for (i = 0; i < 480 * 800; i++)
 +        fb[i] = 0;
 +    big("INIT ", event);
@@ -907,7 +1742,7 @@
  void sleh_abort(void *context, int reason)
  {
      uint32_t dfsr = 0, dfar = 0, ifsr = 0, ifar = 0, cpsr, exception_type =
-@@ -185,6 +370,10 @@
+@@ -185,6 +372,10 @@
          sleh_fatal_exception(arm_ctx, "sleh_abort: weird abort");
      }
  
@@ -948,17 +1783,44 @@
  }
  
  void cnputc_unbuffered(char c) {
+--- base4/osfmk/kern/debug.c
++++ work/osfmk/kern/debug.c
+@@ -326,6 +326,12 @@
+ 	if ( ! panic_caller )
+ 		panic_caller = (unsigned long)(char *)__builtin_return_address(0);
+ 	
++#ifdef BOARD_CONFIG_SC6820I
++	{
++		extern void SC6820i_show_console(void);
++		SC6820i_show_console();
++	}
++#endif
+ 	s = panic_prologue(str);
+ 	kdb_printf("panic(cpu %d caller 0x%lx): ", (unsigned) paniccpu, panic_caller);
+ 	if (str) {
 --- base4/pexpert/arm/pe_sc6820i.c
 +++ work/pexpert/arm/pe_sc6820i.c
-@@ -27,6 +27,7 @@
+@@ -27,9 +27,10 @@
  
  extern void rtclock_intr(arm_saved_state_t * regs);
  extern void rtc_configure(uint64_t hz);
 +extern void SC6820i_diag_tick(arm_saved_state_t * regs);
  extern unsigned char iso_font[];
  
- static vm_offset_t gUartBase, gGicBase, gTimerBase, gAdiBase;
-@@ -236,6 +237,7 @@
+-static vm_offset_t gUartBase, gGicBase, gTimerBase, gAdiBase;
++static vm_offset_t gUartBase, gGicBase, gTimerBase, gAdiBase, gDispcBase;
+ 
+ /*
+  * Boot argument qemu=1: use the GIC and SP804 timers of QEMU's vexpress-a15,
+@@ -125,6 +126,7 @@
+     gGicBase = ml_io_map(SC6820I_A5MP_PHYS, 2 * PAGE_SIZE);
+     gTimerBase = ml_io_map(SC6820I_GPTIMER_PHYS, PAGE_SIZE);
+     gAdiBase = ml_io_map(SC6820I_ADI_PHYS, PAGE_SIZE);
++    gDispcBase = ml_io_map(SC6820I_DISPC_PHYS, PAGE_SIZE);
+ }
+ 
+ void SC6820i_interrupt_init(void)
+@@ -236,6 +238,7 @@
          else
              REG(TIMER_INT(1)) |= TIMER_INT_CLEAR;
          clock_had_irq = TRUE;
@@ -966,3 +1828,125 @@
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
+@@ -294,6 +297,92 @@
+     return 0;
+ }
+ 
++/* The touch chip's supply, 3.0 V like the vendor kernel. */
++void SC6820i_touch_power(int on)
++{
++    boolean_t istate = ml_set_interrupts_enabled(FALSE);
++    uint32_t v;
++
++    if (on) {
++        adi_write(ANA_LDO_VCTRL2, (adi_read(ANA_LDO_VCTRL2) & 0x0FFF) | 0xA000);
++        v = adi_read(ANA_LDO_PD_CTRL0);
++        adi_write(ANA_LDO_PD_CTRL0, v | 0x8000);
++        adi_write(ANA_LDO_PD_CTRL0, (v | 0x8000) & ~0x4000);
++    } else {
++        v = adi_read(ANA_LDO_PD_CTRL0);
++        adi_write(ANA_LDO_PD_CTRL0, v | 0x4000);
++        adi_write(ANA_LDO_PD_CTRL0, (v | 0x4000) & ~0x8000);
++    }
++    ml_set_interrupts_enabled(istate);
++}
++
++/*
++ * A program that keeps drawing postpones the loader's watchdog, a minute at a
++ * time. After ten minutes this stops, so the phone always returns to Android.
++ */
++void SC6820i_watchdog_feed(void)
++{
++    static uint64_t last;
++    uint64_t now = SC6820i_get_timebase();
++    boolean_t istate;
++
++    if (gQemu || now < last + 10 * 1000000ULL || now > 600 * 1000000ULL)
++        return;
++    last = now;
++    istate = ml_set_interrupts_enabled(FALSE);
++    adi_write(WDG_LOCK, 0xE551);
++    adi_write(WDG_LOAD_HIGH, 30);       /* units of 2 s */
++    adi_write(WDG_LOAD_LOW, 0);
++    adi_write(WDG_LOCK, 0x1AAE);
++    ml_set_interrupts_enabled(istate);
++}
++
++/* Shows another frame from the next refresh on. */
++void SC6820i_display(uint32_t phys)
++{
++    if (!gDispcBase)
++        return;
++    REG(gDispcBase + DISPC_INT_CLR) = DISPC_INT_UPDATED;
++    REG(gDispcBase + DISPC_OSD_BASE) = phys;
++    __asm__ volatile("dsb");
++    REG(gDispcBase + DISPC_DPI_CTRL) |= DISPC_DPI_UPDATE;
++}
++
++int SC6820i_display_pending(void)
++{
++    return gDispcBase && !(REG(gDispcBase + DISPC_INT_RAW) & DISPC_INT_UPDATED);
++}
++
++void SC6820i_show_console(void)
++{
++    SC6820i_display(SC6820I_FB_PHYS);
++}
++
++/* 0..255; the lowest levels are kept visible. */
++void SC6820i_backlight(uint32_t level)
++{
++    static vm_offset_t pwm, greg, pin;
++
++    if (gQemu)
++        return;
++    if (!pwm) {
++        greg = ml_io_map(SC6820I_GREG_PHYS, PAGE_SIZE);
++        pin = ml_io_map(SC6820I_PIN_PHYS, PAGE_SIZE);
++        pwm = ml_io_map(SC6820I_PWM_PHYS, PAGE_SIZE) + 0x40;
++    }
++    if (level > 255)
++        level = 255;
++    if (level < 20)
++        level = 20;
++    REG(greg + GREG_CLK_EN) |= (1 << 23) | (1 << 27);
++    REG(pin + PIN_PWMA) |= 0x20;
++    REG(pwm + 0x00) = 8;
++    REG(pwm + 0x04) = ((level * 24 / 32) << 8) | 0xFF;
++    REG(pwm + 0x0C) = 0xFFFF;
++    REG(pwm + 0x10) = 0xFFFF;
++    REG(pwm + 0x00) |= 0x108;
++}
++
+ void SC6820i_framebuffer_init(void)
+ {
+     PE_state.video.v_baseAddr = SC6820I_FB_PHYS;
+--- base4/pexpert/arm/pe_sc6820i.h
++++ work/pexpert/arm/pe_sc6820i.h
+@@ -54,6 +54,26 @@
+ #define WDG_LOCK                0x60
+ #define ANA_CLOCK_ENABLE        0x600
+ 
++/* Analog registers behind ADI: the supply "vddcammot" feeds the touch chip. */
++#define ANA_LDO_PD_CTRL0        0x610   /* bit 14: off, bit 15: on */
++#define ANA_LDO_VCTRL2          0x620   /* bits 15:12, 0xA = 3.0 V */
++
++/* Display controller */
++#define SC6820I_DISPC_PHYS      0x21000000
++#define DISPC_OSD_BASE          0x44
++#define DISPC_INT_CLR           0x74
++#define DISPC_INT_RAW           0x7C
++#define DISPC_INT_UPDATED       (1 << 4)
++#define DISPC_DPI_CTRL          0x80
++#define DISPC_DPI_UPDATE        (1 << 5)
++
++/* Backlight: PWM 0, its clock gates in the global registers, its pin */
++#define SC6820I_PWM_PHYS        0x48000000
++#define SC6820I_GREG_PHYS       0x4B000000
++#define SC6820I_PIN_PHYS        0x4C000000
++#define GREG_CLK_EN             0x74
++#define PIN_PWMA                0x138
++
+ #define TICKS_PER_SECOND        200
+ #define SOURCE_MHZ              26      /* value the vendor kernel assumes for gptimer2 */
+ 
