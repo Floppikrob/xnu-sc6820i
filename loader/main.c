@@ -165,9 +165,9 @@ void cmain(void){
     a[5] = FB; a[6] = 1; a[7] = 480 * 4; a[8] = 480; a[9] = 800; a[10] = 32;
     a[11] = 0; a[12] = P2V(tree - 0x40000000u); a[13] = dtlen;
 #ifdef SIM
-    static const char cmd[] = "-v debug=0x8 rd=md0 qemu=1";
+    static const char cmd[] = "-v debug=0x8 rd=ios0 qemu=1";
 #else
-    static const char cmd[] = "-v debug=0x8 rd=md0";
+    static const char cmd[] = "-v debug=0x8 rd=ios0";
 #endif
     for (u32 i = 0; i < sizeof cmd; i++) ((volatile u8 *)&a[14])[i] = (u8)cmd[i];
 
