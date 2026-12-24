@@ -1928,7 +1928,17 @@
  		default:
  			ret = EINVAL;
  			break;
-@@ -3511,6 +3515,12 @@
+@@ -2029,7 +2033,8 @@
+ 		 *
+ 		 * Userland gives us interval in seconds, and the kernel SPI expects nanoseconds.
+ 		 */
+-		if (px_sa.psa_cpumonitor_percent != 0) {
++		/* iOS 6 passes 254 for "the default"; there is none here, so no limit */
++		if (px_sa.psa_cpumonitor_percent != 0 && px_sa.psa_cpumonitor_percent <= 100) {
+ 			error = proc_set_task_ruse_cpu(p->task,
+ 					TASK_POLICY_RESOURCE_ATTRIBUTE_NOTIFY_EXC,
+ 					px_sa.psa_cpumonitor_percent,
+@@ -3511,6 +3516,12 @@
      	strncpy(init_program_name, "/sbin/launchd", sizeof("/sbin/launchd"));
  
      kprintf("attempting to start init of %s\n", init_program_name);
@@ -1941,7 +1951,7 @@
  
  	(void) copyout((caddr_t) init_program_name, CAST_USER_ADDR_T(init_addr),
  			(unsigned) sizeof(init_program_name)+1);
-@@ -3559,7 +3569,9 @@
+@@ -3559,7 +3570,9 @@
  	 */
  	set_security_token(p);
  
@@ -2043,6 +2053,17 @@
  } pspa_t;
  
  /*
+--- base4/bsd/sys/sysent.h
++++ work/bsd/sys/sysent.h
+@@ -56,7 +56,7 @@
+ #endif	/* __INIT_SYSENT_C__ */
+ 
+ extern int nsysent;
+-#define NUM_SYSENT	440	/* Current number of defined syscalls */
++#define NUM_SYSENT	441	/* Current number of defined syscalls */
+ 
+ /* sy_funnel flags bits */
+ #define FUNNEL_MASK	0x07f
 --- base4/config/IOKit.arm.exports
 +++ work/config/IOKit.arm.exports
 @@ -233,7 +233,7 @@

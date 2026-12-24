@@ -232,6 +232,7 @@ static void ui_run(void)
 
 /* ---- programs listed in /etc/starplus.run ---- */
 #define SYS_fork     2
+#define SYS_mount    167
 #define SYS_wait4    7
 #define SYS_execve   59
 #define SYS_dup2     90
@@ -321,19 +322,28 @@ static void run_line(char *s)
     }
     puts_("]\n");
 }
-/* Another program takes this one's place. A child keeps the watchdog away for five minutes. */
+/* Another program takes this one's place, with the volume writable. The loader's watchdog can be kept away
+   for ten minutes only, so a child does that and then restarts the phone in the proper way. */
 static void hand_over(char *path)
 {
     static char *arg[2], *env[1];
+    static u32 hfs[16];
     int i, r;
 
     arg[0] = path;
     puts_("\n*** "); puts_(path); puts_(" becomes process "); num(sys(SYS_getpid, 0, 0, 0, 0, 0, 0)); puts_(" ***\n");
+    hfs[1] = hfs[2] = hfs[4] = 0xFFFFFFFFu;         /* owner, group and encoding stay as they are */
+    hfs[3] = 0xFFFF;
+    r = sys(SYS_mount, (u32)"hfs", (u32)"/", 0x10000, (u32)hfs, 0, 0);
+    if (r < 0) {
+        puts_("the volume stays read-only: error "); num(-r); puts_("\n");
+    }
     if (!fork_()) {
         for (i = 3; i < 32; i++)
             if (i != alive)
                 sys(SYS_close, (u32)i, 0, 0, 0, 0, 0);
-        rest(300000);
+        rest(480000);
+        host_restart();
         sys(SYS_exit, 0, 0, 0, 0, 0, 0);
     }
     for (i = 3; i < 32; i++)
