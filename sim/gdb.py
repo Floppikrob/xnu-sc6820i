@@ -41,7 +41,7 @@ def watch(secs):
     for n in ('_sleh_abort', '_sleh_undef', '_panic', '_panic_context') + WAITS:
         if n in k.S: bp[k.S[n][0]] = (n, 2 if k.S[n][1] else 4); g.cmd('Z0,%x,%d' % (k.S[n][0], bp[k.S[n][0]][1]))
         else: print('no symbol', n)
-    end = time.time() + secs; bad = 0; seen = {}; stacks = {}
+    end = time.time() + secs; bad = 0; seen = {}; stacks = {}; hits = {}
     while bad < 3 and time.time() < end:
         try: g.cmd('c', max(1, end - time.time()))
         except (socket.timeout, TimeoutError):
@@ -61,12 +61,19 @@ def watch(secs):
             else: print('   message:', g.str(r[0] if f == '_panic' else r[2]))
             g.bt(r[7])
             if 'panic' in f: break
-        g.cmd('z0,%x,%d' % (r[15], size)); g.cmd('s'); g.cmd('Z0,%x,%d' % (r[15], size))
+        g.cmd('z0,%x,%d' % (r[15], size))
+        hits[f] = hits.get(f, 0) + 1
+        if f not in WAITS or hits[f] < 12: g.cmd('s'); g.cmd('Z0,%x,%d' % (r[15], size))
     if bad == 0:
         g.s.sendall(b'\x03')
         try: print('stop reply', g.recv(3))
         except (socket.timeout, TimeoutError): print('already stopped')
         r = g.regs(); print('pc', nm(r[15]), 'lr', nm(r[14]), 'sp %x' % r[13]); g.bt(r[7])
+        for _ in range(3):
+            g.s.sendall(b'$c#63'); time.sleep(.7); g.s.sendall(b'\x03')
+            try: g.recv(3)
+            except (socket.timeout, TimeoutError): pass
+            r = g.regs(); print('again: pc', nm(r[15]), 'lr', nm(r[14]), 'r0-r12', ' '.join('%x' % x for x in r[:13])); g.bt(r[7])
         for name, sp in stacks.items():
             print('stack of', name, '%x' % sp); m = g.mem(sp - 0x300, 0x300) or b''; w = struct.unpack('<%dI' % (len(m) // 4), m)
             for i, x in enumerate(w):
