@@ -6,6 +6,9 @@ on:
         description: build-xnu run id to take the kernel from
       seconds:
         default: "20"
+      raw:
+        description: 1 = the iOS volume fills the partition, without ext4
+        default: "0"
 permissions:
   contents: read
   actions: read
@@ -26,14 +29,17 @@ jobs:
           cc -Wall -I ext4test -o ext4test.out ext4test/test.c
           ./ext4test.out disk.bin ios.img copy.img && cmp copy.img vol/ios.img && echo "ext4 reader: file is equal"
           ./ext4test.out disk.bin nothing || echo "missing file refused"
-        env: { GH_TOKEN: "${{ github.token }}", RUN: "${{ inputs.run }}" }
+          if [ "$RAW" = 1 ]; then head -c 24M /dev/urandom > disk.bin; dd if=vol/ios.img of=disk.bin conv=notrunc status=none; echo "RAW VOLUME"; fi
+        env: { GH_TOKEN: "${{ github.token }}", RUN: "${{ inputs.run }}", RAW: "${{ inputs.raw }}" }
       - name: Simulate
         run: |
           python loader/build.py --sim 2>&1 | tail -3
           python -m ziglang cc -target arm-freestanding-eabi -mcpu=cortex_a5 -nostdlib -static -Wl,-T,sim/stub.ld sim/stub.S -o sim/stub.elf
           python -m ziglang objcopy -O binary -j .text sim/stub.elf sim/stub.bin; ls -l sim/stub.bin
           python sim/run.py ${{ inputs.seconds }}
-          echo "---- disk"; debugfs -R "blocks /ios.img" disk.bin 2>/dev/null > blocks.txt; ./ext4test.out after.bin ios.img after.img
+          echo "---- disk"; S=$(stat -c %s vol/ios.img)
+          if [ "${{ inputs.raw }}" = 1 ]; then seq 0 $((S / 4096 - 1)) > blocks.txt; head -c $S after.bin > after.img
+          else debugfs -R "blocks /ios.img" disk.bin 2>/dev/null > blocks.txt; ./ext4test.out after.bin ios.img after.img; fi
           python sim/check_disk.py disk.bin after.bin after.img blocks.txt && echo "DISK OK" || echo "DISK WRONG"
           fsck.hfsplus -fn after.img && echo "FSCK OK" || echo "FSCK FAILED"
           echo "---- exceptions"; grep -c 'Taking exception' qemu.log || true; grep -A6 'Taking exception' qemu.log | head -60; grep -vE 'exception|^\.\.\.' qemu.log | sort | uniq -c | sort -rn | head -20

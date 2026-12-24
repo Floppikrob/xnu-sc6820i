@@ -2867,7 +2867,16 @@
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
-@@ -294,6 +297,92 @@
+@@ -279,6 +282,8 @@
+         type = kPEHaltCPU;
+     ml_set_interrupts_enabled(FALSE);
+     if (type == kPERestartCPU) {
++        /* The boot loader keeps the last boot mode while the battery is in: back to normal. */
++        adi_write(ANA_RST_STATUS, 0x40);
+         adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
+         adi_write(WDG_LOCK, 0xE551);
+         adi_write(WDG_CTRL, 0);
+@@ -294,6 +299,92 @@
      return 0;
  }
  
@@ -2962,10 +2971,12 @@
      PE_state.video.v_baseAddr = SC6820I_FB_PHYS;
 --- base4/pexpert/arm/pe_sc6820i.h
 +++ work/pexpert/arm/pe_sc6820i.h
-@@ -54,6 +54,26 @@
+@@ -53,6 +53,27 @@
+ #define WDG_CTRL                0x48
  #define WDG_LOCK                0x60
  #define ANA_CLOCK_ENABLE        0x600
- 
++#define ANA_RST_STATUS          0x688   /* boot mode: 0x20 recovery, 0x40 normal */
++
 +/* Analog registers behind ADI: the supply "vddcammot" feeds the touch chip. */
 +#define ANA_LDO_PD_CTRL0        0x610   /* bit 14: off, bit 15: on */
 +#define ANA_LDO_VCTRL2          0x620   /* bits 15:12, 0xA = 3.0 V */
@@ -2985,7 +2996,6 @@
 +#define SC6820I_PIN_PHYS        0x4C000000
 +#define GREG_CLK_EN             0x74
 +#define PIN_PWMA                0x138
-+
+ 
  #define TICKS_PER_SECOND        200
  #define SOURCE_MHZ              26      /* value the vendor kernel assumes for gptimer2 */
- 
