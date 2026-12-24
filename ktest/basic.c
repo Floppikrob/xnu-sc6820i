@@ -130,9 +130,8 @@ static void memory(void)
     { static struct { u32 bits, size, remote, local, reserved, id; u32 pad[20]; } m;
       m.bits = 0x1513; m.size = 24; m.remote = port; m.local = at; m.id = 3404;       /* task_info? any call the kernel answers */
       __asm__ volatile("" : : : "memory");
-      { register u32 r0 __asm__("r0") = (u32)&m, r1 __asm__("r1") = 3, r2 __asm__("r2") = 24, r3 __asm__("r3") = 104;
-        register u32 r4 __asm__("r4") = at, r5 __asm__("r5") = 0, r6 __asm__("r6") = 0, r12 __asm__("r12") = (u32)-31;
-        __asm__ volatile("svc #0x80" : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5), "+r"(r6), "+r"(r12) : : "cc", "memory", "lr"); r = (int)r0; }
+      r = call_(-31, (u32)&m, 3, 24, 104, at, 0, 0, 1);
+      __asm__ volatile("" : : : "memory");
       check_r("mach_msg to the kernel and back", r, !r && m.id == 3504); }
 }
 /* ---- threads ---- */
@@ -218,6 +217,8 @@ __attribute__((used)) void start_c(u32 *sp)
     if (sp[0] == 2 && *(char *)sp[2] == 'c') exit_(*(char *)sp[4] == 'X' ? 42 : 43);
     puts_("kernel checks\n");
     processes(); signals(); neon(); memory(); threads(); shared_cache();
+    check_r("registers survive every call", (int)lost_call, !lost_reg);
+    if (lost_reg) { puts_("         register "); hex(lost_reg); puts_(" became "); hex(lost_value); puts_("\n"); }
     puts_(bad ? "SOME CHECKS FAILED\n" : "ALL CHECKS PASSED\n");
     exit_(bad);
 }
