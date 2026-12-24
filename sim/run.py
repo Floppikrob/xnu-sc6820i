@@ -1,0 +1,23 @@
+# Runs loader + kernel in QEMU with plain memory, then prints what is on the framebuffer.
+import subprocess, sys, time, socket, struct, zlib, os
+sys.path.insert(0, 'kernel'); import kdis as k
+secs = int(sys.argv[1]) if len(sys.argv) > 1 else 20
+q = subprocess.Popen(['qemu-system-arm', '-M', 'vexpress-a15', '-m', '512', '-display', 'none', '-serial', 'null', '-audio', 'none',
+  '-monitor', 'unix:mon,server,nowait', '-d', 'int,guest_errors,unimp', '-D', 'qemu.log',
+  '-device', 'loader,file=sim/stub.bin,addr=0x80000000,force-raw=on', '-device', 'loader,file=loader/payload.bin,addr=0x84508000,force-raw=on',
+  '-device', 'loader,addr=0x80000000,cpu-num=0'])
+time.sleep(secs)
+if q.poll() is not None: sys.exit('qemu ended early')
+s = socket.socket(socket.AF_UNIX); s.connect('mon')
+def cmd(c):
+    s.sendall(c.encode() + b'\n'); time.sleep(1); return s.recv(1 << 20).decode(errors='replace')
+print(cmd('info registers')); cmd('stop'); cmd('pmemsave 0x9f000000 1536000 fb.bin'); time.sleep(1); s.sendall(b'quit\n'); q.wait(20)
+fb = open('fb.bin', 'rb').read(); px = struct.unpack('<384000I', fb)
+raw = b''.join(b'\0' + b''.join(struct.pack('>I', p & 0xFFFFFF)[1:] for p in px[y*480:y*480+480]) for y in range(800))
+ch = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+open('screen.png', 'wb').write(b'\x89PNG\r\n\x1a\n' + ch(b'IHDR', struct.pack('>IIBBBBB', 480, 800, 8, 2, 0, 0, 0)) + ch(b'IDAT', zlib.compress(raw)) + ch(b'IEND', b''))
+f = k.rd(k.S['_iso_font'][0], 4096); G = {}
+for c in range(32, 127): G.setdefault(f[c*16:c*16+16], chr(c))
+print('---- screen ----')
+for r in range(50):
+    print(''.join(G.get(bytes(sum(1 << x for x in range(8) if px[(r*16+y)*480+c*8+x] & 0xFFFFFF == 0xFFFFFF) for y in range(16)), '?') for c in range(60)).rstrip())

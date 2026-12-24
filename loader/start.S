@@ -1,0 +1,118 @@
+@ XNU loader for GT-S7262: runs from RECOVERY, copies mach_kernel into place and enters it.
+    .syntax unified
+    .arm
+    .section .head, "ax"
+    .globl _start, enter_kernel, flush_l1
+_start:
+    mov     r12, sp                 @ same first word as the kernel
+    b       entry
+    .balign 32
+vec_table:
+    b       v0
+    b       v1
+    b       v2
+    b       v3
+    b       v4
+    b       v0
+    b       v6
+    b       v6
+v0: mov     r3, #0
+    b       fatal_vec
+v1: mov     r3, #1
+    b       fatal_vec
+v2: mov     r3, #2
+    b       fatal_vec
+v3: mov     r3, #3
+    b       fatal_vec
+v4: mov     r3, #4
+    b       fatal_vec
+v6: mov     r3, #6
+fatal_vec:
+    mov     r1, lr
+    mov     r0, r3
+    cpsid   if, #0x13
+    ldr     sp, =stack_top
+    b       fatal
+entry:
+    cpsid   if
+    ldr     r0, =vec_table
+    mcr     p15, 0, r0, c12, c0, 0
+    mrc     p15, 0, r0, c1, c0, 0
+    bic     r0, r0, #0x2000
+    mcr     p15, 0, r0, c1, c0, 0
+    isb
+    ldr     sp, =stack_top
+    bl      cmain
+1:  b       1b
+
+@ Clean and invalidate the whole L1 data cache by set and way. Uses r0-r7, no memory.
+    .macro  L1_FLUSH
+    dmb
+    mov     r0, #0
+    mcr     p15, 2, r0, c0, c0, 0   @ CSSELR: L1 data
+    isb
+    mrc     p15, 1, r1, c0, c0, 0   @ CCSIDR
+    and     r2, r1, #7
+    add     r2, r2, #4              @ log2(line size)
+    ubfx    r3, r1, #3, #10         @ ways - 1
+    ubfx    r4, r1, #13, #15        @ sets - 1
+    clz     r5, r3                  @ way shift
+11: mov     r6, r4
+12: lsl     r7, r3, r5
+    orr     r7, r7, r6, lsl r2
+    mcr     p15, 0, r7, c7, c14, 2
+    subs    r6, r6, #1
+    bpl     12b
+    subs    r3, r3, #1
+    bpl     11b
+    dsb
+    isb
+    .endm
+
+flush_l1:
+    push    {r4-r7, lr}
+    L1_FLUSH
+    pop     {r4-r7, pc}
+
+@ enter_kernel(boot_args VA, entry VA, L1 table PA, vector VA)
+@ Leaves the MMU on, data cache off. This code is mapped at the same address in both tables.
+enter_kernel:
+    mov     r8, r0
+    mov     r9, r1
+    mov     r10, r2
+    mov     r11, r3
+    mrc     p15, 0, r0, c1, c0, 0
+    bic     r0, r0, #4              @ data cache off, then push out what it held
+    mcr     p15, 0, r0, c1, c0, 0
+    dsb
+    isb
+    L1_FLUSH
+    orr     r0, r10, #0x18          @ same walk attributes as the kernel uses
+    mcr     p15, 0, r0, c2, c0, 0
+    mcr     p15, 0, r0, c2, c0, 1
+    mov     r0, #0
+    mcr     p15, 0, r0, c2, c0, 2
+    isb
+    mov     r0, #0
+    mcr     p15, 0, r0, c8, c7, 0
+    mcr     p15, 0, r0, c7, c5, 0
+    mcr     p15, 0, r0, c7, c5, 6
+    dsb
+    isb
+    mov     r0, #1                  @ domain 0 client
+    mcr     p15, 0, r0, c3, c0, 0
+    mcr     p15, 0, r11, c12, c0, 0 @ kernel exception vectors
+    isb
+    mov     r0, r8
+    bx      r9
+    .ltorg
+
+    .section .rodata.blob, "a"
+    .balign 4096
+    .globl  blob
+blob:
+    .incbin "kernel.bin"
+    .bss
+    .balign 8
+    .space  0x4000
+stack_top:

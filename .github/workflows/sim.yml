@@ -1,0 +1,33 @@
+name: sim
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: build-xnu run id to take the kernel from
+      seconds:
+        default: "20"
+permissions:
+  contents: read
+  actions: read
+jobs:
+  sim:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy qemu-system-arm > /dev/null & 
+          pip install -q ziglang==0.17.1 capstone; wait
+          gh run download "$RUN" -n build-log -D art; find art -name 'mach_kernel*' -type f -size +1M -exec cp {} kernel/ \;
+        env: { GH_TOKEN: "${{ github.token }}", RUN: "${{ inputs.run }}" }
+      - name: Simulate
+        run: |
+          python loader/build.py --sim 2>&1 | tail -3
+          python -m ziglang cc -target arm-freestanding-eabi -mcpu=cortex_a5 -nostdlib -static -Wl,-T,sim/stub.ld sim/stub.S -o sim/stub.elf
+          python -m ziglang objcopy -O binary -j .text sim/stub.elf sim/stub.bin; ls -l sim/stub.bin
+          python sim/run.py ${{ inputs.seconds }}
+          echo "---- exceptions"; grep -c 'Taking exception' qemu.log; grep -A6 'Taking exception' qemu.log | head -60; grep -vE 'exception|^\.\.\.' qemu.log | sort | uniq -c | sort -rn | head -20
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: sim, path: screen.png, retention-days: 7 }
