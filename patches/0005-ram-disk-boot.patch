@@ -158,7 +158,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,628 @@
+@@ -0,0 +1,640 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. Only ios0 can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -636,6 +636,8 @@
 +extern void SC6820i_log(const char *fmt, ...);
 +extern void SC6820i_log_threads(void);
 +extern void SC6820i_recovery_next(void);
++extern void SC6820i_pulse(void);
++static uint32_t log_done;
 +
 +static void log_restart(__unused void *a, __unused wait_result_t w)
 +{
@@ -666,7 +668,7 @@
 +        shown_lost = lost;
 +        bzero(bounce, 512);
 +        bcopy("STARLOG1", bounce, 8);
-+        bounce[2] = seq; bounce[3] = used; bounce[4] = lost;
++        bounce[2] = seq; bounce[3] = used; bounce[4] = lost; bounce[5] = log_done;
 +        r = disk_write(log_at, 1);
 +    }
 +    lck_mtx_unlock(disk_lock);
@@ -675,7 +677,7 @@
 +
 +static void log_thread(__unused void *a, __unused wait_result_t w)
 +{
-+    uint32_t i, seq = 0, low = ~0u, at = 0, ticks = 0, end = disk_sim ? 25 * 4 : 90 * 4;
++    uint32_t i, seq = 0, low = ~0u, at = 0, ticks = 0, end = disk_sim ? 25 * 4 : 50 * 4, first_done = 0;
 +    int r;
 +
 +    lck_mtx_lock(disk_lock);
@@ -684,6 +686,8 @@
 +
 +        if (!disk_read(log_first + i * LOG_SECTORS, 1) && !bcmp(bounce, "STARLOG1", 8))
 +            s = bounce[2];
++        if (s == 1)
++            first_done = bounce[5];
 +        if (s > seq)
 +            seq = s;
 +        if (s < low) {
@@ -696,7 +700,12 @@
 +    seq++;
 +    printf("log: start %u at sector %u\n", seq, log_at);
 +    /* The installer empties all places: the first start after that ends in RECOVERY, where the log can be read. */
-+    if (seq == 1)
++    if (seq == 2 && !first_done) {
++        printf("log: the first start broke off, back to RECOVERY\n");
++        end = 8;
++    } else if (seq > 1)
++        end = 0;
++    if (end)
 +        SC6820i_recovery_next();
 +    for (;;) {
 +        while ((r = log_flush(seq)) == 1)
@@ -708,11 +717,14 @@
 +        }
 +        (void) tsleep(&log_at, PZERO, "log", hz / 4);
 +        ticks++;
-+        if (ticks == end / 6 || ticks == end / 2 || ticks == end - 12 || (ticks > end && ticks % 240 == 0))
++        if (ticks % 4 == 0 && ticks < 600 * 4)
++            SC6820i_pulse();
++        if (end > 8 ? ticks == end / 6 || ticks == end / 2 || ticks == end - 12 : !end && ticks % 240 == 60)
 +            SC6820i_log_threads();
-+        if (seq == 1 && ticks == end) {
++        if (end && ticks == end) {
 +            thread_t t;
 +
++            log_done = 1;
 +            printf("log: done, restarting into RECOVERY\n");
 +            if (kernel_thread_start(log_restart, NULL, &t) == KERN_SUCCESS)
 +                thread_deallocate(t);
@@ -3442,7 +3454,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +378,92 @@
+@@ -294,6 +378,109 @@
      return 0;
  }
  
@@ -3469,6 +3481,22 @@
 + * A program that keeps drawing postpones the loader's watchdog, a minute at a
 + * time. After ten minutes this stops, so the phone always returns to Android.
 + */
++static uint32_t gFeeds;
++
++/* For the log: time, how often the watchdog was fed, what is left of it in units of 2 s, and the boot mode. */
++void SC6820i_pulse(void)
++{
++    uint32_t left = 0, mode = 0, now = (uint32_t)(SC6820i_get_timebase() / 1000), cpsr;
++
++    if (!gQemu) {
++        cpsr = irq_off();
++        left = adi_read(0x5C);          /* WDG_CNT_HIGH */
++        mode = adi_read(ANA_RST_STATUS);
++        irq_back(cpsr);
++    }
++    SC6820i_log("@ %u ms fed %u left %u mode %x", now, gFeeds, left, mode);
++}
++
 +void SC6820i_watchdog_feed(void)
 +{
 +    static uint64_t last;
@@ -3478,6 +3506,7 @@
 +    if (gQemu || now < last + 10 * 1000000ULL || now > 600 * 1000000ULL)
 +        return;
 +    last = now;
++    gFeeds++;
 +    istate = ml_set_interrupts_enabled(FALSE);
 +    adi_write(WDG_LOCK, 0xE551);
 +    adi_write(WDG_LOAD_HIGH, 30);       /* units of 2 s */
