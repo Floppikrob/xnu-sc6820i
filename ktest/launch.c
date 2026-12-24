@@ -75,6 +75,8 @@ static void sessions(void)
 {
     static u32 ai[12]; struct actions a; u32 port, p = new_port(1); int r, pid = 0, st = 0;
     r = S2(357, ai, 48); check_r("getaudit_addr", r, r == 0);
+    ai[4] = 4; ai[9] = 0xFFFFFFFFu; ai[10] = ai[11] = 0;         /* a new session: the default one cannot be joined */
+    r = S2(358, ai, 48); check_r("setaudit_addr gives a new session", r, r == 0 && ai[9] != 0xFFFFFFFFu && ai[9]);
     port = (u32)S0(428); check_r("audit_session_self", (int)port, (int)port > 0);
     r = S1(429, port); check_r("audit_session_join", r, r >= 0);
     r = spawn(&pid, 0, 0); check_r("posix_spawn with attributes", r, r == 0 && pid > 1);
