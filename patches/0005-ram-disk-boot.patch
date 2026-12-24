@@ -2337,6 +2337,23 @@
  	s = panic_prologue(str);
  	kdb_printf("panic(cpu %d caller 0x%lx): ", (unsigned) paniccpu, panic_caller);
  	if (str) {
+--- base4/osfmk/mach/arm/vm_types.h
++++ work/osfmk/mach/arm/vm_types.h
+@@ -103,10 +103,10 @@
+  */
+ //#if defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && (__IPHONE_OS_VERSION_MIN_REQUIRED < __IPHONE_5_0)
+ 
+-/* We target iOS 4.3 for compatibility. */
+-typedef uint32_t		mach_vm_address_t;
+-typedef uint32_t		mach_vm_offset_t;
+-typedef uint32_t		mach_vm_size_t;
++/* iOS 5 and later pass these as 64 bits, in Mach traps, in messages and in shared_file_mapping_np. */
++typedef uint64_t		mach_vm_address_t;
++typedef uint64_t		mach_vm_offset_t;
++typedef uint64_t		mach_vm_size_t;
+ 
+ typedef uint32_t		vm_map_offset_t;
+ typedef uint32_t		vm_map_address_t;
 --- base4/osfmk/vm/vm_shared_region.h
 +++ work/osfmk/vm/vm_shared_region.h
 @@ -65,6 +65,7 @@
