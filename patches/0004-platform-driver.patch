@@ -155,24 +155,148 @@
  #include <pexpert/pexpert.h>
  #include <pexpert/arm/protos.h>
  #include <pexpert/arm/boot.h>
-@@ -27,7 +29,7 @@
+@@ -27,7 +29,15 @@
  extern void rtc_configure(uint64_t hz);
  extern unsigned char iso_font[];
  
 -static vm_offset_t gUartBase, gGicBase, gTimerBase;
 +static vm_offset_t gUartBase, gGicBase, gTimerBase, gAdiBase;
++
++/*
++ * Boot argument qemu=1: use the GIC and SP804 timers of QEMU's vexpress-a15,
++ * so that a simulated boot has a clock. The phone never sets it.
++ */
++static uint32_t gQemu;
++static vm_offset_t gGicDistOff = GIC_DIST_OFF, gGicCpuOff = GIC_CPU_OFF;
++static uint32_t gTimerIrq = IRQ_GPTIMER1, gSourceMHz = SOURCE_MHZ;
  
  uint64_t clock_decrementer = 0;
  static volatile boolean_t clock_had_irq = FALSE;
-@@ -105,6 +107,7 @@
+@@ -103,36 +113,50 @@
+ void SC6820i_uart_init(void)
+ {
      /* UART1 stays unmapped: its clock is not known to be on, and nothing listens. */
++    if (PE_parse_boot_argn("qemu", &gQemu, sizeof(gQemu)) && gQemu) {
++        gGicBase = ml_io_map(QEMU_GIC_PHYS, 2 * PAGE_SIZE);
++        gTimerBase = ml_io_map(QEMU_SP804_PHYS, PAGE_SIZE);
++        gGicDistOff = 0;
++        gGicCpuOff = 0x1000;
++        gTimerIrq = QEMU_SP804_IRQ;
++        gSourceMHz = 1;
++        return;
++    }
      gGicBase = ml_io_map(SC6820I_A5MP_PHYS, 2 * PAGE_SIZE);
      gTimerBase = ml_io_map(SC6820I_GPTIMER_PHYS, PAGE_SIZE);
 +    gAdiBase = ml_io_map(SC6820I_ADI_PHYS, PAGE_SIZE);
  }
  
  void SC6820i_interrupt_init(void)
-@@ -207,6 +210,53 @@
+ {
+-    vm_offset_t dist = gGicBase + GIC_DIST_OFF, cpu = gGicBase + GIC_CPU_OFF;
++    vm_offset_t dist = gGicBase + gGicDistOff, cpu = gGicBase + gGicCpuOff;
+     int i;
+ 
+     /* The loader leaves the nanokernel's interrupt sources enabled: drop them all. */
+     for (i = 0; i < 3; i++)
+         REG(dist + GICD_ICENABLER + i * 4) = 0xFFFFFFFF;
+ 
+-    REG(dist + GICD_IPRIORITYR + (IRQ_GPTIMER1 & ~3)) = 0x80808080;
+-    REG(dist + GICD_ITARGETSR + (IRQ_GPTIMER1 & ~3)) = 0x01010101;
++    REG(dist + GICD_IPRIORITYR + (gTimerIrq & ~3)) = 0x80808080;
++    REG(dist + GICD_ITARGETSR + (gTimerIrq & ~3)) = 0x01010101;
+     REG(dist + GICD_CTLR) |= 1;
+     REG(cpu + GICC_PMR) = 0xF0;
+     REG(cpu + GICC_CTLR) |= 1;
+-    REG(dist + GICD_ISENABLER + (IRQ_GPTIMER1 / 32) * 4) = 1 << (IRQ_GPTIMER1 % 32);
++    REG(dist + GICD_ISENABLER + (gTimerIrq / 32) * 4) = 1 << (gTimerIrq % 32);
+     kprintf(KPRINTF_PREFIX "GIC ready, type 0x%08x\n", REG(dist + GICD_TYPER));
+ }
+ 
+ void SC6820i_timer_enabled(int enable)
+ {
++    if (gQemu) {
++        REG(gTimerBase + 0x08) = enable ? 0xE2 : 0x62;      /* periodic, interrupt, 32 bit */
++        return;
++    }
+     REG(TIMER_CTL(1)) = enable ? (TIMER_RUN | TIMER_PERIODIC) : TIMER_PERIODIC;
+ }
+ 
+ uint64_t SC6820i_timer_value(void)
+ {
+-    return REG(TIMER_VALUE(1));
++    return REG(gQemu ? gTimerBase + 0x04 : TIMER_VALUE(1));
+ }
+ 
+ uint64_t SC6820i_get_timebase(void)
+@@ -145,13 +169,13 @@
+         return 0;
+ 
+     istate = ml_set_interrupts_enabled(FALSE);
+-    now = ~REG(TIMER_VALUE(2));
++    now = ~REG(gQemu ? gTimerBase + 0x24 : TIMER_VALUE(2));
+     delta = now - timebase_last;            /* wraps every 165 s, read at least 200 times a second */
+     timebase_last = now;
+-    timebase_us += delta / SOURCE_MHZ;
+-    timebase_rem += delta % SOURCE_MHZ;
+-    if (timebase_rem >= SOURCE_MHZ) {
+-        timebase_rem -= SOURCE_MHZ;
++    timebase_us += delta / gSourceMHz;
++    timebase_rem += delta % gSourceMHz;
++    if (timebase_rem >= gSourceMHz) {
++        timebase_rem -= gSourceMHz;
+         timebase_us++;
+     }
+     result = timebase_us;
+@@ -168,6 +192,16 @@
+     clock_decrementer = 1000000 / TICKS_PER_SECOND;
+     rtc_configure(1000000);
+ 
++    if (gQemu) {
++        REG(gTimerBase + 0x20) = 0xFFFFFFFF;
++        REG(gTimerBase + 0x28) = 0xC2;
++        timebase_last = ~REG(gTimerBase + 0x24);
++        clock_initialized = TRUE;
++        REG(gTimerBase + 0x00) = 1000000 / TICKS_PER_SECOND;
++        SC6820i_timer_enabled(TRUE);
++        goto wait_for_tick;
++    }
++
+     /* gptimer2: free-running time source without an interrupt. */
+     REG(TIMER_INT(2)) = 0;
+     REG(TIMER_CTL(2)) = TIMER_PERIODIC;
+@@ -182,6 +216,7 @@
+     REG(TIMER_INT(1)) = TIMER_INT_CLEAR | TIMER_INT_ENABLE;
+     SC6820i_timer_enabled(TRUE);
+ 
++wait_for_tick:
+     ml_set_interrupts_enabled(TRUE);
+     while (!clock_had_irq && --spin)
+         barrier();
+@@ -190,23 +225,75 @@
+ 
+ void SC6820i_handle_interrupt(void *context)
+ {
+-    vm_offset_t cpu = gGicBase + GIC_CPU_OFF;
++    vm_offset_t cpu = gGicBase + gGicCpuOff;
+     uint32_t ack = REG(cpu + GICC_IAR), id = ack & 0x3FF;
+ 
+     if (id >= 1020)                         /* spurious */
+         return;
+-    if (id == IRQ_GPTIMER1) {
+-        REG(TIMER_INT(1)) |= TIMER_INT_CLEAR;
++    if (id == gTimerIrq) {
++        if (gQemu)
++            REG(gTimerBase + 0x0C) = 1;
++        else
++            REG(TIMER_INT(1)) |= TIMER_INT_CLEAR;
+         clock_had_irq = TRUE;
+         (void) SC6820i_get_timebase();
+         rtclock_intr((arm_saved_state_t *) context);
+     } else {
+-        REG(gGicBase + GIC_DIST_OFF + GICD_ICENABLER + (id / 32) * 4) = 1 << (id % 32);
++        REG(gGicBase + gGicDistOff + GICD_ICENABLER + (id / 32) * 4) = 1 << (id % 32);
+         kprintf(KPRINTF_PREFIX "unexpected interrupt %u disabled\n", id);
+     }
      REG(cpu + GICC_EOIR) = ack;
  }
  
@@ -206,6 +330,8 @@
 +{
 +    volatile int i;
 +
++    if (gQemu)
++        type = kPEHaltCPU;
 +    ml_set_interrupts_enabled(FALSE);
 +    if (type == kPERestartCPU) {
 +        adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
@@ -226,7 +352,7 @@
  void SC6820i_framebuffer_init(void)
  {
      PE_state.video.v_baseAddr = SC6820I_FB_PHYS;
-@@ -230,6 +280,8 @@
+@@ -230,6 +317,8 @@
      gPESocDispatch.timer_enabled = SC6820i_timer_enabled;
      gPESocDispatch.framebuffer_init = SC6820i_framebuffer_init;
  
@@ -237,7 +363,19 @@
  }
 --- base3/pexpert/arm/pe_sc6820i.h
 +++ work/pexpert/arm/pe_sc6820i.h
-@@ -38,6 +38,17 @@
+@@ -27,6 +27,11 @@
+ #define GICD_IPRIORITYR         0x400
+ #define GICD_ITARGETSR          0x800
+ 
++/* Only for boot argument qemu=1 */
++#define QEMU_GIC_PHYS           0x2C001000
++#define QEMU_SP804_PHYS         0x1C110000
++#define QEMU_SP804_IRQ          34
++
+ /* gptimer0 belongs to the modem side. */
+ #define IRQ_GPTIMER1            39
+ #define TIMER_LOAD(n)           (gTimerBase + 0x20 * (n) + 0x0)
+@@ -38,6 +43,17 @@
  #define TIMER_INT_ENABLE        (1 << 0)
  #define TIMER_INT_CLEAR         (1 << 3)
  
