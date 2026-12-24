@@ -1811,6 +1811,17 @@
      }
  #else
  #error setup_wqthread  not defined for this architecture
+--- base4/config/IOKit.arm.exports
++++ work/config/IOKit.arm.exports
+@@ -233,7 +233,7 @@
+ __ZN18IOMemoryDescriptor15initWithOptionsEPvmmP4taskmP8IOMapper
+ __ZN18IOMemoryDescriptor16getSourceSegmentEmPm
+ __ZN18IOMemoryDescriptor16performOperationEmmm
+-__ZN18IOMemoryDescriptor16withAddressRangeEjjmP4task
++__ZN18IOMemoryDescriptor16withAddressRangeEyymP4task
+ __ZN18IOMemoryDescriptor17getVirtualSegmentEmPm
+ __ZN18IOMemoryDescriptor17withAddressRangesEP14IOAddressRangemmP4task
+ __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/bsddev/IOKitBSDInit.cpp
 +++ work/iokit/bsddev/IOKitBSDInit.cpp
 @@ -48,6 +48,12 @@
@@ -2245,6 +2256,24 @@
      /*
       * We do not want anything entering sleh_abort recursively.
       */
+@@ -412,7 +603,7 @@
+                            arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
+                            arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
+                     printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
+-                            thread->task->all_image_info_addr, thread->task->all_image_info_size);
++                            (uint32_t) thread->task->all_image_info_addr, (uint32_t) thread->task->all_image_info_size);
+                 } else {
+                     /*
+                      * Retry execution of instruction.
+@@ -471,7 +662,7 @@
+                            arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
+                            arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
+                     printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
+-                            thread->task->all_image_info_addr, thread->task->all_image_info_size);
++                            (uint32_t) thread->task->all_image_info_addr, (uint32_t) thread->task->all_image_info_size);
+                 } else {
+                     /*
+                      * Retry execution of instruction.
 @@ -589,50 +780,20 @@
                        arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                        arm_ctx->pc, arm_ctx->cpsr);
@@ -2305,6 +2334,15 @@
              return;
          }
  
+@@ -651,7 +812,7 @@
+                arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
+                arm_ctx->pc, arm_ctx->cpsr);
+         printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
+-            thread->task->all_image_info_addr, thread->task->all_image_info_size);
++            (uint32_t) thread->task->all_image_info_addr, (uint32_t) thread->task->all_image_info_size);
+ 
+         /*
+          * xxx gate
 --- base4/osfmk/arm/traps_lo.s
 +++ work/osfmk/arm/traps_lo.s
 @@ -566,6 +566,9 @@
