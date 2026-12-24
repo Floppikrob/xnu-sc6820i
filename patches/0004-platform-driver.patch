@@ -1,0 +1,213 @@
+--- base3/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp
++++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp
+@@ -0,0 +1,72 @@
++/*
++ * IOKit platform expert for the Spreadtrum SC6820i (Samsung GT-S7262).
++ *
++ * Registers the board with IOKit, publishes a nub for every device tree node,
++ * and handles model name, clock and restart. The low level part (GIC, timer,
++ * watchdog restart) is in pexpert/arm/pe_sc6820i.c.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <kern/debug.h>
++
++class SC6820iPE : public IODTPlatformExpert {
++    OSDeclareDefaultStructors(SC6820iPE);
++ public:
++    virtual bool start(IOService * provider);
++    virtual const char *deleteList(void);
++    virtual const char *excludeList(void);
++    virtual bool getMachineName(char *name, int maxLength);
++    virtual long getGMTTimeOfDay(void);
++};
++
++#define super IODTPlatformExpert
++OSDefineMetaClassAndStructors(SC6820iPE, IODTPlatformExpert);
++
++bool SC6820iPE::start(IOService * provider)
++{
++    char name[64];
++
++    IOLog("SC6820iPE: Samsung GT-S7262, Spreadtrum SC6820i\n");
++
++    /* Also publishes the CPU and the top level device tree nodes. */
++    if (!super::start(provider))
++        return false;
++
++    if (getMachineName(name, sizeof(name)))
++        populate_model_name(name);
++
++    /* No RTC driver yet: without this, BSD start-up waits for one. */
++    publishResource("IORTC", this);
++
++    registerService();
++    IOLog("SC6820iPE: platform started\n");
++    return true;
++}
++
++const char *SC6820iPE::deleteList(void)
++{
++    return "('packages')";
++}
++
++const char *SC6820iPE::excludeList(void)
++{
++    return "('chosen', 'memory', 'options', 'aliases', 'cpus')";
++}
++
++bool SC6820iPE::getMachineName(char *name, int maxLength)
++{
++    if (!super::getMachineName(name, maxLength))
++        strlcpy(name, "GT-S7262", maxLength);
++    return true;
++}
++
++/* The RTC sits behind the ADI bus and is not driven yet: time starts at 1970. */
++long SC6820iPE::getGMTTimeOfDay(void)
++{
++    return 0;
++}
++
++#endif                          /* BOARD_CONFIG_SC6820I */
+--- base3/iokit/KernelConfigTables.cpp
++++ work/iokit/KernelConfigTables.cpp
+@@ -40,6 +40,14 @@
+ "     'IOProbeScore'    = 0:32;"
+ "   },"
+ #ifdef __arm__
++#ifdef BOARD_CONFIG_SC6820I
++"   {"
++"     'IOClass'         = SC6820iPE;"
++"     'IONameMatch'     = 'GT-S7262';"
++"     'IOProviderClass' = IOPlatformExpertDevice;"
++"     'IOProbeScore'    = 1000:32;"
++"   },"
++#endif
+ "   {"
+ "     'IOClass'         = AppleARMPE;"
+ "     'IONameMatch'     = 'AppleARM';"
+--- base3/iokit/conf/files.arm
++++ work/iokit/conf/files.arm
+@@ -15,6 +15,7 @@
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMSoftIICController.cpp	optional iokitcpp
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMNMI.cpp        optional iokitcpp
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMCHRPNVRAM.cpp  optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp         optional iokitcpp
+ 
+ # libIOKit
+ iokit/Kernel/IOSyncer.cpp                             optional iokitcpp
+--- base3/pexpert/arm/pe_sc6820i.c
++++ work/pexpert/arm/pe_sc6820i.c
+@@ -9,6 +9,8 @@
+ 
+ #include <mach/mach_types.h>
+ 
++#include <IOKit/IOPlatformExpert.h>
++
+ #include <pexpert/pexpert.h>
+ #include <pexpert/arm/protos.h>
+ #include <pexpert/arm/boot.h>
+@@ -27,7 +29,7 @@
+ extern void rtc_configure(uint64_t hz);
+ extern unsigned char iso_font[];
+ 
+-static vm_offset_t gUartBase, gGicBase, gTimerBase;
++static vm_offset_t gUartBase, gGicBase, gTimerBase, gAdiBase;
+ 
+ uint64_t clock_decrementer = 0;
+ static volatile boolean_t clock_had_irq = FALSE;
+@@ -105,6 +107,7 @@
+     /* UART1 stays unmapped: its clock is not known to be on, and nothing listens. */
+     gGicBase = ml_io_map(SC6820I_A5MP_PHYS, 2 * PAGE_SIZE);
+     gTimerBase = ml_io_map(SC6820I_GPTIMER_PHYS, PAGE_SIZE);
++    gAdiBase = ml_io_map(SC6820I_ADI_PHYS, PAGE_SIZE);
+ }
+ 
+ void SC6820i_interrupt_init(void)
+@@ -207,6 +210,53 @@
+     REG(cpu + GICC_EOIR) = ack;
+ }
+ 
++static void adi_write(uint32_t off, uint32_t value)
++{
++    int spin = 0x100000;
++
++    REG(gAdiBase + off) = value;
++    __asm__ volatile("dsb");
++    while (!(REG(gAdiBase + ADI_FIFO_STS) & 0x400) && --spin)
++        barrier();
++}
++
++static uint32_t adi_read(uint32_t off)
++{
++    int spin = 0x100000;
++    uint32_t value;
++
++    REG(gAdiBase + ADI_READ_CMD) = SC6820I_ADI_PHYS + off;
++    __asm__ volatile("dsb");
++    while (((value = REG(gAdiBase + ADI_READ_DATA)) & 0x80000000) && --spin)
++        barrier();
++    return value & 0xFFFF;
++}
++
++/*
++ * Restart by letting the watchdog expire after a second. A halt only stops
++ * here: there is no power-off code yet, and the loader's watchdog still runs.
++ */
++int SC6820i_halt_restart(unsigned int type)
++{
++    volatile int i;
++
++    ml_set_interrupts_enabled(FALSE);
++    if (type == kPERestartCPU) {
++        adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
++        adi_write(WDG_LOCK, 0xE551);
++        adi_write(WDG_CTRL, 0);
++        adi_write(WDG_LOAD_HIGH, 0);
++        adi_write(WDG_LOAD_LOW, 0x8000);
++        for (i = 0; i < 0x100000; i++)
++            continue;
++        adi_write(WDG_CTRL, 0xA);
++        adi_write(WDG_LOCK, 0x1AAE);
++    }
++    while (1)
++        barrier();
++    return 0;
++}
++
+ void SC6820i_framebuffer_init(void)
+ {
+     PE_state.video.v_baseAddr = SC6820I_FB_PHYS;
+@@ -230,6 +280,8 @@
+     gPESocDispatch.timer_enabled = SC6820i_timer_enabled;
+     gPESocDispatch.framebuffer_init = SC6820i_framebuffer_init;
+ 
++    PE_halt_restart = SC6820i_halt_restart;
++
+     SC6820i_uart_init();
+     SC6820i_framebuffer_init();
+ }
+--- base3/pexpert/arm/pe_sc6820i.h
++++ work/pexpert/arm/pe_sc6820i.h
+@@ -38,6 +38,17 @@
+ #define TIMER_INT_ENABLE        (1 << 0)
+ #define TIMER_INT_CLEAR         (1 << 3)
+ 
++/* ADI: bus to the companion chip, which holds the watchdog (used the same way by the loader). */
++#define SC6820I_ADI_PHYS        0x42000000
++#define ADI_READ_CMD            0x24
++#define ADI_READ_DATA           0x28    /* bit 31: busy */
++#define ADI_FIFO_STS            0x2C    /* bit 10: write FIFO empty */
++#define WDG_LOAD_LOW            0x40    /* 32768 Hz */
++#define WDG_LOAD_HIGH           0x44
++#define WDG_CTRL                0x48
++#define WDG_LOCK                0x60
++#define ANA_CLOCK_ENABLE        0x600
++
+ #define TICKS_PER_SECOND        200
+ #define SOURCE_MHZ              26      /* value the vendor kernel assumes for gptimer2 */
+ 
