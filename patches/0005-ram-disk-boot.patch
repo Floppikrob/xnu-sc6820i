@@ -2015,6 +2015,19 @@
              new_state = (struct arm_vfp_state *) tstate;
              state = (struct arm_vfp_state *) &thread->machine.vfp_regs;
  
+@@ -422,10 +430,10 @@
+  *
+  * Set the user pc/entrypoint.
+  */
+-void thread_setentrypoint(thread_t thread, uint32_t entry)
++void thread_setentrypoint(thread_t thread, mach_vm_address_t entry)
+ {
+     assert(thread);
+-    thread->machine.user_regs.pc = entry;
++    thread->machine.user_regs.pc = CAST_DOWN(unsigned int, entry);
+ 
+     return;
+ }
 @@ -477,7 +485,8 @@
      }
  
