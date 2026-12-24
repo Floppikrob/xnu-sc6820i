@@ -84,6 +84,7 @@ void fatal(u32 kind, u32 lr){
 #define GICD   0x10401000u
 #define RAM_ATTR 0x40Eu         /* what the kernel's own start code uses */
 extern const u8 blob[];
+extern const u32 rootfs[];      /* see build.py for the layout */
 extern void flush_l1(void);
 extern void enter_kernel(u32 args, u32 entry, u32 l1pa, u32 vbar) __attribute__((noreturn));
 
@@ -113,6 +114,10 @@ static void prop(const char *name, const char *val){
     dt += 32; w32(n);
     zero(dt, (n + 3) & ~3u); for (u32 i = 0; i < n; i++) ((volatile u8 *)dt)[i] = (u8)val[i];
     dt += (n + 3) & ~3u;
+}
+static void prop2(const char *name, u32 a, u32 b){
+    zero(dt, 32); for (u32 i = 0; name[i]; i++) ((volatile u8 *)dt)[i] = (u8)name[i];
+    dt += 32; w32(8); w32(a); w32(b);
 }
 static void l2_off(void){
     map(PL310);
@@ -144,19 +149,25 @@ void cmain(void){
     zero(args, 0x4000);
     node(4, 2);
     prop("name", "device-tree"); prop("compatible", "GT-S7262"); prop("model", "GT-S7262"); prop("device_type", "bootrom");
-    node(2, 0); prop("name", "chosen"); prop("firmware-version", "sc6820i-loader");
+    u32 rd = (V2P(KERNEL_END) + 0x4000 + 4095) & ~4095u, rdlen = rootfs[0] << 12;
+    node(2, 1); prop("name", "chosen"); prop("firmware-version", "sc6820i-loader");
+    node(2, 0); prop("name", "memory-map"); prop2("RAMDisk", rd, rdlen);
     node(1, 1); prop("name", "cpus");
     node(3, 0); prop("name", "cpu0"); prop("device_type", "cpu"); prop("state", "running");
-    u32 dtlen = dt - tree, top = (V2P(KERNEL_END) + 0x4000 + 0x3FFF) & ~0x3FFFu;
+    u32 dtlen = dt - tree, top = (rd + rdlen + 0x3FFF) & ~0x3FFFu;
+    zero(P2L(rd), rdlen);
+    const u8 *pages = (const u8 *)(rootfs + 2 + rootfs[1]);
+    for (u32 i = 0; i < rootfs[1]; i++) copy(P2L(rd) + (rootfs[2 + i] << 12), pages + (i << 12), 4096);
+    reg("RAMDISK ", rd); putc_(' '); hex(rdlen); putc_('\n');
 
     volatile u32 *a = (volatile u32 *)args;
     a[0] = 1u | (2u << 16); a[1] = VIRT; a[2] = PHYS; a[3] = MEMSZ; a[4] = top;
     a[5] = FB; a[6] = 1; a[7] = 480 * 4; a[8] = 480; a[9] = 800; a[10] = 32;
     a[11] = 0; a[12] = P2V(tree - 0x40000000u); a[13] = dtlen;
 #ifdef SIM
-    static const char cmd[] = "-v debug=0x8 qemu=1";
+    static const char cmd[] = "-v debug=0x8 rd=md0 qemu=1";
 #else
-    static const char cmd[] = "-v debug=0x8";
+    static const char cmd[] = "-v debug=0x8 rd=md0";
 #endif
     for (u32 i = 0; i < sizeof cmd; i++) ((volatile u8 *)&a[14])[i] = (u8)cmd[i];
 

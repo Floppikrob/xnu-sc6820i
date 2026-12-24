@@ -114,6 +114,11 @@ enter_kernel:
     .globl  blob
 blob:
     .incbin "kernel.bin"
+    .balign 4096
+    .globl  rootfs
+rootfs:
+    .incbin "rootfs.bin"
+    .balign 4
     .bss
     .balign 8
     .space  0x4000

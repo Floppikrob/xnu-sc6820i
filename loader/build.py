@@ -30,10 +30,15 @@ for n, va, vs, fo, fs in use:
 end = max((va+vs+4095) & ~4095 for _, va, vs, _, _ in use)
 (H/'kernel.bin').write_bytes(blob)
 (H/'kernel.h').write_text('static const struct {u32 va, vsize, off, fsize;} seg[] = {%s};\n#define NSEG %du\n#define KERNEL_END 0x%xu\n#define ENTRY 0x%xu\n#define VECTORS 0x%xu\n#define SECTION_OFFSET 0x%xu\n' % (','.join(rows), len(rows), end, pc, sym['_ExceptionVectorsBase'], sym['_sectionOffset']))
+# RAM disk: total pages, stored pages, page numbers, then the stored (non-zero) 4 KB pages
+v = (T/'kernel/rootfs.img').read_bytes(); assert len(v) % 4096 == 0 and v[1024:1026] == b'H+'
+pg = [i for i in range(len(v) // 4096) if any(v[i*4096:i*4096+4096])]
+rd = struct.pack('<2I', len(v) // 4096, len(pg)) + struct.pack('<%dI' % len(pg), *pg) + b''.join(v[i*4096:i*4096+4096] for i in pg)
+(H/'rootfs.bin').write_bytes(rd)
 env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=str(T/'zigcache'), ZIG_LOCAL_CACHE_DIR=str(T/'zigcache'))
 subprocess.run([sys.executable, '-m', 'ziglang', 'cc', '-target', 'arm-freestanding-eabi', '-mcpu=cortex_a5-neon-vfp4-vfp3-vfp2',
   '-O2', '-Wall', '-Wextra', '-ffreestanding', '-fno-builtin', '-fno-sanitize=undefined', '-fno-stack-protector', '-fno-pic', '-mno-unaligned-access',
-  '-nostdlib', '-static', '-Wl,-T,link.ld', '-Wl,--build-id=none', '-DKERNEL_ID=0x'+hashlib.md5(blob).hexdigest()[:8], *(['-DSIM'] if SIM else []), 'start.S', 'main.c', '-o', 'loader.elf'], cwd=H, env=env, check=True)
+  '-nostdlib', '-static', '-Wl,-T,link.ld', '-Wl,--build-id=none', '-DKERNEL_ID=0x'+hashlib.md5(blob + rd).hexdigest()[:8], *(['-DSIM'] if SIM else []), 'start.S', 'main.c', '-o', 'loader.elf'], cwd=H, env=env, check=True)
 e = (H/'loader.elf').read_bytes()
 entry, phoff = struct.unpack('<II', e[24:32]); phn = struct.unpack('<H', e[44:46])[0]; B = 0xC4508000; img = bytearray()
 for i in range(phn):
@@ -44,6 +49,7 @@ for i in range(phn):
     print('segment %x file %x mem %x flags %x' % (va, fs, ms, fl))
     img += bytes(max(0, va - B + ms - len(img))); img[va-B:va-B+fs] = e[off:off+fs]
 assert img.count(bytes(blob)) == 1, 'the kernel in the image is not the current one'
+assert img.count(rd) == 1, 'the RAM disk in the image is not the current one'
 assert entry == B and img[:4] == bytes.fromhex('0dc0a0e1')
 und = [x for x in Cs(CS_ARCH_ARM, CS_MODE_ARM).disasm(bytes(img[:img.index(bytes(blob[:64]))]), B) if re.match(r'v(ldr|str|mov|dup|ld|st|add|push|pop)|[su]div', x.mnemonic)]
 print('fpu/div instructions', len(und)); assert not und
