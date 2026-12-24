@@ -33,7 +33,7 @@ end = max((va+vs+4095) & ~4095 for _, va, vs, _, _ in use)
 env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=str(T/'zigcache'), ZIG_LOCAL_CACHE_DIR=str(T/'zigcache'))
 subprocess.run([sys.executable, '-m', 'ziglang', 'cc', '-target', 'arm-freestanding-eabi', '-mcpu=cortex_a5-neon-vfp4-vfp3-vfp2',
   '-O2', '-Wall', '-Wextra', '-ffreestanding', '-fno-builtin', '-fno-sanitize=undefined', '-fno-stack-protector', '-fno-pic', '-mno-unaligned-access',
-  '-nostdlib', '-static', '-Wl,-T,link.ld', '-Wl,--build-id=none', *(['-DSIM'] if SIM else []), 'start.S', 'main.c', '-o', 'loader.elf'], cwd=H, env=env, check=True)
+  '-nostdlib', '-static', '-Wl,-T,link.ld', '-Wl,--build-id=none', '-DKERNEL_ID=0x'+hashlib.md5(blob).hexdigest()[:8], *(['-DSIM'] if SIM else []), 'start.S', 'main.c', '-o', 'loader.elf'], cwd=H, env=env, check=True)
 e = (H/'loader.elf').read_bytes()
 entry, phoff = struct.unpack('<II', e[24:32]); phn = struct.unpack('<H', e[44:46])[0]; B = 0xC4508000; img = bytearray()
 for i in range(phn):
@@ -43,6 +43,7 @@ for i in range(phn):
         continue
     print('segment %x file %x mem %x flags %x' % (va, fs, ms, fl))
     img += bytes(max(0, va - B + ms - len(img))); img[va-B:va-B+fs] = e[off:off+fs]
+assert img.count(bytes(blob)) == 1, 'the kernel in the image is not the current one'
 assert entry == B and img[:4] == bytes.fromhex('0dc0a0e1')
 und = [x for x in Cs(CS_ARCH_ARM, CS_MODE_ARM).disasm(bytes(img[:img.index(bytes(blob[:64]))]), B) if re.match(r'v(ldr|str|mov|dup|ld|st|add|push|pop)|[su]div', x.mnemonic)]
 print('fpu/div instructions', len(und)); assert not und

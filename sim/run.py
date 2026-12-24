@@ -11,7 +11,10 @@ if q.poll() is not None: sys.exit('qemu ended early')
 s = socket.socket(socket.AF_UNIX); s.connect('mon')
 def cmd(c):
     s.sendall(c.encode() + b'\n'); time.sleep(1); return s.recv(1 << 20).decode(errors='replace')
-print(cmd('info registers')); cmd('stop'); cmd('pmemsave 0x9f000000 1536000 fb.bin'); time.sleep(1); s.sendall(b'quit\n'); q.wait(20)
+print(cmd('info registers')); cmd('stop'); cmd('pmemsave 0x9f000000 1536000 fb.bin'); time.sleep(1); 
+for n in ('_debug_buf', '_smsg_bufc', '_msgbufc', '_smsg'):
+    if n in k.S: cmd('pmemsave 0x%x 32768 %s.mem' % (k.S[n][0] + 0x6000000, n))
+s.sendall(b'quit\n'); q.wait(20)
 fb = open('fb.bin', 'rb').read(); px = struct.unpack('<384000I', fb)
 raw = b''.join(b'\0' + b''.join(struct.pack('>I', p & 0xFFFFFF)[1:] for p in px[y*480:y*480+480]) for y in range(800))
 ch = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
@@ -21,3 +24,6 @@ for c in range(32, 127): G.setdefault(f[c*16:c*16+16], chr(c))
 print('---- screen ----')
 for r in range(50):
     print(''.join(G.get(bytes(sum(1 << x for x in range(8) if px[(r*16+y)*480+c*8+x] & 0xFFFFFF == 0xFFFFFF) for y in range(16)), '?') for c in range(60)).rstrip())
+for n in ('_debug_buf', '_smsg_bufc', '_msgbufc'):
+    if os.path.exists(n + '.mem'):
+        t = open(n + '.mem', 'rb').read().split(b'\0')[0].decode('latin1'); print('----', n, len(t)); print(t[-7000:])

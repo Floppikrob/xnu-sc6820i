@@ -108,6 +108,8 @@ enter_kernel:
     .ltorg
 
     .section .rodata.blob, "a"
+    @ KERNEL_ID only makes the compiler cache notice a new kernel.bin
+    .word   KERNEL_ID
     .balign 4096
     .globl  blob
 blob:
