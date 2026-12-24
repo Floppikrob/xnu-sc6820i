@@ -139,11 +139,13 @@ static u32 millis(void)
 {
     static int first = -1;
     int tv[2] = { 0, 0 };
+    /* any address will do: this call answers in r0 (seconds) and r1 (microseconds) */
+    register u32 r0 __asm__("r0") = (u32)tv, r1 __asm__("r1") = 0, r12 __asm__("r12") = SYS_gettimeofday;
 
-    sys(SYS_gettimeofday, (u32)tv, 0, 0, 0, 0, 0);
+    __asm__ volatile("svc #0x80" : "+r"(r0), "+r"(r1), "+r"(r12) : : "cc", "memory");
     if (first < 0)
-        first = tv[0];
-    return (u32)(tv[0] - first) * 1000 + udiv((u32)tv[1], 1000, 0);
+        first = (int)r0;
+    return (r0 - (u32)first) * 1000 + udiv(r1, 1000, 0);
 }
 static int host_text(int what, char *to, int size)
 {
@@ -258,11 +260,12 @@ __attribute__((used)) void start_c(void)
     }
 
     storage_test();
-    puts_("graphics start in 5 s\n");
+    puts_("clock: "); num((int)millis()); puts_(" ms\ngraphics start in 5 s\n");
     {
         int tv[2] = { 5, 0 };
         sys(SYS_select, 0, 0, 0, 0, (u32)tv, 0);
     }
+    puts_("clock: "); num((int)millis()); puts_(" ms\n");
     ui_run();
 
     for (t = 5;; t += 5) {

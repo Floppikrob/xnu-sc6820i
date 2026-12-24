@@ -1514,6 +1514,39 @@
      orr     r1, r3, r12
      ands    r2, r12, r3
      streq   r1, [r0]
+--- base4/osfmk/arm/machine_routines_asm.s
++++ work/osfmk/arm/machine_routines_asm.s
+@@ -199,15 +199,18 @@
+     strne   r2, [r12, MACHINE_THREAD_PREEMPT_COUNT]
+     bxne    lr
+ 
+-    /* Preempt. */
+-    cpsid   if
+-
+-    /* Check for interrupts */
++    /* Interrupts already off: nothing to preempt now, and they stay off. */
+     mrs     r3, cpsr
+     tst     r3, #0x80
+     strne   r2, [r12, MACHINE_THREAD_PREEMPT_COUNT]
+     bxne    lr
+ 
++    /*
++     * Off while the pending AST is examined. The state to go back to must be
++     * read before this: read after it, interrupts stayed off for good.
++     */
++    cpsid   if
++
+     /* Get CPU data and add an AST. */
+     ldr     r1, [r12, MACHINE_THREAD_CPU_DATA]
+     ldr     r0, [r1, CPU_PENDING_AST]
+@@ -226,6 +229,7 @@
+     mov     r0, #7
+     mov     r1, #1
+     blx     _ast_taken
++    cpsie   i                   /* they were on when we came here */
+     ldmfd   sp!,{r7,lr}
+     bx      lr
+ 
 --- base4/osfmk/arm/pmap.c
 +++ work/osfmk/arm/pmap.c
 @@ -1292,10 +1292,11 @@
