@@ -32,21 +32,30 @@ class G:
             print('   %08x %s' % (s.w(fp + 4), nm(s.w(fp + 4)))); n = s.w(fp)
             if n <= fp: break
             fp = n
+WAITS = ('_assert_wait_deadline', '_assert_wait_timeout', '_IOSleep', '_delay_for_interval', '_IOKitInitializeTime', '_bsd_autoconf', '_IOFindBSDRoot', '_vfs_mountroot')
 def watch(secs):
-    g = G(); g.cmd('?')
-    for n in ('_sleh_abort', '_sleh_undef', '_panic', '_panic_context'):
-        if n in k.S: g.cmd('Z0,%x,%d' % (k.S[n][0], 2 if k.S[n][1] else 4))
-    end = time.time() + secs; hits = 0
-    while hits < 3:
+    """Report aborts and panics, then the last timed waits (QEMU has no SC6820i timer, so those never end)."""
+    g = G(); g.cmd('?'); bp = {}
+    for n in ('_sleh_abort', '_sleh_undef', '_panic', '_panic_context') + WAITS:
+        if n in k.S: bp[k.S[n][0]] = (n, 2 if k.S[n][1] else 4); g.cmd('Z0,%x,%d' % (k.S[n][0], bp[k.S[n][0]][1]))
+        else: print('no symbol', n)
+    end = time.time() + secs; bad = 0; seen = {}
+    while bad < 3 and time.time() < end:
         try: g.cmd('c', max(1, end - time.time()))
         except (socket.timeout, TimeoutError): print('no more stops'); break
-        r = g.regs(); hits += 1; f = nm(r[15]); print('== stop at', f, 'called from', nm(r[14]))
-        if 'sleh_abort' in f or 'sleh_undef' in f:
-            c = struct.unpack('<20I', g.mem(r[0], 80)); print('   saved state', ' '.join('%08x' % x for x in c))
-            for x in c:
-                if nm(x) != '?': print('   %08x %s' % (x, nm(x)))
-        else: print('   message:', g.str(r[0] if f.startswith('_panic+') else r[2]))
-        g.bt(r[7])
-        if 'panic' in f: break
-        g.cmd('z0,%x,%d' % (k.S['_sleh_abort'][0], 2)); 
+        r = g.regs(); f, size = bp.get(r[15], ('?', 2))
+        if f in WAITS:
+            key = (f, r[14], r[7]); seen[key] = seen.get(key, 0) + 1
+            if seen[key] == 1 and len(seen) < 40: print('-- ', f, 'args %x %x %x %x' % r[:4]); print('   %08x %s' % (r[14], nm(r[14]))); g.bt(r[7])
+        else:
+            bad += 1; print('== stop at', f, 'called from', nm(r[14]))
+            if 'sleh' in f:
+                c = struct.unpack('<20I', g.mem(r[0], 80)); print('   saved state', ' '.join('%08x' % x for x in c))
+                for x in c:
+                    if nm(x) != '?': print('   %08x %s' % (x, nm(x)))
+            else: print('   message:', g.str(r[0] if f == '_panic' else r[2]))
+            g.bt(r[7])
+            if 'panic' in f: break
+        g.cmd('z0,%x,%d' % (r[15], size)); g.cmd('s'); g.cmd('Z0,%x,%d' % (r[15], size))
+    print('wait counts:', [(f, nm(l), n) for (f, l, _), n in seen.items()])
     g.s.sendall(b'$D#44')
