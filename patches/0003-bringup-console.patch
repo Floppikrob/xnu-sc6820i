@@ -1,0 +1,207 @@
+--- base2/osfmk/arm/arm_init.c
++++ work/osfmk/arm/arm_init.c
+@@ -151,9 +151,7 @@
+      */
+ #ifdef BOARD_CONFIG_SC6820I
+     {
+-        extern void SC6820i_early_stop(void);
+         PE_early_puts("arm_init: calling arm_vm_init\n");
+-        SC6820i_early_stop();   /* the one to one framebuffer mapping goes away */
+     }
+ #endif
+     arm_vm_init(maxMem, args);
+--- base2/osfmk/arm/arm_vm_init.c
++++ work/osfmk/arm/arm_vm_init.c
+@@ -401,6 +401,15 @@
+ #endif
+     avail_end = gPhysBase + gMemSize;
+ 
++#ifdef BOARD_CONFIG_SC6820I
++    /*
++     * Keep the bring-up console's framebuffer (2 MB) mapped one to one. Kernel
++     * virtual memory is handed out from managedBaseVA up, so nothing else lands here.
++     */
++    for (uint32_t fb = 0x9F000000; fb < 0x9F200000; fb += 0x100000)
++        *(uint32_t *) addr_to_tte(phys_to_virt(cpu_ttb), fb) = fb | 0x2412;
++#endif
++
+     /*
+      * Clean caches and flush TLBs.. 
+      */
+--- base2/osfmk/kern/printf.c
++++ work/osfmk/kern/printf.c
+@@ -683,6 +683,10 @@
+ void bsd_log_lock(void);
+ void bsd_log_unlock(void);
+ 
++#ifdef BOARD_CONFIG_SC6820I
++extern void SC6820i_early_putc(int c);
++#endif
++
+ void
+ printf_init(void)
+ {
+@@ -761,8 +765,12 @@
+ conslog_putc(
+ 	char c)
+ {
++#ifdef BOARD_CONFIG_SC6820I
++	SC6820i_early_putc(c);	/* bring-up: straight to the framebuffer */
++#else
+ 	if ((debug_mode && !disable_debug_output) || !disableConsoleOutput)
+ 		cnputc(c);
++#endif
+ 
+ #ifdef	MACH_BSD
+ 	if (debug_mode == 0)
+@@ -774,8 +782,12 @@
+ cons_putc_locked(
+ 	char c)
+ {
++#ifdef BOARD_CONFIG_SC6820I
++	SC6820i_early_putc(c);	/* bring-up: straight to the framebuffer */
++#else
+ 	if ((debug_mode && !disable_debug_output) || !disableConsoleOutput)
+ 		cnputc(c);
++#endif
+ }
+ 
+ int
+@@ -796,27 +808,39 @@
+ void
+ consdebug_putc(char c)
+ {
++#ifdef BOARD_CONFIG_SC6820I
++	SC6820i_early_putc(c);	/* bring-up: straight to the framebuffer */
++#else
+ 	if ((debug_mode && !disable_debug_output) || !disableConsoleOutput)
+ 		cnputc(c);
++#endif
+ 
+ 	debug_putc(c);
+ 
++#ifndef BOARD_CONFIG_SC6820I
+ 	if (!console_is_serial())
+ 		if (!disable_serial_output)
+ 			PE_kputc(c);
++#endif
+ }
+ 
+ void
+ consdebug_putc_unbuffered(char c)
+ {
++#ifdef BOARD_CONFIG_SC6820I
++	SC6820i_early_putc(c);	/* bring-up: straight to the framebuffer */
++#else
+ 	if ((debug_mode && !disable_debug_output) || !disableConsoleOutput)
+ 		cnputc_unbuffered(c);
++#endif
+ 
+ 	debug_putc(c);
+ 
++#ifndef BOARD_CONFIG_SC6820I
+ 	if (!console_is_serial())
+ 		if (!disable_serial_output)
+ 			PE_kputc(c);
++#endif
+ }
+ 
+ void
+--- base2/pexpert/arm/common/pe_kprintf.c
++++ work/pexpert/arm/common/pe_kprintf.c
+@@ -80,7 +80,14 @@
+          * * not enabled 
+          */
+         if (!new_disable_serial_output && (!disable_serial_output || pal_serial_init()))
++#ifdef BOARD_CONFIG_SC6820I
++        {
++            extern void SC6820i_early_putc(int c);
++            PE_kputc = (void (*)(char)) SC6820i_early_putc;
++        }
++#else
+             PE_kputc = PE_semihost_write_char;
++#endif
+         else
+             PE_kputc = cnputc;
+ 
+--- base2/pexpert/arm/pe_sc6820i.c
++++ work/pexpert/arm/pe_sc6820i.c
+@@ -26,7 +26,6 @@
+ extern void rtclock_intr(arm_saved_state_t * regs);
+ extern void rtc_configure(uint64_t hz);
+ extern unsigned char iso_font[];
+-void vcputc(__unused int l, __unused int u, int c);
+ 
+ static vm_offset_t gUartBase, gGicBase, gTimerBase;
+ 
+@@ -40,21 +39,29 @@
+ static uint64_t timebase_us;
+ 
+ /*
+- * Early console: draws straight into the loader's framebuffer, which is mapped
+- * one to one until arm_vm_init switches to the kernel's own page tables.
++ * Bring-up console: draws straight into the framebuffer, which the loader and
++ * then arm_vm_init map one to one. All kernel output goes through it, so it
++ * depends on nothing else in the kernel.
+  */
+-static boolean_t early_enabled = TRUE;
+ static uint32_t early_x, early_y;
+ 
+ void SC6820i_early_putc(int c)
+ {
+     uint32_t x, y;
+ 
+-    if (!early_enabled)
++    if (c == '\r' || c == 0)
+         return;
++    if (c == '\t')
++        c = ' ';
+     if (c == '\n' || early_x >= SC6820I_FB_WIDTH / 8) {
++        volatile uint32_t *row;
++
++        /* Wrap to the top; the blank row marks where the newest text ends. */
+         early_x = 0;
+         early_y = (early_y + 1) % (SC6820I_FB_HEIGHT / 16);
++        row = (volatile uint32_t *)SC6820I_FB_PHYS + early_y * 16 * SC6820I_FB_WIDTH;
++        for (x = 0; x < 16 * SC6820I_FB_WIDTH; x++)
++            row[x] = 0;
+         if (c == '\n')
+             return;
+     }
+@@ -68,11 +75,6 @@
+     early_x++;
+ }
+ 
+-void SC6820i_early_stop(void)
+-{
+-    early_enabled = FALSE;
+-}
+-
+ void SC6820i_putc(char c)
+ {
+     int spin = 0x10000;
+@@ -95,13 +97,12 @@
+ 
+ static void _fb_putc(char c)
+ {
+-    vcputc(0, 0, c);
+-    SC6820i_putc(c);
++    SC6820i_early_putc(c);
+ }
+ 
+ void SC6820i_uart_init(void)
+ {
+-    gUartBase = ml_io_map(SC6820I_UART1_PHYS, PAGE_SIZE);
++    /* UART1 stays unmapped: its clock is not known to be on, and nothing listens. */
+     gGicBase = ml_io_map(SC6820I_A5MP_PHYS, 2 * PAGE_SIZE);
+     gTimerBase = ml_io_map(SC6820I_GPTIMER_PHYS, PAGE_SIZE);
+ }
+@@ -213,7 +214,7 @@
+     PE_state.video.v_width = SC6820I_FB_WIDTH;
+     PE_state.video.v_height = SC6820I_FB_HEIGHT;
+     PE_state.video.v_depth = 32;
+-    initialize_screen((void *) &PE_state.video, kPETextMode);
++    /* The video console is not started yet: it would draw over the bring-up console. */
+ }
+ 
+ void PE_init_SocSupport_stub(void)
