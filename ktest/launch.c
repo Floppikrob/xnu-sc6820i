@@ -109,12 +109,24 @@ static void sockets(int kq)
     S1(6, s); S1(6, c); S1(6, fd); r = S1(10, sa.path); check_r("unlink", r, r == 0);
     r = remount(1); check_r("the volume is read-only again", r, r == 0);
 }
+/* All a program gets must be usable, also when it asks for the last addresses. */
+static void memory(void)
+{
+    u32 at, i;
+    for (i = 0; i < 6; i++) {
+        at = (u32)sys(197, 0x3FF00000u + (i << 18), 0x40000, 3, 0x1002, (u32)-1, 0, 0);
+        if ((int)at < 0 && (int)at > -200) break;
+        if (at + 0x40000 > 0x40000000u) { bad++; puts_("  FAILED memory past the end "); hex(at); puts_("\n"); return; }
+        *(volatile u32 *)at = i; *(volatile u32 *)(at + 0x3FFFC) = i;
+    }
+    puts_("  ok     memory near the end\n");
+}
 __attribute__((used)) void start_c(void)
 {
     int kq, r, id[2] = { 0, 0 };
     puts_("launchd checks\n");
     kq = S0(362); check_r("kqueue", kq, kq >= 0);
-    ports(kq); children(kq); sessions(); sockets(kq);
+    ports(kq); children(kq); sessions(); sockets(kq); memory();
     r = S1(50, "root"); check_r("setlogin", r, r == 0 || r == -1); (void)id;
     puts_(bad ? "SOME LAUNCHD CHECKS FAILED\n" : "ALL LAUNCHD CHECKS PASSED\n");
     exit_(bad);

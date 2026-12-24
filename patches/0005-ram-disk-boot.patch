@@ -158,7 +158,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,640 @@
+@@ -0,0 +1,645 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. Only ios0 can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -637,6 +637,7 @@
 +extern void SC6820i_log_threads(void);
 +extern void SC6820i_recovery_next(void);
 +extern void SC6820i_pulse(void);
++extern void SC6820i_boot_cells(int set);
 +static uint32_t log_done;
 +
 +static void log_restart(__unused void *a, __unused wait_result_t w)
@@ -719,6 +720,10 @@
 +        ticks++;
 +        if (ticks % 4 == 0 && ticks < 600 * 4)
 +            SC6820i_pulse();
++        if (ticks == (end ? end - 6 : 80))
++            SC6820i_boot_cells(0);
++        if (end && ticks == end - 3)
++            SC6820i_boot_cells(1);
 +        if (end > 8 ? ticks == end / 6 || ticks == end / 2 || ticks == end - 12 : !end && ticks % 240 == 60)
 +            SC6820i_log_threads();
 +        if (end && ticks == end) {
@@ -2230,7 +2235,30 @@
  {
 --- base4/bsd/kern/pthread_synch.c
 +++ work/bsd/kern/pthread_synch.c
-@@ -353,11 +353,13 @@
+@@ -224,7 +224,7 @@
+ #if defined(__i386__) || defined(__x86_64__)
+ 	stackaddr = 0xB0000000;
+ #elif defined(__arm__)
+-    stackaddr = 0x2FD00000;
++    stackaddr = 0x28000000;     /* searched upwards, and room ends at the shared region */
+ #else
+ #error Need to define a stack address hint for this architecture
+ #endif
+@@ -246,10 +246,12 @@
+     				VM_MAKE_TAG(VM_MEMORY_STACK)| VM_FLAGS_ANYWHERE , NULL,
+     				0, FALSE, VM_PROT_DEFAULT, VM_PROT_ALL,
+     				VM_INHERIT_DEFAULT);
+-    		if (kret != KERN_SUCCESS)
++    		if (kret != KERN_SUCCESS) {
++    			stackaddr = 0;
+     			kret = mach_vm_allocate(vmap,
+     					&stackaddr, th_allocsize,
+     					VM_MAKE_TAG(VM_MEMORY_STACK)| VM_FLAGS_ANYWHERE);
++    		}
+     		if (kret != KERN_SUCCESS) {
+ 			error = ENOMEM;
+ 			goto out;
+@@ -353,11 +355,13 @@
  		arm_thread_state_t state;
  		arm_thread_state_t *ts = &state;
  
@@ -2245,7 +2273,24 @@
  		ts->sp = (int)((vm_offset_t)(th_stack-C_32_STK_ALIGN));
  
  		ts->r[0] = (uint32_t)th_pthread;
-@@ -2281,7 +2283,21 @@
+@@ -1059,7 +1063,7 @@
+ #if defined(__i386__) || defined(__x86_64__)
+ 	stackaddr = 0xB0000000;
+ #elif defined(__arm__)
+-    stackaddr = 0x2FE00000;
++    stackaddr = 0x28000000;
+ #else
+ #error Need to define a stack address hint for this architecture
+ #endif
+@@ -1073,6 +1077,7 @@
+     			VM_INHERIT_DEFAULT);
+ 
+ 	if (kret != KERN_SUCCESS) {
++	        stackaddr = 0;
+ 	        kret = mach_vm_allocate(wq->wq_map,
+     					&stackaddr, tl->th_allocsize,
+     					VM_MAKE_TAG(VM_MEMORY_STACK) | VM_FLAGS_ANYWHERE);
+@@ -2281,7 +2286,21 @@
       * Set up ARM registers and call.
       */
      {
@@ -3262,6 +3307,18 @@
  	s = panic_prologue(str);
  	kdb_printf("panic(cpu %d caller 0x%lx): ", (unsigned) paniccpu, panic_caller);
  	if (str) {
+--- base4/osfmk/mach/arm/vm_param.h
++++ work/osfmk/mach/arm/vm_param.h
+@@ -60,7 +60,8 @@
+ #if defined (__arm__)
+ 
+ #define VM_MIN_ADDRESS		((vm_address_t) 0x00000000)
+-#define VM_MAX_ADDRESS		((vm_address_t) 0x80000000)
++/* TTBCR.N is 2: what a program has ends at 1 GB, right behind the shared region, as in iOS 6. */
++#define VM_MAX_ADDRESS		((vm_address_t) 0x40000000)
+ 
+ #define HIGH_EXC_VECTORS	((vm_address_t) 0xFFFF0000)
+ 
 --- base4/osfmk/mach/arm/vm_types.h
 +++ work/osfmk/mach/arm/vm_types.h
 @@ -103,10 +103,10 @@
@@ -3428,7 +3485,7 @@
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
-@@ -267,6 +339,18 @@
+@@ -267,6 +339,41 @@
      return value & 0xFFFF;
  }
  
@@ -3444,29 +3501,43 @@
 +    irq_back(cpsr);
 +}
 +
++/* Samsung's boot loader takes the mode from its own memory; the same cells as in TWRP's sec_reboot. */
++static void boot_cells(int set)
++{
++    if (set) {
++        REG(gIramBase + 0xF70) = 0x12345678;
++        REG(gIramBase + 0xF74) = gRecovery ? 0x12345674 : 0x12345670;
++        __asm__ volatile("dsb");
++    }
++}
++
++/* For the log: what the cells hold, and whether they can be changed. */
++void SC6820i_boot_cells(int set)
++{
++    int i;
++
++    if (gQemu)
++        return;
++    boot_cells(set);
++    for (i = 0xF60; i < 0xF90; i += 16)
++        SC6820i_log("cells %s %x: %x %x %x %x", set ? "after" : "before", 0x7000 + i, REG(gIramBase + i),
++                    REG(gIramBase + i + 4), REG(gIramBase + i + 8), REG(gIramBase + i + 12));
++}
++
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +363,8 @@
+@@ -279,6 +386,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
++        boot_cells(1);
 +        /* The boot loader keeps the last boot mode while the battery is in: back to normal. */
 +        adi_write(ANA_RST_STATUS, gRecovery ? 0x20 : 0x40);
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -288,12 +374,119 @@
-             continue;
-         adi_write(WDG_CTRL, 0xA);
-         adi_write(WDG_LOCK, 0x1AAE);
-+        /* Samsung's boot loader takes the mode from its own memory; the same cells as in TWRP's sec_reboot. */
-+        REG(gIramBase + 0xF70) = 0x12345678;
-+        REG(gIramBase + 0xF74) = gRecovery ? 0x12345674 : 0x12345670;
-+        __asm__ volatile("dsb");
-     }
-     while (1)
-         barrier();
+@@ -294,6 +404,109 @@
      return 0;
  }
  
