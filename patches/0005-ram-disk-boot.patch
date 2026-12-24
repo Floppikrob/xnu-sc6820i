@@ -1,0 +1,18 @@
+--- base4/osfmk/console/arm/serial_console.c
++++ work/osfmk/console/arm/serial_console.c
+@@ -190,9 +190,15 @@
+ 	/* The console device output routines are assumed to be
+ 	 * non-reentrant.
+ 	 */
++#ifdef BOARD_CONFIG_SC6820I
++	/* bring-up: straight to the framebuffer, like printf */
++	extern void SC6820i_early_putc(int c);
++	SC6820i_early_putc(c);
++#else
+ 	cons_ops[cons_ops_index].putc(0, 0, c);
+ 	if (c == '\n')
+             cons_ops[cons_ops_index].putc(0, 0, '\r');
++#endif
+ }
+ 
+ void cnputc_unbuffered(char c) {

@@ -32,7 +32,7 @@ class G:
             print('   %08x %s' % (s.w(fp + 4), nm(s.w(fp + 4)))); n = s.w(fp)
             if n <= fp: break
             fp = n
-WAITS = ('_assert_wait_deadline', '_assert_wait_timeout', '_IOSleep', '_delay_for_interval', '_IOKitInitializeTime', '_bsd_autoconf', '_IOFindBSDRoot', '_vfs_mountroot',
+WAITS = ('_assert_wait_deadline', '_assert_wait_timeout', '_IOSleep', '_delay_for_interval', '_IOKitInitializeTime', '_bsd_autoconf', '_IOFindBSDRoot', '_vfs_mountroot', '_load_init_program', '_unix_syscall',
   '_clock_initialize_calendar', '_ubc_init', '_vfsinit', '_mbinit', '_socketinit', '_domaininit', '_setconf', '_IOKitBSDInit', '_delay',
   '__ZN9IOService23syncNotificationHandlerEPvS0_PS_P10IONotifier', '__ZN9IOService14doServiceMatchEm', '__ZN15_IOConfigThread12configThreadEv')
 def watch(secs):
@@ -52,18 +52,17 @@ def watch(secs):
         if f in WAITS:
             key = (f, r[14], r[7]); seen[key] = seen.get(key, 0) + 1
             if seen[key] == 1 and len(seen) < 60 and f not in ('__ZN15_IOConfigThread12configThreadEv',): print('-- ', f, 'args %x %x %x %x' % r[:4]); print('   %08x %s' % (r[14], nm(r[14]))); g.bt(r[7])
+        elif 'sleh' in f:      # page faults are normal once programs run, so these do not end the trace
+            c = struct.unpack('<20I', g.mem(r[0], 80))
+            if hits.get(f, 0) < 15: print('-- %s pc %08x %s lr %08x cpsr %x fsr %x far %x' % (f, c[15], nm(c[15]), c[14], c[16], c[17], c[18]))
         else:
             bad += 1; print('== stop at', f, 'called from', nm(r[14]))
-            if 'sleh' in f:
-                c = struct.unpack('<20I', g.mem(r[0], 80)); print('   saved state', ' '.join('%08x' % x for x in c))
-                for x in c:
-                    if nm(x) != '?': print('   %08x %s' % (x, nm(x)))
-            else: print('   message:', g.str(r[0] if f == '_panic' else r[2]))
+            print('   message:', g.str(r[0] if f == '_panic' else r[2]))
             g.bt(r[7])
             if 'panic' in f: break
         g.cmd('z0,%x,%d' % (r[15], size))
         hits[f] = hits.get(f, 0) + 1
-        if f not in WAITS or hits[f] < 12: g.cmd('s'); g.cmd('Z0,%x,%d' % (r[15], size))
+        if hits[f] < (15 if 'sleh' in f else 12): g.cmd('s'); g.cmd('Z0,%x,%d' % (r[15], size))
     if bad == 0:
         g.s.sendall(b'\x03')
         try: print('stop reply', g.recv(3))

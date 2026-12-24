@@ -34,6 +34,8 @@ jobs:
           for p in ../patches/*.patch; do [ -e "$p" ] || continue; echo "== $p"; patch -p1 < "$p"; done
       - name: Build
         run: bash build.sh xnu-src "$BOARD"
+      - name: RAM disk
+        run: bash rootfs/build.sh "$PWD/rootfs.img"
       - name: Error summary
         if: always()
         run: |
@@ -46,6 +48,7 @@ jobs:
           name: build-log
           path: |
             build.log
+            rootfs.img
             xnu-src/BUILD/obj/*/mach_kernel*
             xnu-src/BUILD/obj/*/osfmk/RELEASE/assym.s
           retention-days: 7

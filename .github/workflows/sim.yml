@@ -19,7 +19,7 @@ jobs:
         run: |
           sudo apt-get update -q && sudo apt-get install -qy qemu-system-arm > /dev/null & 
           pip install -q ziglang==0.17.1 capstone; wait
-          gh run download "$RUN" -n build-log -D art; find art -name 'mach_kernel*' -type f -size +1M -exec cp {} kernel/ \;
+          gh run download "$RUN" -n build-log -D art; find art -name 'mach_kernel*' -type f -size +1M -exec cp {} kernel/ \;; cp $(find art -name rootfs.img) kernel/
         env: { GH_TOKEN: "${{ github.token }}", RUN: "${{ inputs.run }}" }
       - name: Simulate
         run: |
