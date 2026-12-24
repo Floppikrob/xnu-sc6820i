@@ -11,6 +11,14 @@ static int sys(int n, u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g)
     sys_r1 = r1;
     return (int)r0;
 }
+/* Mach traps answer in r0 and leave the carry flag alone. */
+static u32 trap(int n, u32 a, u32 b, u32 c, u32 d, u32 e)
+{
+    register u32 r0 __asm__("r0") = a, r1 __asm__("r1") = b, r2 __asm__("r2") = c, r3 __asm__("r3") = d;
+    register u32 r4 __asm__("r4") = e, r12 __asm__("r12") = (u32)n;
+    __asm__ volatile("svc #0x80" : "+r"(r0), "+r"(r1), "+r"(r12), "+r"(r2), "+r"(r3), "+r"(r4) : : "cc", "memory", "lr", "r5", "r6");
+    return r0;
+}
 #define S0(n) sys(n, 0, 0, 0, 0, 0, 0, 0)
 #define S1(n, a) sys(n, (u32)(a), 0, 0, 0, 0, 0, 0)
 #define S2(n, a, b) sys(n, (u32)(a), (u32)(b), 0, 0, 0, 0, 0)

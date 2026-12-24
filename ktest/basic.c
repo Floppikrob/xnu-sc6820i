@@ -122,9 +122,18 @@ static void memory(void)
     { register u32 r0 __asm__("r0") = (u32)p, r1 __asm__("r1") = 4096, r3 __asm__("r3") = 0, r12 __asm__("r12") = 0x80000000;
       __asm__ volatile("svc #0x80" : "+r"(r0), "+r"(r1), "+r"(r3), "+r"(r12) : : "r2", "lr", "cc", "memory"); }
     check("running code made in memory", ((int (*)(void))p)() == 42);
-    port = (u32)S0(-28); check_r("task port", (int)port, port != 0 && port < 0x10000000);
-    r = sys(-10, port, (u32)&at, 0x3000, 0, 1, 0, 0);
-    check_r("mach_vm_allocate", r, !r || at);
+    port = trap(-28, 0, 0, 0, 0, 0); check_r("task port", (int)port, port != 0 && port < 0x10000000);
+    { static u32 a64[2]; r = (int)trap(-10, port, (u32)a64, 0x3000, 0, 1); at = a64[0]; }
+    check_r("mach_vm_allocate", r, !r && at && !*(u8 *)at && !*(u8 *)(at + 0x2fff));
+    r = (int)trap(-12, port, at, 0, 0x3000, 0); check_r("mach_vm_deallocate", r, !r);
+    at = trap(-26, 0, 0, 0, 0, 0); check_r("reply port", (int)at, at != 0);
+    { static struct { u32 bits, size, remote, local, reserved, id; u32 pad[20]; } m;
+      m.bits = 0x1513; m.size = 24; m.remote = port; m.local = at; m.id = 3404;       /* task_info? any call the kernel answers */
+      __asm__ volatile("" : : : "memory");
+      { register u32 r0 __asm__("r0") = (u32)&m, r1 __asm__("r1") = 3, r2 __asm__("r2") = 24, r3 __asm__("r3") = 104;
+        register u32 r4 __asm__("r4") = at, r5 __asm__("r5") = 0, r6 __asm__("r6") = 0, r12 __asm__("r12") = (u32)-31;
+        __asm__ volatile("svc #0x80" : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5), "+r"(r6), "+r"(r12) : : "cc", "memory", "lr"); r = (int)r0; }
+      check_r("mach_msg to the kernel and back", r, !r && m.id == 3504); }
 }
 /* ---- threads ---- */
 static volatile u32 t_self, t_port, t_func, t_arg, t_flags, t_ran, t_cthread, w_ran, w_flags;

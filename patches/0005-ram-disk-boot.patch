@@ -2337,6 +2337,16 @@
  	s = panic_prologue(str);
  	kdb_printf("panic(cpu %d caller 0x%lx): ", (unsigned) paniccpu, panic_caller);
  	if (str) {
+--- base4/osfmk/vm/vm_shared_region.h
++++ work/osfmk/vm/vm_shared_region.h
+@@ -65,6 +65,7 @@
+ MACRO_END
+ #define SHARED_REGION_TRACE_ERROR(args)		\
+ MACRO_BEGIN				\
++	printf args;			\
+ MACRO_END
+ #define SHARED_REGION_TRACE_INFO(args)		\
+ MACRO_BEGIN				\
 --- base4/pexpert/arm/pe_sc6820i.c
 +++ work/pexpert/arm/pe_sc6820i.c
 @@ -27,9 +27,10 @@
