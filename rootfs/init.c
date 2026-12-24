@@ -108,8 +108,9 @@ static void storage_test(void)
 #include "sc6820i_ui.h"
 #define FONT_ROW(c, y) font[(c) * 16 + (y)]
 #define FONT_BIT(x) (0x80 >> (x))
-#include "ui.c"
+typedef unsigned char u8;
 #include "../loader/font.h"
+#include "ui.c"
 
 #define SYS_reboot          55
 #define SYS_ioctl           54

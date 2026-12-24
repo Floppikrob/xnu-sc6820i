@@ -40,10 +40,10 @@ jobs:
         run: clang -Wall -Wno-unused-function -fsanitize=address,undefined -g -O1 uitest/test.c -o uitest.out && ./uitest.out && python3 uitest/png.py
       - name: The driver's interface is the same on both sides
         run: cmp rootfs/sc6820i_ui.h xnu-src/bsd/dev/sc6820i_ui.h
-      - name: Build
-        run: bash build.sh xnu-src "$BOARD"
       - name: RAM disk
         run: bash rootfs/build.sh "$PWD/rootfs.img"
+      - name: Build
+        run: bash build.sh xnu-src "$BOARD"
       - name: Error summary
         if: always()
         run: |
