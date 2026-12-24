@@ -361,12 +361,13 @@ static void run_list(void)
 
     if (fd < 0)
         return;
-    alive = sys(SYS_open, (u32)"/dev/alive", 2, 0, 0, 0, 0);
     n = sys(SYS_read, (u32)fd, (u32)list, sizeof list - 1, 0, 0, 0);
     sys(SYS_close, (u32)fd, 0, 0, 0, 0, 0);
     for (i = 0; i < 3; i++)
         if (i != console)
             sys(SYS_dup2, (u32)console, (u32)i, 0, 0, 0, 0);
+    /* only now: dup2 would close it when it is 1 or 2 */
+    alive = sys(SYS_open, (u32)"/dev/alive", 2, 0, 0, 0, 0);
     for (i = 0; i < n; i++)
         if (list[i] == '\n') {
             list[i] = 0;

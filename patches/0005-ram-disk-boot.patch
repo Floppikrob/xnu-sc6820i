@@ -677,7 +677,7 @@
 +
 +static void log_thread(__unused void *a, __unused wait_result_t w)
 +{
-+    uint32_t i, seq = 0, low = ~0u, at = 0, ticks = 0, end = disk_sim ? 25 * 4 : 50 * 4, first_done = 0;
++    uint32_t i, seq = 0, low = ~0u, at = 0, ticks = 0, end = disk_sim ? 25 * 4 : 75 * 4, first_done = 0;
 +    int r;
 +
 +    lck_mtx_lock(disk_lock);
@@ -3312,7 +3312,7 @@
  MACRO_BEGIN				\
 --- base4/pexpert/arm/pe_sc6820i.c
 +++ work/pexpert/arm/pe_sc6820i.c
-@@ -21,15 +21,18 @@
+@@ -21,15 +21,19 @@
  #include <arm/pmap.h>
  
  #include "pe_sc6820i.h"
@@ -3328,11 +3328,12 @@
  extern unsigned char iso_font[];
  
 -static vm_offset_t gUartBase, gGicBase, gTimerBase, gAdiBase;
++static vm_offset_t gIramBase;
 +static vm_offset_t gUartBase, gGicBase, gTimerBase, gAdiBase, gDispcBase;
  
  /*
   * Boot argument qemu=1: use the GIC and SP804 timers of QEMU's vexpress-a15,
-@@ -55,12 +58,77 @@
+@@ -55,12 +59,77 @@
   */
  static uint32_t early_x, early_y;
  
@@ -3410,15 +3411,16 @@
      if (c == '\t')
          c = ' ';
      if (c == '\n' || early_x >= SC6820I_FB_WIDTH / 8) {
-@@ -125,6 +193,7 @@
+@@ -125,6 +194,8 @@
      gGicBase = ml_io_map(SC6820I_A5MP_PHYS, 2 * PAGE_SIZE);
      gTimerBase = ml_io_map(SC6820I_GPTIMER_PHYS, PAGE_SIZE);
      gAdiBase = ml_io_map(SC6820I_ADI_PHYS, PAGE_SIZE);
++    gIramBase = ml_io_map(0x7000, PAGE_SIZE);
 +    gDispcBase = ml_io_map(SC6820I_DISPC_PHYS, PAGE_SIZE);
  }
  
  void SC6820i_interrupt_init(void)
-@@ -236,6 +305,7 @@
+@@ -236,6 +307,7 @@
          else
              REG(TIMER_INT(1)) |= TIMER_INT_CLEAR;
          clock_had_irq = TRUE;
@@ -3426,7 +3428,7 @@
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
-@@ -267,6 +337,18 @@
+@@ -267,6 +339,18 @@
      return value & 0xFFFF;
  }
  
@@ -3445,7 +3447,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +361,8 @@
+@@ -279,6 +363,8 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -3454,7 +3456,17 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +378,109 @@
+@@ -288,12 +374,119 @@
+             continue;
+         adi_write(WDG_CTRL, 0xA);
+         adi_write(WDG_LOCK, 0x1AAE);
++        /* Samsung's boot loader takes the mode from its own memory; the same cells as in TWRP's sec_reboot. */
++        REG(gIramBase + 0xF70) = 0x12345678;
++        REG(gIramBase + 0xF74) = gRecovery ? 0x12345674 : 0x12345670;
++        __asm__ volatile("dsb");
+     }
+     while (1)
+         barrier();
      return 0;
  }
  
