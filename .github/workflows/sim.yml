@@ -7,7 +7,7 @@ on:
       seconds:
         default: "20"
       raw:
-        description: 1 = the iOS volume fills the partition, without ext4
+        description: 1 = the iOS volume lies in the partition, without ext4; 2 = the same with room for logs behind it
         default: "0"
 permissions:
   contents: read
@@ -29,7 +29,8 @@ jobs:
           cc -Wall -I ext4test -o ext4test.out ext4test/test.c
           ./ext4test.out disk.bin ios.img copy.img && cmp copy.img vol/ios.img && echo "ext4 reader: file is equal"
           ./ext4test.out disk.bin nothing || echo "missing file refused"
-          if [ "$RAW" = 1 ]; then head -c 24M /dev/urandom > disk.bin; dd if=vol/ios.img of=disk.bin conv=notrunc status=none; echo "RAW VOLUME"; fi
+          if [ "$RAW" != 0 ]; then head -c 24M /dev/urandom > disk.bin; dd if=vol/ios.img of=disk.bin conv=notrunc status=none; echo "RAW VOLUME"; fi
+          if [ "$RAW" = 2 ]; then truncate -s $(stat -c %s vol/ios.img) disk.bin; truncate -s 24M disk.bin; fi
         env: { GH_TOKEN: "${{ github.token }}", RUN: "${{ inputs.run }}", RAW: "${{ inputs.raw }}" }
       - name: Simulate
         run: |
@@ -38,10 +39,11 @@ jobs:
           python -m ziglang objcopy -O binary -j .text sim/stub.elf sim/stub.bin; ls -l sim/stub.bin
           python sim/run.py ${{ inputs.seconds }}
           echo "---- disk"; S=$(stat -c %s vol/ios.img)
-          if [ "${{ inputs.raw }}" = 1 ]; then seq 0 $((S / 4096 - 1)) > blocks.txt; head -c $S after.bin > after.img
+          if [ "${{ inputs.raw }}" != 0 ]; then seq 0 $((S / 4096 - 1)) > blocks.txt; F=$(((S / 512 + 64 + 8191) / 8192 * 8192)); [ "${{ inputs.raw }}" = 2 ] && seq $((F / 8)) $((24 * 256 - 1)) >> blocks.txt; head -c $S after.bin > after.img
           else debugfs -R "blocks /ios.img" disk.bin 2>/dev/null > blocks.txt; ./ext4test.out after.bin ios.img after.img; fi
           python sim/check_disk.py disk.bin after.bin after.img blocks.txt && echo "DISK OK" || echo "DISK WRONG"
           fsck.hfsplus -fn after.img && echo "FSCK OK" || echo "FSCK FAILED"
+          if [ "${{ inputs.raw }}" = 2 ]; then echo "---- log"; python tools/readlog.py after.bin $((F * 512)); fi
           echo "---- exceptions"; grep -c 'Taking exception' qemu.log || true; grep -A6 'Taking exception' qemu.log | head -60; grep -vE 'exception|^\.\.\.' qemu.log | sort | uniq -c | sort -rn | head -20
       - uses: actions/upload-artifact@v4
         if: always()
