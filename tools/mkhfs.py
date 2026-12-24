@@ -1,6 +1,6 @@
 # Writes an HFSX volume (case-sensitive, no journal) without a Mac. Used as a module:
 #   v = Volume('StarRoot'); v.add('sbin/launchd', data, 0o755); v.link('etc', 'private/etc'); v.write('out.img')
-# File data is bytes, or (path, size) to copy a large file from disk.
+# File data is bytes, or (path, size) to copy a large file from disk, or (function, size) to read it when it is written.
 import struct, sys, os, unicodedata
 
 BS, NODE, NOW = 4096, 8192, 3500000000      # block size, B-tree node size, a fixed date (seconds from 1904)
@@ -14,6 +14,7 @@ class Volume:
         self.dirs = {'': 2}                 # path -> id
         self.items = []                     # (parent id, name, id, mode, data or None for a folder, special)
         self.root_mode = 0o755
+        self.owner = {}                     # id -> (user, group); root when not listed
 
     def _name(self, n):
         n = unicodedata.normalize('NFD', n)
@@ -117,18 +118,18 @@ class Volume:
             kids[pid] = kids.get(pid, 0) + 1
             subs[pid] = subs.get(pid, 0) + (data is None)
 
-        def bsd(mode, special=0):
-            return struct.pack('>IIBBHI', 0, 0, 0, 0, mode, special)
+        def bsd(i, mode, special=0):
+            return struct.pack('>IIBBHI', *self.owner.get(i, (0, 0)), 0, 0, mode, special)
         for pid, name, i, mode, data in [(1, self.name, 2, 0o40000 | self.root_mode, None)] + self.items:
             t = name.encode('utf-16-be')
             thread = struct.pack('>HHIH', 3 if data is None else 4, 0, pid, len(t) // 2) + t
             if data is None:
-                r = struct.pack('>HHII', 1, 0x10, kids.get(i, 0), i) + date + bsd(mode) + bytes(32) + \
+                r = struct.pack('>HHII', 1, 0x10, kids.get(i, 0), i) + date + bsd(i, mode) + bytes(32) + \
                     struct.pack('>II', 0, subs.get(i, 0))
                 assert len(r) == 88
             else:
                 info = b'slnkrhap' + bytes(8) if mode & 0o170000 == 0o120000 else bytes(16)
-                r = struct.pack('>HHII', 2, 2, 0, i) + date + bsd(mode, 1) + info + bytes(16) + bytes(8) + \
+                r = struct.pack('>HHII', 2, 2, 0, i) + date + bsd(i, mode, 1) + info + bytes(16) + bytes(8) + \
                     self.fork(self.size(data), where.get(i, 0)) + bytes(80)
                 assert len(r) == 248
             recs.append(((pid, t), self.key(pid, name), r))
@@ -176,7 +177,11 @@ class Volume:
                 if i not in where:
                     continue
                 assert f.tell() == where[i] * BS
-                if isinstance(d, tuple):
+                if isinstance(d, tuple) and callable(d[0]):
+                    c = d[0]()
+                    assert len(c) == d[1]
+                    f.write(c)
+                elif isinstance(d, tuple):
                     left = d[1]
                     with open(d[0], 'rb') as s:
                         while left:

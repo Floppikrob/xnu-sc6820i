@@ -3473,7 +3473,7 @@
      gTimerBase = ml_io_map(SC6820I_GPTIMER_PHYS, PAGE_SIZE);
      gAdiBase = ml_io_map(SC6820I_ADI_PHYS, PAGE_SIZE);
 +    gIramBase = ml_io_map(0x7000, PAGE_SIZE);
-+    gAhbBase = ml_io_map(0x20900000, PAGE_SIZE);
++    gAhbBase = ml_io_map(0x20900000, 2 * PAGE_SIZE);
 +    gDispcBase = ml_io_map(SC6820I_DISPC_PHYS, PAGE_SIZE);
  }
  
@@ -3506,7 +3506,7 @@
 +static void boot_cells(int set)
 +{
 +    if (set) {
-+        REG(gAhbBase + 0x218) |= 1;         /* AHB_REMAP: without it this memory is not there */
++        REG(gAhbBase + 0x1218) = 1;         /* AHB_REMAP, its "set bits" address, as TWRP does: without it this memory is not there */
 +        __asm__ volatile("dsb");
 +        REG(gIramBase + 0xF70) = 0x12345678;
 +        REG(gIramBase + 0xF74) = gRecovery ? 0x12345674 : 0x12345670;
