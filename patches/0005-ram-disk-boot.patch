@@ -782,7 +782,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,285 @@
 +/*
 + * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
 + * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
@@ -797,6 +797,7 @@
 +#include <sys/stat.h>
 +#include <sys/select.h>
 +#include <sys/uio_internal.h>
++#include <sys/vnode.h>
 +#include <libkern/libkern.h>
 +#include <kern/locks.h>
 +#include <kern/thread.h>
