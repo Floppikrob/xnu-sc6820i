@@ -2594,6 +2594,80 @@
 +}
 +
 +#endif
+--- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp
++++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp
+@@ -10,6 +10,7 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/pwr_mgt/RootDomain.h>
+ #include <kern/debug.h>
+ 
+ class SC6820iPE : public IODTPlatformExpert {
+@@ -25,6 +26,55 @@
+ #define super IODTPlatformExpert
+ OSDefineMetaClassAndStructors(SC6820iPE, IODTPlatformExpert);
+ 
++/*
++ * powerd takes its power settings from the root domain, one set for each of five profiles. Without them it
++ * uses read-only ones from a file and stops while filling them up. All timers are off: the phone cannot sleep yet.
++ */
++static void publish_power_profiles(void)
++{
++    static const char *const sources[] = { "AC Power", "Battery Power" };
++    static const char *const names[] = { "Display Sleep Timer", "Disk Sleep Timer", "System Sleep Timer", "Reduce Processor Speed",
++                                         "Dynamic Power Step", "Wake On LAN", "Wake On Modem Ring", "Wake On AC Change",
++                                         "Automatic Restart On Power Loss", "Hibernate Mode" };
++    IOPMrootDomain *root = IOService::getPMRootDomain();
++    OSArray *profiles = OSArray::withCapacity(5);
++    unsigned int i, k, n;
++
++    if (!root || !profiles) {
++        IOLog("SC6820iPE: no power profiles\n");
++        if (profiles)
++            profiles->release();
++        return;
++    }
++    for (i = 0; i < 5; i++) {
++        OSDictionary *profile = OSDictionary::withCapacity(2);
++
++        for (k = 0; profile && k < sizeof(sources) / sizeof(sources[0]); k++) {
++            OSDictionary *set = OSDictionary::withCapacity(16);
++
++            for (n = 0; set && n < sizeof(names) / sizeof(names[0]); n++) {
++                OSNumber *zero = OSNumber::withNumber((unsigned long long) 0, 32);
++
++                if (zero) {
++                    set->setObject(names[n], zero);
++                    zero->release();
++                }
++            }
++            if (set) {
++                profile->setObject(sources[k], set);
++                set->release();
++            }
++        }
++        if (profile) {
++            profiles->setObject(profile);
++            profile->release();
++        }
++    }
++    root->setProperty("SystemPowerProfiles", profiles);
++    IOLog("SC6820iPE: %d power profiles\n", profiles->getCount());
++    profiles->release();
++}
++
+ bool SC6820iPE::start(IOService * provider)
+ {
+     char name[64];
+@@ -41,6 +91,7 @@
+     /* No RTC driver yet: without this, BSD start-up waits for one. */
+     publishResource("IORTC", this);
+ 
++    publish_power_profiles();
+     registerService();
+     IOLog("SC6820iPE: platform started\n");
+     return true;
 --- base4/iokit/KernelConfigTables.cpp
 +++ work/iokit/KernelConfigTables.cpp
 @@ -47,6 +47,12 @@
