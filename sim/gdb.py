@@ -41,15 +41,14 @@ def watch(secs):
     for n in ('_sleh_abort', '_sleh_undef', '_panic', '_panic_context') + WAITS:
         if n in k.S: bp[k.S[n][0]] = (n, 2 if k.S[n][1] else 4); g.cmd('Z0,%x,%d' % (k.S[n][0], bp[k.S[n][0]][1]))
         else: print('no symbol', n)
-    end = time.time() + secs; bad = 0; seen = {}
+    end = time.time() + secs; bad = 0; seen = {}; stacks = {}
     while bad < 3 and time.time() < end:
         try: g.cmd('c', max(1, end - time.time()))
         except (socket.timeout, TimeoutError):
             print('no more stops, looking where it is')
-            for _ in range(4):
-                g.s.sendall(b'\x03'); g.recv(5); r = g.regs(); print('pc', '%08x' % r[15], nm(r[15]), 'lr', nm(r[14]), 'cpsr', g.cmd('p19')); g.bt(r[7]); g.s.sendall(b'$c#63'); time.sleep(.3)
-            g.s.sendall(b'\x03'); g.recv(5); break
+            break
         r = g.regs(); f, size = bp.get(r[15], ('?', 2))
+        if f in ('_IOKitInitializeTime', '__ZN9IOService14doServiceMatchEm'): stacks[f + ' %x' % (r[13] >> 14)] = r[13]
         if f in WAITS:
             key = (f, r[14], r[7]); seen[key] = seen.get(key, 0) + 1
             if seen[key] == 1 and len(seen) < 60 and f not in ('__ZN15_IOConfigThread12configThreadEv',): print('-- ', f, 'args %x %x %x %x' % r[:4]); print('   %08x %s' % (r[14], nm(r[14]))); g.bt(r[7])
@@ -63,6 +62,12 @@ def watch(secs):
             g.bt(r[7])
             if 'panic' in f: break
         g.cmd('z0,%x,%d' % (r[15], size)); g.cmd('s'); g.cmd('Z0,%x,%d' % (r[15], size))
+    if bad == 0:
+        g.s.sendall(b'\x03'); g.recv(10); r = g.regs(); print('pc', nm(r[15]), 'lr', nm(r[14]), 'sp %x' % r[13]); g.bt(r[7])
+        for name, sp in stacks.items():
+            print('stack of', name, '%x' % sp); m = g.mem(sp - 0x300, 0x300) or b''; w = struct.unpack('<%dI' % (len(m) // 4), m)
+            for i, x in enumerate(w):
+                if x & 1 and nm(x) != '?' and 0 < i: print('   %x: %08x %s' % (sp - 0x300 + i * 4, x, nm(x)))
     for f, l, _ in seen: print('  ', f, 'from', nm(l), seen[(f, l, _)])
     print('wait counts:', [(f, nm(l), n) for (f, l, _), n in seen.items()])
     g.s.sendall(b'$D#44')

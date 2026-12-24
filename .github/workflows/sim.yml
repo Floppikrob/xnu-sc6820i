@@ -27,7 +27,7 @@ jobs:
           python -m ziglang cc -target arm-freestanding-eabi -mcpu=cortex_a5 -nostdlib -static -Wl,-T,sim/stub.ld sim/stub.S -o sim/stub.elf
           python -m ziglang objcopy -O binary -j .text sim/stub.elf sim/stub.bin; ls -l sim/stub.bin
           python sim/run.py ${{ inputs.seconds }}
-          echo "---- exceptions"; grep -c 'Taking exception' qemu.log; grep -A6 'Taking exception' qemu.log | head -60; grep -vE 'exception|^\.\.\.' qemu.log | sort | uniq -c | sort -rn | head -20
+          echo "---- exceptions"; grep -c 'Taking exception' qemu.log || true; grep -A6 'Taking exception' qemu.log | head -60; grep -vE 'exception|^\.\.\.' qemu.log | sort | uniq -c | sort -rn | head -20
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: sim, path: screen.png, retention-days: 7 }
