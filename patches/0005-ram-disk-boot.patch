@@ -1951,45 +1951,25 @@
  }
 --- base4/osfmk/arm/cpu_capabilities.h
 +++ work/osfmk/arm/cpu_capabilities.h
-@@ -10,7 +10,70 @@
+@@ -10,7 +10,7 @@
  #endif /* __ASSEMBLER__ */
  
  #define _COMM_PAGE32_AREA_LENGTH    ( 1 * 4096 )    /* reserved length of entire comm area */
 -#define _COMM_PAGE32_BASE_ADDRESS    ( 0x40000000 ) /* base address of allocated memory */
 +#define _COMM_PAGE32_BASE_ADDRESS    ( 0xFFFF1000 ) /* where iOS 5 and later look for it: the page after the vectors */
-+#define _COMM_PAGE32_START_ADDRESS    ( _COMM_PAGE32_BASE_ADDRESS ) /* address traditional commpage code starts on */
-+#define _COMM_PAGE32_AREA_USED        ( 1 * 4096 )  /* this is the amt actually allocated */
-+#define _COMM_PAGE32_SIGS_OFFSET        0x8000  /* offset to routine signatures */
-+
-+#define _COMM_PAGE64_AREA_LENGTH    ( 1 * 4096 )
-+#ifdef __ASSEMBLER__
-+#define _COMM_PAGE64_BASE_ADDRESS    ( _COMM_PAGE32_BASE_ADDRESS )  /* base address of allocated memory */
-+#else                           /* __ASSEMBLER__ */
-+#define _COMM_PAGE64_BASE_ADDRESS    ( _COMM_PAGE32_BASE_ADDRESS )  /* base address of allocated memory */
-+#endif                          /* __ASSEMBLER__ */
-+#define _COMM_PAGE64_START_ADDRESS    ( _COMM_PAGE32_BASE_ADDRESS ) /* address traditional commpage code starts on */
-+#define _COMM_PAGE64_AREA_USED        ( 1 * 4096 )  /* this is the amt actually populated */
-+
-+#define _COMM_PAGE32_OBJC_SIZE        0ULL
-+#define _COMM_PAGE32_OBJC_BASE        0ULL
-+#define _COMM_PAGE64_OBJC_SIZE        0ULL
-+#define _COMM_PAGE64_OBJC_BASE        0ULL
-+
-+#define _COMM_PAGE_TEXT_START       (_COMM_PAGE_START_ADDRESS+0x1000)
-+#define _COMM_PAGE32_TEXT_START     (_COMM_PAGE32_BASE_ADDRESS+0x1000)  /* start of text section */
-+#define _COMM_PAGE64_TEXT_START     (_COMM_PAGE64_BASE_ADDRESS+0x1000)
-+#define _COMM_PAGE_TEXT_AREA_USED   ( 1 * 4096 )
-+#define _COMM_PAGE_TEXT_AREA_LENGTH ( 1 * 4096 )
-+
-+#define _COMM_PAGE_AREA_LENGTH      _COMM_PAGE32_AREA_LENGTH
-+#define _COMM_PAGE_BASE_ADDRESS     _COMM_PAGE32_BASE_ADDRESS
-+#define _COMM_PAGE_START_ADDRESS    _COMM_PAGE32_START_ADDRESS
-+#define _COMM_PAGE_AREA_USED        _COMM_PAGE32_AREA_USED
-+#define _COMM_PAGE_SIGS_OFFSET      _COMM_PAGE32_SIGS_OFFSET
-+
-+/*
-+ * COMMPAGE Definitions
-+ */
+ #define _COMM_PAGE32_START_ADDRESS    ( _COMM_PAGE32_BASE_ADDRESS ) /* address traditional commpage code starts on */
+ #define _COMM_PAGE32_AREA_USED        ( 1 * 4096 )  /* this is the amt actually allocated */
+ #define _COMM_PAGE32_SIGS_OFFSET        0x8000  /* offset to routine signatures */
+@@ -44,18 +44,29 @@
+ /*
+  * COMMPAGE Definitions
+  */
+-#define _COMM_PAGE_CPUFAMILY 			0x40000080		/* Set to CPUFAMILY_ARM_13 for CortexA8 */
+-#define _COMM_PAGE_TIMEOFDAY_DATA		0x40000040
+-#define _COMM_PAGE_MEMORY_SIZE			0x40000038
+-#define _COMM_PAGE_NCPUS                        0x40000022
+-#define _COMM_PAGE_CPU_CAPABILITIES		0x40000020
+-#define _COMM_PAGE_MYSTERY_VALUE		0x4000001E		/* This is a uint16_t with value of 3. */
 +#define _COMM_PAGE_MYSTERY_VALUE		(_COMM_PAGE_BASE_ADDRESS + 0x01E)	/* uint16_t: version, 3 */
 +#define _COMM_PAGE_CPU_CAPABILITIES		(_COMM_PAGE_BASE_ADDRESS + 0x020)	/* uint32_t */
 +#define _COMM_PAGE_CACHE_LINESIZE		(_COMM_PAGE_BASE_ADDRESS + 0x026)	/* uint16_t */
@@ -2000,29 +1980,23 @@
 +#define _COMM_PAGE_MEMORY_SIZE			(_COMM_PAGE_BASE_ADDRESS + 0x038)	/* uint64_t */
 +#define _COMM_PAGE_TIMEOFDAY_DATA		(_COMM_PAGE_BASE_ADDRESS + 0x040)
 +#define _COMM_PAGE_CPUFAMILY			(_COMM_PAGE_BASE_ADDRESS + 0x080)	/* uint32_t */
-+
-+/*
-+ * CPU definitions.
-+ */
+ 
+ /*
+  * CPU definitions.
+  */
+-#define kUP 		0x8000
 +#define kCache32	0x0010
 +#define kHasNeon	0x0100
 +#define kHasVfp		0x0400
-+#define kHasEvent	0x1000
+ #define kHasEvent	0x1000
 +#define kUP 		0x8000
 +#define kNumCPUsShift	16
 +
 +/* TTBCR.N is 2: a program's own page tables end here. */
 +#define USER_PMAP_END	0x40000000
-+
-+#ifndef	__ASSEMBLER__
-+#include <stdint.h>
-+#endif /* __ASSEMBLER__ */
-+
-+#define _COMM_PAGE32_AREA_LENGTH    ( 1 * 4096 )    /* reserved length of entire comm area */
-+#define _COMM_PAGE32_BASE_ADDRESS    ( 0xFFFF1000 ) /* where iOS 5 and later look for it: the page after the vectors */
- #define _COMM_PAGE32_START_ADDRESS    ( _COMM_PAGE32_BASE_ADDRESS ) /* address traditional commpage code starts on */
- #define _COMM_PAGE32_AREA_USED        ( 1 * 4096 )  /* this is the amt actually allocated */
- #define _COMM_PAGE32_SIGS_OFFSET        0x8000  /* offset to routine signatures */
+ 
+ #ifndef	__ASSEMBLER__
+ /*
 --- base4/osfmk/arm/hw_lock.s
 +++ work/osfmk/arm/hw_lock.s
 @@ -655,7 +655,7 @@
