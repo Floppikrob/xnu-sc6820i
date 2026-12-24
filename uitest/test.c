@@ -10,7 +10,7 @@ typedef unsigned char u8;
 #include "../loader/font.h"
 #include "../rootfs/ui.c"
 static u32 frame[2][W * H], copy[W * H]; static int hidden, bad, restarts, logs;
-#define CHECK(x) do { if (!(x)) { printf("FAILED line %d: %s\n", __LINE__, #x); bad++; } } while (0)
+#define CHECK(x) do { if (!(x)) { if (bad++ < 20) printf("FAILED line %d: %s (screen %d)\n", __LINE__, #x, screen); } } while (0)
 static int host_text(int w, char *to, int size) { static const char *t[] = { "Darwin", "13.0.0", "SC6820i", "400 MB" }; strncpy(to, t[w], (size_t) size); return 0; }
 static int host_disk(u32 *e) { static const char *n[] = { "SBL1", "SBL2", "efs", "KERNEL", "RECOVERY", "CSC", "system", "userdata" }; static const u32 s[] = { 4096, 700, 40960, 20480, 20480, 409600, 1839104, 5137919 };
     for (int i = 0; i < 8; i++) { e[i * 32] = 1; e[i * 32 + 8] = 100; e[i * 32 + 10] = 99 + s[i]; for (int j = 0; n[i][j]; j++) ((u8 *) (e + i * 32))[56 + j * 2] = (u8) n[i][j]; } return 4096; }
@@ -39,6 +39,7 @@ int main(void) {
     tap(240, 330); CHECK(screen == SYSTEM); check(); save("6-system"); tap(50, 20);
     tap(400, 330); CHECK(screen == HOME && logs == 1);
     tap(80, 500); CHECK(screen == RESTART); save("7-restart"); tap(200, 480); CHECK(screen == HOME && !restarts); tap(80, 500); tap(200, 380); CHECK(restarts == 1); go(HOME);
+    printf("scripted part done, %d failed\n", bad);
     srand(3); for (int i = 0; i < 20000; i++) { int k = rand() % 5, x = rand() % W, y = rand() % H; ui_event(k, rand() % 2, x, y); if (i % 40 == 0) check(); }
     printf(bad ? "%d checks FAILED\n" : "all checks passed\n", bad); return bad != 0;
 }

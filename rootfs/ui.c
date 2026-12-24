@@ -586,6 +586,8 @@ static void ui_event(int kind, int id, int x, int y)
     t = target(x, y);
     if (kind == TOUCH_DOWN) {
         pressed = t;
+        if (was != t)
+            show_target(was);
         show_target(t);
     } else if (kind == TOUCH_MOVE && was >= 0 && t != was) {
         pressed = -1;
