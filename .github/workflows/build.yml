@@ -4,12 +4,15 @@ on:
     inputs:
       board:
         description: machine configuration
-        default: armpba8
+        default: sc6820i
+      runner:
+        description: GitHub runner label
+        default: macos-15-intel
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 15
     env:
       XNU_COMMIT: 707bfdc4e9a46e3612e53994fffc64542d3f7e72
