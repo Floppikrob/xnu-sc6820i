@@ -246,6 +246,22 @@ static int fork_(void)
     return (int)r0 >= 0 && r1 ? 0 : (int)r0;    /* r1 is 1 in the child */
 }
 /* One line: NAME=value words for the environment, then the program and its arguments. */
+static int alive = -1;
+
+/* Waits in small steps and keeps the watchdog away. */
+static void rest(int ms)
+{
+    u32 from = millis();
+
+    do {
+        int tv[2] = { 0, 50000 };
+
+        sys(SYS_select, 0, 0, 0, 0, (u32)tv, 0);
+        if (alive >= 0)
+            sys(SYS_ioctl, (u32)alive, FBIOALIVE, 0, 0, 0, 0);
+    } while (millis() - from < (u32)ms);
+}
+
 static void run_line(char *s)
 {
     char *arg[16], *env[16];
@@ -286,12 +302,10 @@ static void run_line(char *s)
         return;
     }
     for (from = millis(); millis() - from < 25000;) {
-        int tv[2] = { 0, 50000 };
-
         r = sys(SYS_wait4, (u32)pid, (u32)&st, 1, 0, 0, 0);      /* 1: do not wait */
         if (r)
             break;
-        sys(SYS_select, 0, 0, 0, 0, (u32)tv, 0);
+        rest(50);
     }
     if (!r) {
         puts_("[still running after 25 s, stopped]\n");
@@ -314,6 +328,7 @@ static void run_list(void)
 
     if (fd < 0)
         return;
+    alive = sys(SYS_open, (u32)"/dev/alive", 2, 0, 0, 0, 0);
     n = sys(SYS_read, (u32)fd, (u32)list, sizeof list - 1, 0, 0, 0);
     sys(SYS_close, (u32)fd, 0, 0, 0, 0, 0);
     for (i = 0; i < 3; i++)
@@ -322,10 +337,19 @@ static void run_list(void)
     for (i = 0; i < n; i++)
         if (list[i] == '\n') {
             list[i] = 0;
-            if (list[from] && list[from] != '#')
+            if (list[from] == '@') {            /* @20: time to read the screen */
+                int s = 0, k;
+
+                for (k = from + 1; list[k]; k++)
+                    s = s * 10 + list[k] - '0';
+                puts_("\nnext in "); num(s); puts_(" s\n");
+                rest(s * 1000);
+            } else if (list[from] && list[from] != '#')
                 run_line(list + from);
             from = i + 1;
         }
+    if (alive >= 0)
+        sys(SYS_close, (u32)alive, 0, 0, 0, 0, 0);
 }
 
 __attribute__((used)) void start_c(void)

@@ -920,7 +920,7 @@
 +}
 --- base4/bsd/dev/sc6820i_fb.c
 +++ work/bsd/dev/sc6820i_fb.c
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,209 @@
 +/*
 + * /dev/fb0: the screen of the GT-S7262 for one program at a time.
 + *
@@ -982,8 +982,10 @@
 +        late++;
 +}
 +
-+static int fb_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++static int fb_open(dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 +{
++    if (minor(dev))
++        return 0;                       /* /dev/alive leaves the screen alone */
 +    int error = 0;
 +
 +    lck_mtx_lock(fb_lock);
@@ -1000,8 +1002,10 @@
 +    return error;
 +}
 +
-+static int fb_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++static int fb_close(dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 +{
++    if (minor(dev))
++        return 0;                       /* /dev/alive leaves the screen alone */
 +    lck_mtx_lock(fb_lock);
 +    SC6820i_display(FB_CONSOLE);
 +    fb_open_count = 0;
@@ -1058,10 +1062,12 @@
 +    return 0;
 +}
 +
-+static int fb_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
++static int fb_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
 +{
 +    int error = 0;
 +
++    if (minor(dev) && (unsigned int) cmd != FBIOALIVE)
++        return ENOTTY;
 +    lck_mtx_lock(fb_lock);
 +    switch ((unsigned int) cmd) {
 +    case FBIOINFO: {
@@ -1086,6 +1092,9 @@
 +        break;
 +    case FBIOBACKLIGHT:
 +        SC6820i_backlight(*(unsigned int *) data);
++        break;
++    case FBIOALIVE:
++        SC6820i_watchdog_feed();
 +        break;
 +    default:
 +        error = ENOTTY;
@@ -1116,6 +1125,7 @@
 +        return;
 +    }
 +    (void) devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "fb0");
++    (void) devfs_make_node(makedev(major, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "alive");
 +    printf("fb0: %dx%d, two frames\n", FB_WIDTH, FB_HEIGHT);
 +}
 +
@@ -1725,7 +1735,7 @@
 +}
 --- base4/bsd/dev/sc6820i_ui.h
 +++ work/bsd/dev/sc6820i_ui.h
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,21 @@
 +/* Interface of /dev/fb0 and /dev/touch0, shared with user programs. */
 +#ifndef _SC6820I_UI_H_
 +#define _SC6820I_UI_H_
@@ -1739,6 +1749,7 @@
 +#define FBIOBLIT        0x80185302u     /* _IOW('S', 2, struct sc_fb_blit) */
 +#define FBIOFLIP        0x40045303u     /* _IOR('S', 3, unsigned int): shows the hidden frame, returns flips that timed out */
 +#define FBIOBACKLIGHT   0x80045304u     /* _IOW('S', 4, unsigned int): 0..255 */
++#define FBIOALIVE       0x20005305u     /* _IO('S', 5): postpones the watchdog without drawing */
 +
 +enum { TOUCH_UP, TOUCH_DOWN, TOUCH_MOVE, TOUCH_KEY_UP, TOUCH_KEY_DOWN };
 +

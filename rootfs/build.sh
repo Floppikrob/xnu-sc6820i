@@ -30,7 +30,7 @@ for f in "$Q/usr/lib/dyld" "$Q/test/dyn"; do codesign -f -s - --digest-algorithm
 for f in "$Q/test/basic" "$Q/usr/lib/dyld" "$Q/test/dyn"; do file "$f"; otool -l "$f" | grep -E 'cmd LC|entryoff|  pc|r15'; done
 cp "$R/sbin/launchd" "$Q/sbin/launchd"
 echo "Hello from the test volume" > "$Q/etc/motd"
-printf '/test/basic\n/test/dyn hello\n/no/such/program\n' > "$Q/etc/starplus.run"
+printf '/test/basic\n/test/dyn hello\n/no/such/program\n@3\n' > "$Q/etc/starplus.run"
 python3 -c "import struct,sys; sys.stdout.buffer.write(b''.join(struct.pack('<I', i * 2654435761 & 0xffffffff) + bytes([i >> 12 & 255]) * 4092 for i in range(0, 1 << 20, 4096)) + b'Z' * 100)" > "$Q/test/big"
 file "$R/sbin/launchd"; otool -l "$R/sbin/launchd" | grep -E 'cmd LC|segname|vmaddr|  pc|r15' | sort | uniq -c
 echo "Hello from the RAM disk" > "$R/etc/motd"
