@@ -2611,6 +2611,27 @@
  
  typedef uint32_t		vm_map_offset_t;
  typedef uint32_t		vm_map_address_t;
+--- base4/osfmk/vm/vm_map.c
++++ work/osfmk/vm/vm_map.c
+@@ -1360,8 +1360,8 @@
+ 	return(KERN_SUCCESS);
+ }
+ 
+-int vm_map_pmap_enter_print = TRUE;
+-int vm_map_pmap_enter_enable = TRUE;
++int vm_map_pmap_enter_print = FALSE;
++int vm_map_pmap_enter_enable = FALSE;
+ 
+ /*
+  *	Routine:	vm_map_pmap_enter [internal only]
+@@ -2145,6 +2145,7 @@
+ 	}
+ 
+ 	if ((object != VM_OBJECT_NULL) &&
++	    (!is_submap) &&			/* then "object" is a map */
+ 	    (vm_map_pmap_enter_enable) &&
+ 	    (!anywhere)	 &&
+ 	    (!needs_copy) && 
 --- base4/osfmk/vm/vm_shared_region.h
 +++ work/osfmk/vm/vm_shared_region.h
 @@ -65,6 +65,7 @@
