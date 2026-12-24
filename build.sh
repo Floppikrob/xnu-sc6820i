@@ -7,10 +7,12 @@ HOSTCC=$(xcrun -sdk macosx -find clang)
 # The sources predate C99 strictness: keep these as warnings.
 OLD="-Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=int-conversion"
 OLD="$OLD -Wno-error=incompatible-pointer-types -Wno-error=incompatible-function-pointer-types -Wno-error=return-type"
+# C++98 rules allow the narrowing that IOKit's tables rely on.
 make -k SDKROOT=iphoneos NO_DTRACE_SYMS=YES TAR=/usr/bin/tar \
     TARGET_CONFIGS="release arm $2" \
     DEPLOYMENT_TARGET_FLAGS=-miphoneos-version-min=6.0 \
     CC="$CLANG $OLD" MIGCC="$CLANG" \
+    CXX="$CLANG++ -std=gnu++98" LD="$CLANG++ -nostdlib -Wl,-ld_classic" \
     HOST_CC="$HOSTCC -std=gnu89 -w" HOST_SPARSE_SDKROOT=/ \
     > ../build.log 2>&1
 R=$?

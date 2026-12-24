@@ -1,0 +1,635 @@
+--- base1/bsd/conf/Makefile.template
++++ work/bsd/conf/Makefile.template
+@@ -274,7 +274,7 @@
+ 		keydb.o			\
+ 		keysock.o
+ 
+-$(foreach file,$(OBJS_ERROR_CAST_ALIGN),$(eval $(call add_perfile_cflags,$(file),-Werror=cast-align)))
++$(foreach file,$(OBJS_ERROR_CAST_ALIGN),$(eval $(call add_perfile_cflags,$(file),-Wcast-align)))
+ 
+ #
+ # Directories for mig generated files
+--- base1/libkern/kxld/kxld_object.h
++++ work/libkern/kxld/kxld_object.h
+@@ -56,7 +56,7 @@
+     u_char *file, u_long size, const char *name,
+     struct kxld_array *section_order,
+     cpu_type_t cputype, cpu_subtype_t cpusubtype, KXLDFlags flags)
+-    __attribute__((nonnull(1,2,4) visibility("hidden")));
++    __attribute__((nonnull(1,2,4), visibility("hidden")));
+ 
+ void kxld_object_clear(KXLDObject *object)
+     __attribute__((nonnull, visibility("hidden")));
+--- base1/osfmk/arm/asm_help.h
++++ work/osfmk/arm/asm_help.h
+@@ -156,13 +156,13 @@
+     mrc     p15, 0, register, c13, c0, 4
+ 
+ #define IncrementPreemptLevel(register, scratch)                      \
+-    ldr     scratch, [register, MACHINE_THREAD_PREEMPT_COUNT]     ;   \
++    ldr     scratch, [register, #MACHINE_THREAD_PREEMPT_COUNT]     ;   \
+     adds    scratch, scratch, #1                                  ;   \
+-    str     scratch, [register, MACHINE_THREAD_PREEMPT_COUNT]     ;
++    str     scratch, [register, #MACHINE_THREAD_PREEMPT_COUNT]     ;
+ 
+ #define DecrementPreemptLevel(register, scratch)                      \
+-    ldr     scratch, [register, MACHINE_THREAD_PREEMPT_COUNT]     ;   \
++    ldr     scratch, [register, #MACHINE_THREAD_PREEMPT_COUNT]     ;   \
+     subs    scratch, scratch, #1                                  ;   \
+-    str     scratch, [register, MACHINE_THREAD_PREEMPT_COUNT]     ;
++    str     scratch, [register, #MACHINE_THREAD_PREEMPT_COUNT]     ;
+ 
+ #endif
+--- base1/osfmk/arm/bcopyinout.s
++++ work/osfmk/arm/bcopyinout.s
+@@ -64,20 +64,20 @@
+     mov     r3, #0
+     LoadThreadRegister(r10)
+     adr     r12, .Lcopyin_fault
+-    str     r12, [r10, TH_RECOVER]
++    str     r12, [r10, #TH_RECOVER]
+     bl      .Lcopyin_guts
+     mov     r11, #0
+-    str     r11, [r10, TH_RECOVER]
++    str     r11, [r10, #TH_RECOVER]
+     mov     r0, #0
+     ldmfd   sp!,{r10,r11,pc}
+ 
+ .Lcopyin_fault:
+     mov     r11, #0
+-    str     r11, [r10, TH_RECOVER]
++    str     r11, [r10, #TH_RECOVER]
+ 	mov	r0, #0xE    /* EFAULT */
+ 	cmp	r3, #0x00
+-	ldmgtfd	sp!, {r4-r7}		/* r3 > 0 Restore r4-r7 */
+-	ldmltfd	sp!, {r4-r9}		/* r3 < 0 Restore r4-r9 */
++	ldmfdgt	sp!, {r4-r7}		/* r3 > 0 Restore r4-r7 */
++	ldmfdlt	sp!, {r4-r9}		/* r3 < 0 Restore r4-r9 */
+ 	ldmfd	sp!, {r10-r11, pc}
+ 
+ .Lcopyin_guts:
+@@ -110,7 +110,7 @@
+ 
+ 	/* Quad-align the destination buffer */
+ 	tst	r1, #0x07		/* Already quad aligned? */
+-	ldrnet	ip, [r0], #0x04
++	ldrtne	ip, [r0], #0x04
+ 	strne	ip, [r1], #0x04
+ 	subne	r2, r2, #0x04
+ 	stmfd	sp!, {r4-r9}		/* Free up some registers */
+@@ -179,7 +179,7 @@
+ 
+ .Lcopyin_w_lessthan128:
+ 	adds	r2, r2, #0x80		/* Adjust for extra sub */
+-	ldmeqfd	sp!, {r4-r9}
++	ldmfdeq	sp!, {r4-r9}
+ 	RETeq
+ 	subs	r2, r2, #0x20
+ 	blt	.Lcopyin_w_lessthan32
+@@ -204,7 +204,7 @@
+ 
+ .Lcopyin_w_lessthan32:
+ 	adds	r2, r2, #0x20		/* Adjust for extra sub */
+-	ldmeqfd	sp!, {r4-r9}
++	ldmfdeq	sp!, {r4-r9}
+ 	RETeq				/* Return now if done */
+ 
+ 	and	r4, r2, #0x18
+@@ -238,17 +238,17 @@
+ 
+ .Lcopyin_w_less_than8:
+ 	subs	r2, r2, #0x04
+-	ldrget	ip, [r0], #0x04
++	ldrtge	ip, [r0], #0x04
+ 	strge	ip, [r1], #0x04
+ 	RETeq				/* Return now if done */
+ 	addlt	r2, r2, #0x04
+ 	ldrbt	ip, [r0], #0x01
+ 	cmp	r2, #0x02
+-	ldrgebt	r2, [r0], #0x01
++	ldrbtge	r2, [r0], #0x01
+ 	strb	ip, [r1], #0x01
+-	ldrgtbt	ip, [r0]
+-	strgeb	r2, [r1], #0x01
+-	strgtb	ip, [r1]
++	ldrbtgt	ip, [r0]
++	strbge	r2, [r1], #0x01
++	strbgt	ip, [r1]
+ 	RET
+ 
+ /*
+@@ -303,7 +303,7 @@
+ 	bge	.Lcopyin_bad1_loop16
+ 
+ 	adds	r2, r2, #0x10
+-	ldmeqfd	sp!, {r4-r7}
++	ldmfdeq	sp!, {r4-r7}
+ 	RETeq				/* Return now if done */
+ 	subs	r2, r2, #0x04
+ 	sublt	r0, r0, #0x03
+@@ -364,7 +364,7 @@
+ 	bge	.Lcopyin_bad2_loop16
+ 
+ 	adds	r2, r2, #0x10
+-	ldmeqfd	sp!, {r4-r7}
++	ldmfdeq	sp!, {r4-r7}
+ 	RETeq				/* Return now if done */
+ 	subs	r2, r2, #0x04
+ 	sublt	r0, r0, #0x02
+@@ -425,7 +425,7 @@
+ 	bge	.Lcopyin_bad3_loop16
+ 
+ 	adds	r2, r2, #0x10
+-	ldmeqfd	sp!, {r4-r7}
++	ldmfdeq	sp!, {r4-r7}
+ 	RETeq				/* Return now if done */
+ 	subs	r2, r2, #0x04
+ 	sublt	r0, r0, #0x01
+@@ -483,21 +483,21 @@
+     LoadThreadRegister(r10)
+     mov     r3, #0
+     adr     r12, .Lcopyout_fault
+-    ldr     r11, [r10, TH_RECOVER]
+-    str     r12, [r10, TH_RECOVER]
++    ldr     r11, [r10, #TH_RECOVER]
++    str     r12, [r10, #TH_RECOVER]
+     bl  .Lcopyout_guts
+     mov     r11, #0
+-    str     r11, [r10, TH_RECOVER]
++    str     r11, [r10, #TH_RECOVER]
+     mov r0, #0
+     ldmfd   sp!,{r10,r11,pc}
+ 
+ .Lcopyout_fault:
+     mov     r11, #0
+-    str     r11, [r10, TH_RECOVER]
++    str     r11, [r10, #TH_RECOVER]
+ 	mov r0, #0x0e
+ 	cmp	r3, #0x00
+-	ldmgtfd	sp!, {r4-r7}		/* r3 > 0 Restore r4-r7 */
+-	ldmltfd	sp!, {r4-r9}		/* r3 < 0 Restore r4-r9 */
++	ldmfdgt	sp!, {r4-r7}		/* r3 > 0 Restore r4-r7 */
++	ldmfdlt	sp!, {r4-r9}		/* r3 < 0 Restore r4-r9 */
+ 	ldmfd	sp!, {r10-r11, pc}
+ 
+ .Lcopyout_guts:
+@@ -532,7 +532,7 @@
+ 	tst	r0, #0x07		/* Already quad aligned? */
+ 	ldrne	ip, [r0], #0x04
+ 	subne	r2, r2, #0x04
+-	strnet	ip, [r1], #0x04
++	strtne	ip, [r1], #0x04
+ 	
+ 	stmfd	sp!, {r4-r9}		/* Free up some registers */
+ 	mov	r3, #-1			/* Signal restore r4-r9 */
+@@ -600,7 +600,7 @@
+ 
+ .Lcopyout_w_lessthan128:
+ 	adds	r2, r2, #0x80		/* Adjust for extra sub */
+-	ldmeqfd	sp!, {r4-r9}
++	ldmfdeq	sp!, {r4-r9}
+ 	RETeq				/* Return now if done */
+ 	subs	r2, r2, #0x20
+ 	blt	.Lcopyout_w_lessthan32
+@@ -625,7 +625,7 @@
+ 
+ .Lcopyout_w_lessthan32:
+ 	adds	r2, r2, #0x20		/* Adjust for extra sub */
+-	ldmeqfd	sp!, {r4-r9}
++	ldmfdeq	sp!, {r4-r9}
+ 	RETeq				/* Return now if done */
+ 
+ 	and	r4, r2, #0x18
+@@ -660,16 +660,16 @@
+ .Lcopyout_w_less_than8:
+ 	subs	r2, r2, #0x04
+ 	ldrge	ip, [r0], #0x04
+-	strget	ip, [r1], #0x04
++	strtge	ip, [r1], #0x04
+ 	RETeq				/* Return now if done */
+ 	addlt	r2, r2, #0x04
+ 	ldrb	ip, [r0], #0x01
+ 	cmp	r2, #0x02
+-	ldrgeb	r2, [r0], #0x01
++	ldrbge	r2, [r0], #0x01
+ 	strbt	ip, [r1], #0x01
+-	ldrgtb	ip, [r0]
+-	strgebt	r2, [r1], #0x01
+-	strgtbt	ip, [r1]
++	ldrbgt	ip, [r0]
++	strbtge	r2, [r1], #0x01
++	strbtgt	ip, [r1]
+ 	RET
+ 
+ /*
+@@ -724,7 +724,7 @@
+ 	bge	.Lcopyout_bad1_loop16
+ 
+ 	adds	r2, r2, #0x10
+-	ldmeqfd	sp!, {r4-r7}
++	ldmfdeq	sp!, {r4-r7}
+ 	RETeq				/* Return now if done */
+ 	subs	r2, r2, #0x04
+ 	sublt	r0, r0, #0x03
+@@ -785,7 +785,7 @@
+ 	bge	.Lcopyout_bad2_loop16
+ 
+ 	adds	r2, r2, #0x10
+-	ldmeqfd	sp!, {r4-r7}
++	ldmfdeq	sp!, {r4-r7}
+ 	RETeq				/* Return now if done */
+ 	subs	r2, r2, #0x04
+ 	sublt	r0, r0, #0x02
+@@ -846,7 +846,7 @@
+ 	bge	.Lcopyout_bad3_loop16
+ 
+ 	adds	r2, r2, #0x10
+-	ldmeqfd	sp!, {r4-r7}
++	ldmfdeq	sp!, {r4-r7}
+ 	RETeq				/* Return now if done */
+ 	subs	r2, r2, #0x04
+ 	sublt	r0, r0, #0x01
+@@ -947,7 +947,7 @@
+    LoadThreadRegister(r4)
+ 
+ 	adr	r5, .Lcopystrfault
+-	str	r5, [r4, TH_RECOVER]
++	str	r5, [r4, #TH_RECOVER]
+ 
+ 1:	ldrbt	r5, [r0], #0x0001
+ 	add	r6, r6, #0x00000001
+@@ -957,7 +957,7 @@
+ 	bne	1b
+ 
+ 	mov	r0, #0x00000000
+-	str	r0, [r4, TH_RECOVER]
++	str	r0, [r4, #TH_RECOVER]
+ 
+ 	teq	r5, #0x00000000
+ 	moveq	r0, #0x00000000
+@@ -988,7 +988,7 @@
+     LoadThreadRegister(r4)
+ 
+ 	adr	r5, .Lcopystrfault
+-	str	r5, [r4, TH_RECOVER]
++	str	r5, [r4, #TH_RECOVER]
+ 
+ 1:	ldrb	r5, [r0], #0x0001
+ 	add	r6, r6, #0x00000001
+@@ -998,7 +998,7 @@
+ 	bne	1b
+ 
+ 	mov	r0, #0x00000000
+-	str	r0, [r4, TH_RECOVER]
++	str	r0, [r4, #TH_RECOVER]
+ 
+ 	teq	r5, #0x00000000
+ 	moveq	r0, #0x00000000
+@@ -1013,7 +1013,7 @@
+ /* A fault occurred during the copy */
+ .Lcopystrfault:
+ 	mov	r1, #0x00000000
+-	str	r1, [r4, TH_RECOVER]
++	str	r1, [r4, #TH_RECOVER]
+ 	RESTORE_REGS
+     bx      lr
+ 
+@@ -1037,9 +1037,9 @@
+ .Lcopyio_copy2:
+     subs    r2, r2, #2
+     ldrb    r3, [r0], #1
+-    ldrplb  r12, [r0], #1
++    ldrbpl  r12, [r0], #1
+     strb    r3, [r0], #1
+-    strplb  r12, [r1], #1
++    strbpl  r12, [r1], #1
+     bhi     .Lcopyio_copy2
+ .Lcopyio_exit:
+     movs    r0, #0
+@@ -1058,8 +1058,8 @@
+ 	stmfd	sp!,{r4}
+ 	adr 	r3, _copyinframe_error
+ 	LoadThreadRegister(r12)
+-	ldr 	r4, [r12, TH_RECOVER]
+-	str 	r3, [r12, TH_RECOVER]
++	ldr 	r4, [r12, #TH_RECOVER]
++	str 	r3, [r12, #TH_RECOVER]
+ 	ldmia	r0, {r2,r3}
+ 	stmia 	r1, {r2,r3}
+ _copyinframe_success:
+--- base1/osfmk/arm/cswitch.s
++++ work/osfmk/arm/cswitch.s
+@@ -43,7 +43,7 @@
+ EnterARM(Call_continuation)
+     /* Set the new stack pointer. */
+     LoadThreadRegister(r12)
+-    ldr     sp, [r12, TH_PCB_ISS]
++    ldr     sp, [r12, #TH_PCB_ISS]
+ 
+     /* Zero out frame pointer */
+     mov     r7, #0
+@@ -70,10 +70,10 @@
+ EnterARM(Switch_context)
+     /* Switch context to the new thread and save the continuation. */
+     teq     r1, #0
+-    strne   r1, [r0, TH_CONTINUATION]
++    strne   r1, [r0, #TH_CONTINUATION]
+ 
+     /* Only store registers if there is a continuation */
+-    ldreq   r3, [r0, TH_PCB_ISS]
++    ldreq   r3, [r0, #TH_PCB_ISS]
+     addeq   r3, r3, #16
+     stmiaeq r3!, {r4-lr}
+ 
+@@ -84,11 +84,11 @@
+     /* Set old/new threads */
+     mcr     p15, 0, r2, c13, c0, 4
+ 
+-    ldr     r3, [r2, MACHINE_THREAD_CTHREAD_SELF]
++    ldr     r3, [r2, #MACHINE_THREAD_CTHREAD_SELF]
+     mcr     p15, 0, r3, c13, c0, 3
+ 
+     /* Load registers and go. */
+-    ldr     r3, [r2, TH_PCB_ISS]
++    ldr     r3, [r2, #TH_PCB_ISS]
+     add     r3, r3, #16
+     ldmia   r3!, {r4-lr}
+ 
+@@ -115,11 +115,11 @@
+     mcr     p15, 0, r0, c13, c0, 4
+ 
+     /* Set cthread value */
+-    ldr     r1, [r0, MACHINE_THREAD_CTHREAD_SELF]
++    ldr     r1, [r0, #MACHINE_THREAD_CTHREAD_SELF]
+     mrc     p15, 0, r2, c13, c0, 3
+ 
+     /* Load registers and go. */
+-    ldr     r3, [r0, TH_PCB_ISS]
++    ldr     r3, [r0, #TH_PCB_ISS]
+     mov     r0, #0
+ 
+     add     r3, r3, #16
+@@ -132,7 +132,7 @@
+ EnterARM(thread_syscall_return)
+     cpsid   i
+     LoadThreadRegister(r12)
+-    ldr     r4, [r12, TH_PCB_USS]
++    ldr     r4, [r12, #TH_PCB_USS]
+     str     r0, [r4]
+     b       thread_return_join
+ 
+@@ -150,8 +150,8 @@
+     /* Check for pending ast */
+     LoadThreadRegister(r12)
+ 
+-    ldr     r8, [r12, MACHINE_THREAD_CPU_DATA]
+-    ldr     r5, [r8, CPU_PENDING_AST]
++    ldr     r8, [r12, #MACHINE_THREAD_CPU_DATA]
++    ldr     r5, [r8, #CPU_PENDING_AST]
+ 
+     cmp     r5, #0
+     beq     return_to_user
+@@ -167,7 +167,7 @@
+ return_to_user:
+     /* Restore registers */
+     LoadThreadRegister(r12)
+-    ldr     sp, [r12, TH_PCB_USS]
++    ldr     sp, [r12, #TH_PCB_USS]
+     ldr     r0, [sp, #0x40]
+ 
+     msr     spsr_cxsf, r0
+--- base1/osfmk/arm/locore.s
++++ work/osfmk/arm/locore.s
+@@ -85,21 +85,21 @@
+      * Create a dumb mapping for right now. This mapping lies
+      * at the top of kernel data.
+      */
+-    ldr     r4, [r0, BOOT_ARGS_TOP_OF_KERNEL]
+-    ldr     r10, [r0, BOOT_ARGS_VIRTBASE]
+-    ldr     r11, [r0, BOOT_ARGS_PHYSBASE]
++    ldr     r4, [r0, #BOOT_ARGS_TOP_OF_KERNEL]
++    ldr     r10, [r0, #BOOT_ARGS_VIRTBASE]
++    ldr     r11, [r0, #BOOT_ARGS_PHYSBASE]
+ 
+     /* Is it bootArgs revision 3? */
+-    ldrh    r12, [r0, BOOT_ARGS_VERSION]
++    ldrh    r12, [r0, #BOOT_ARGS_VERSION]
+     cmp     r12, #3
+ 
+     /* Align the memory size to 1MB for compatibility. */
+-    ldreq   r5, [r0, BOOT_ARGS_MEMSIZE]
++    ldreq   r5, [r0, #BOOT_ARGS_MEMSIZE]
+     andeq   r5, r5, #0xFFF000000
+-    streq   r5, [r0, BOOT_ARGS_MEMSIZE]
++    streq   r5, [r0, #BOOT_ARGS_MEMSIZE]
+ 
+     /* Load memory size value after fixup. */
+-    ldr     r12, [r0, BOOT_ARGS_MEMSIZE]
++    ldr     r12, [r0, #BOOT_ARGS_MEMSIZE]
+ 
+     /* MMU cacheability value. */
+     orr     r5, r4, #0x18
+@@ -242,9 +242,9 @@
+  */
+ EnterARM(sleep_test)
+     /* Get physical base. */
+-    ldr     r8, [r1, BOOT_ARGS_PHYSBASE]
+-    ldr     r9, [r1, BOOT_ARGS_VIRTBASE]
+-    ldr     r4, [r1, BOOT_ARGS_TOP_OF_KERNEL]
++    ldr     r8, [r1, #BOOT_ARGS_PHYSBASE]
++    ldr     r9, [r1, #BOOT_ARGS_VIRTBASE]
++    ldr     r4, [r1, #BOOT_ARGS_TOP_OF_KERNEL]
+ 
+     /* Set new page tables. (kernel bootstrap page table) */
+     orr     r6, r4, #0x18
+@@ -255,7 +255,7 @@
+     add     r4, r4, r9
+ 
+     /* Create boot page table entry for trampoline. */
+-    ldr     r10, [r1, BOOT_ARGS_MEMSIZE]
++    ldr     r10, [r1, #BOOT_ARGS_MEMSIZE]
+     mov     r6, #0xE
+     mov     r1, #1
+     orr     r6, r6, r1, lsl#10
+--- base1/osfmk/arm/machine_routines_asm.s
++++ work/osfmk/arm/machine_routines_asm.s
+@@ -116,8 +116,8 @@
+ 
+ astloop:
+     LoadThreadRegister(r12)
+-    ldr     r1, [r12, MACHINE_THREAD_CPU_DATA]
+-    ldr     r0, [r1, CPU_PENDING_AST]
++    ldr     r1, [r12, #MACHINE_THREAD_CPU_DATA]
++    ldr     r0, [r1, #CPU_PENDING_AST]
+ 
+     stmfd   sp!,{r0,r2,r7,lr}
+     bl      _get_preemption_level
+@@ -181,7 +181,7 @@
+  */
+ EnterARM(get_preemption_level)
+     LoadThreadRegister(r12)
+-    ldr     r0, [r12, MACHINE_THREAD_PREEMPT_COUNT]
++    ldr     r0, [r12, #MACHINE_THREAD_PREEMPT_COUNT]
+     bx      lr
+ 
+ /**
+@@ -194,9 +194,9 @@
+ EnterARM(enable_preemption)
+     /* Get thread ID */
+     LoadThreadRegister(r12)
+-    ldr     r2, [r12, MACHINE_THREAD_PREEMPT_COUNT]
++    ldr     r2, [r12, #MACHINE_THREAD_PREEMPT_COUNT]
+     subs    r2, r2, #1
+-    strne   r2, [r12, MACHINE_THREAD_PREEMPT_COUNT]
++    strne   r2, [r12, #MACHINE_THREAD_PREEMPT_COUNT]
+     bxne    lr
+ 
+     /* Preempt. */
+@@ -205,13 +205,13 @@
+     /* Check for interrupts */
+     mrs     r3, cpsr
+     tst     r3, #0x80
+-    strne   r2, [r12, MACHINE_THREAD_PREEMPT_COUNT]
++    strne   r2, [r12, #MACHINE_THREAD_PREEMPT_COUNT]
+     bxne    lr
+ 
+     /* Get CPU data and add an AST. */
+-    ldr     r1, [r12, MACHINE_THREAD_CPU_DATA]
+-    ldr     r0, [r1, CPU_PENDING_AST]
+-    str     r2, [r12, MACHINE_THREAD_PREEMPT_COUNT]
++    ldr     r1, [r12, #MACHINE_THREAD_CPU_DATA]
++    ldr     r0, [r1, #CPU_PENDING_AST]
++    str     r2, [r12, #MACHINE_THREAD_PREEMPT_COUNT]
+ 
+     ands    r1, r0, #4
+     bne     __preempt
+--- base1/osfmk/arm/traps_lo.s
++++ work/osfmk/arm/traps_lo.s
+@@ -65,7 +65,7 @@
+ 
+     /* Usermode undefined, maybe it's a VFP instruction, HUH?! */
+     LoadThreadRegister(sp)
+-    ldr     sp, [sp, TH_PCB_USS]
++    ldr     sp, [sp, #TH_PCB_USS]
+     stmea   sp, {r0-lr}^
+ 
+     str     lr, [sp, #0x3C]
+@@ -76,7 +76,7 @@
+     /* Change to supervisor */
+     cpsid   i, #0x13
+     LoadThreadRegister(r1)
+-    ldr     sp, [r1, TH_PCB_ISS]
++    ldr     sp, [r1, #TH_PCB_ISS]
+     blx     _sleh_undef
+     b       _thread_exception_return
+ 
+@@ -118,7 +118,7 @@
+ 
+     /* Save current registers and spsr */
+     LoadThreadRegister(sp)
+-    ldr     sp, [sp, TH_PCB_USS]
++    ldr     sp, [sp, #TH_PCB_USS]
+     stmea   sp, {r0-lr}^
+ 
+     str     lr, [sp, #0x3C]
+@@ -128,7 +128,7 @@
+     mov     r8, sp
+ 
+     LoadThreadRegister(sp)
+-    ldr     sp, [sp, TH_PCB_ISS]
++    ldr     sp, [sp, #TH_PCB_ISS]
+ 
+     mov     r11, r12
+     cpsie   i
+@@ -221,7 +221,7 @@
+     /* Get the current cthread value and return to user. */
+     blx     _thread_get_cthread_self
+     LoadThreadRegister(r1)
+-    ldr     r1, [r1, TH_PCB_USS]
++    ldr     r1, [r1, #TH_PCB_USS]
+     str     r0, [r1]
+     bl      _thread_exception_return
+     mov     r0, #0x83
+@@ -246,7 +246,7 @@
+ prefetch_abort_in_user:
+     /* Oh well, not now. */
+     LoadThreadRegister(sp)
+-    ldr     sp, [sp, TH_PCB_USS]
++    ldr     sp, [sp, #TH_PCB_USS]
+     stmea   sp, {r0-lr}^
+ 
+     /* Save lr */
+@@ -270,7 +270,7 @@
+     mov     r0, sp
+ 
+     LoadThreadRegister(r1)
+-    ldr     sp, [r1, TH_PCB_ISS]
++    ldr     sp, [r1, #TH_PCB_ISS]
+ 
+     mov     r1, #3      /* Prefetch Abort */
+     blx     _sleh_abort
+@@ -333,7 +333,7 @@
+ data_abort_crash_in_usermode:
+     /* Oh well, not now. */
+     LoadThreadRegister(sp)
+-    ldr     sp, [sp, TH_PCB_USS]
++    ldr     sp, [sp, #TH_PCB_USS]
+     stmea   sp, {r0-lr}^
+ 
+     /* Save lr */
+@@ -357,7 +357,7 @@
+     cpsid   i, #0x13
+ 
+     LoadThreadRegister(r1)
+-    ldr     sp, [r1, TH_PCB_ISS]
++    ldr     sp, [r1, #TH_PCB_ISS]
+ 
+     mov     r1, #4      /* Data Abort */
+     blx     _sleh_abort
+@@ -428,7 +428,7 @@
+ 
+ irqhandler_from_user:
+     LoadThreadRegister(sp)
+-    ldr     sp, [sp, TH_PCB_USS]
++    ldr     sp, [sp, #TH_PCB_USS]
+     stmea   sp, {r0-lr}^
+     str     lr, [sp, #0x3C]
+     mrs     r0, spsr
+@@ -484,7 +484,7 @@
+ 
+     /* Threads. */
+     LoadThreadRegister(r12)
+-    ldr     r0, [r12, MACHINE_THREAD_PREEMPT_COUNT]
++    ldr     r0, [r12, #MACHINE_THREAD_PREEMPT_COUNT]
+ 
+     /* Preempt thread if necessary */
+     bne     restore_kernel_context
+@@ -527,7 +527,7 @@
+ irq_restore_user:
+     cpsid   i, #0x13
+     LoadThreadRegister(sp)
+-    ldr     sp, [sp, TH_PCB_ISS]
++    ldr     sp, [sp, #TH_PCB_ISS]
+     b       _thread_exception_return
+ 
+ return_to_kernel:
+@@ -543,7 +543,7 @@
+ 
+     /* Check preemption count */
+     LoadThreadRegister(r12)
+-    ldr     r0, [r12, MACHINE_THREAD_PREEMPT_COUNT]
++    ldr     r0, [r12, #MACHINE_THREAD_PREEMPT_COUNT]
+     cmp     r0, #0
+     bne     restart_kernel_execution
+ 
+--- base1/osfmk/vm/vm_pageout.c
++++ work/osfmk/vm/vm_pageout.c
+@@ -3022,7 +3022,7 @@
+  * called once per-second via "compute_averages"
+  */
+ void
+-compute_pageout_gc_throttle()
++compute_pageout_gc_throttle(__unused void *arg)
+ {
+ 	if (vm_pageout_considered_page != vm_pageout_considered_page_last) {
+ 

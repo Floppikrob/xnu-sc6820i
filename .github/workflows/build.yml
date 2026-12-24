@@ -44,5 +44,8 @@ jobs:
         if: always()
         with:
           name: build-log
-          path: build.log
+          path: |
+            build.log
+            xnu-src/BUILD/obj/*/mach_kernel*
+            xnu-src/BUILD/obj/*/osfmk/RELEASE/assym.s
           retention-days: 7
