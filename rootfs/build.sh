@@ -12,8 +12,18 @@ F="-arch armv7 -marm -miphoneos-version-min=6.0 -Os -Wall -Wno-unused-function -
 "$CLANG" $F -static -Wl,-e,_start -o "$Q/test/basic" "$K/basic.c"
 "$CLANG" $F -Wl,-dylinker -Wl,-dylinker_install_name,/usr/lib/dyld -Wl,-e,_start -Wl,-image_base,0x2fe00000 -o "$Q/usr/lib/dyld" "$K/dyld.c"
 # The SDK has no armv7 libSystem any more: link against an empty one of our own.
-echo 'void dyld_stub_binder(void) {}' > "$T/stub.c"
-"$CLANG" $F -dynamiclib -install_name /usr/lib/libSystem.B.dylib -o "$T/libSystem.dylib" "$T/stub.c"
+cat > "$T/libSystem.tbd" <<'E'
+--- !tapi-tbd-v3
+archs:           [ armv7 ]
+platform:        ios
+install-name:    /usr/lib/libSystem.B.dylib
+current-version: 1
+compatibility-version: 1
+exports:
+  - archs:       [ armv7 ]
+    symbols:     [ dyld_stub_binder ]
+...
+E
 "$CLANG" $F -L"$T" -lSystem -o "$Q/test/dyn" "$K/dyn.c"
 for f in "$Q/test/basic" "$Q/usr/lib/dyld" "$Q/test/dyn"; do file "$f"; otool -l "$f" | grep -E 'cmd LC|entryoff|  pc|r15'; done
 cp "$R/sbin/launchd" "$Q/sbin/launchd"
