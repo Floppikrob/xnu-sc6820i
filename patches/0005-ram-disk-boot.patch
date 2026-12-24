@@ -1871,6 +1871,16 @@
  //
  //	Now check if we are trying to root on a memory device
  //
+--- base4/osfmk/arm/arm_vm_init.c
++++ work/osfmk/arm/arm_vm_init.c
+@@ -378,6 +378,7 @@
+      * Map them... 
+      */
+     vm_offset_t *vecpt_start = (vm_offset_t *)(first_avail), *vectp, *va_vecpt;
++    bzero((void *) phys_to_virt(vecpt_start), PAGE_SIZE);   /* RAM holds leftovers after a real boot */
+     vectp = (vm_offset_t *)addr_to_tte(phys_to_virt(cpu_ttb), VECTORS_BASE);
+     *vectp = (((uint32_t) vecpt_start) | L1_TYPE_PTE);
+     va_vecpt = (vm_offset_t *)(phys_to_virt(vecpt_start) + pte_offset(VECTORS_BASE));
 --- base4/osfmk/arm/armv/cpufunc-v7.s
 +++ work/osfmk/arm/armv/cpufunc-v7.s
 @@ -48,22 +48,23 @@
@@ -2099,6 +2109,18 @@
          return 0;
  
      /*
+@@ -2349,9 +2350,9 @@
+     virt_begin = *__first_avail;
+ 
+     /*
+-     * Make sure we don't go to the ARM Vector Table.
++     * Stay below the ARM vector table and the shared page after it.
+      */
+-    virt_end = vm_last_addr = 0xFFFFEFFF;
++    virt_end = vm_last_addr = 0xFFFEFFFF;
+ 
+     /*
+      * Set the available page amount. 
 @@ -2852,7 +2853,7 @@
      /*
       * Only low addresses are supported for user pmaps.

@@ -176,6 +176,13 @@ void cmain(void){
     e[FB >> 20] = FB | IO_ATTR; e[(FB >> 20) + 1] = (FB + 0x100000) | IO_ATTR;
     for (u32 i = 0; i < 16; i++) e[0xC45 + i] = (0x84500000u + (i << 20)) | RAM_ATTR;   /* this code */
 
+#ifdef SIM
+    /* A phone's RAM is full of leftovers when the kernel starts: so is this one. */
+    for (u32 p = P2L(top) + 0x4000, end = P2L(PHYS + MEMSZ), x = 0x9E3779B9; p < end; p += 4){
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5; *(volatile u32 *)p = x;
+    }
+    puts_("RAM FILLED\n");
+#endif
 #ifndef SIM
     map(0x10400000); map(0x41000000);
     for (u32 i = 0; i < 3; i++) R(GICD + 0x180 + i * 4) = 0xFFFFFFFF;
