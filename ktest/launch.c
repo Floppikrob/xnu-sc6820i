@@ -121,12 +121,24 @@ static void memory(void)
     }
     puts_("  ok     memory near the end\n");
 }
+/* The sandbox answers iOS programs need: confinement is accepted, a check says "not forbidden", other policies are unknown. */
+static void sandbox(void)
+{
+    u32 answer[2] = { 7, 7 }, ask[14] = { 0 }; int a, b, c;
+    ask[0] = (u32)answer; ask[2] = 1;
+    a = (int)sys(381, (u32)"Sandbox", 1, (u32)ask, 0, 0, 0, 0);
+    b = (int)sys(381, (u32)"Sandbox", 2, (u32)ask, 0, 0, 0, 0);
+    c = (int)sys(381, (u32)"NoSuchThing", 1, (u32)ask, 0, 0, 0, 0);
+    check_r("sandbox", b, a == 0 && b == 0 && !answer[0] && !answer[1] && c != 0);
+    ask[0] = 0x3FFFF000u; b = (int)sys(381, (u32)"Sandbox", 2, (u32)ask, 0, 0, 0, 0);
+    check_r("sandbox, bad address", b, b != 0);
+}
 __attribute__((used)) void start_c(void)
 {
     int kq, r, id[2] = { 0, 0 };
     puts_("launchd checks\n");
     kq = S0(362); check_r("kqueue", kq, kq >= 0);
-    ports(kq); children(kq); sessions(); sockets(kq); memory();
+    ports(kq); children(kq); sessions(); sockets(kq); memory(); sandbox();
     r = S1(50, "root"); check_r("setlogin", r, r == 0 || r == -1); (void)id;
     puts_(bad ? "SOME LAUNCHD CHECKS FAILED\n" : "ALL LAUNCHD CHECKS PASSED\n");
     exit_(bad);

@@ -678,7 +678,7 @@
 +
 +static void log_thread(__unused void *a, __unused wait_result_t w)
 +{
-+    uint32_t i, seq = 0, low = ~0u, at = 0, ticks = 0, end = disk_sim ? 25 * 4 : 75 * 4, first_done = 0;
++    uint32_t i, seq = 0, low = ~0u, at = 0, ticks = 0, end = disk_sim ? 25 * 4 : 240 * 4, first_done = 0;
 +    int r;
 +
 +    lck_mtx_lock(disk_lock);
@@ -4003,3 +4003,39 @@
  
  #define TICKS_PER_SECOND        200
  #define SOURCE_MHZ              26      /* value the vendor kernel assumes for gptimer2 */
+--- base4/security/mac_base.c
++++ work/security/mac_base.c
+@@ -2155,6 +2155,33 @@
+ 	}
+ 
+ done:
++#ifdef BOARD_CONFIG_SC6820I
++	/*
++	 * iOS programs ask Apple's Sandbox policy, which is not part of this kernel, to confine
++	 * themselves and stop when that fails. There is NO confinement here: a request for it is
++	 * accepted, and every question "is this forbidden?" is answered with no.
++	 */
++	if (error == ENOPOLICY && strcmp(target, "Sandbox") == 0) {
++		extern void SC6820i_log(const char *fmt, ...);
++		uint64_t ask, no = 0;
++
++		switch (uap->call) {
++		case 0:				/* use this compiled profile */
++		case 1:				/* use this built-in profile */
++		case 3:				/* a note for the log */
++			error = 0;
++			break;
++		case 2:				/* a check; the first field tells where the answer goes */
++			error = copyin(uap->arg, &ask, sizeof(ask));
++			if (error == 0)
++				error = copyout(&no, (user_addr_t) ask, sizeof(no));
++			break;
++		default:			/* containers and extensions */
++			SC6820i_log("sandbox: call %d is not there", uap->call);
++			break;
++		}
++	}
++#endif
+ 	return (error);
+ }
+ 
