@@ -32,4 +32,4 @@ for r in range(50):
     print(''.join(G.get(bytes(sum(1 << x for x in range(8) if px[(r*16+y)*480+c*8+x] & 0xFFFFFF == 0xFFFFFF) for y in range(16)), '?') for c in range(60)).rstrip())
 for n in ('_debug_buf', '_smsg_bufc', '_msgbufc'):
     if os.path.exists(n + '.mem'):
-        t = open(n + '.mem', 'rb').read().split(b'\0')[0].decode('latin1'); print('----', n, len(t)); print(t[-7000:])
+        t = open(n + '.mem', 'rb').read().split(b'\0')[0].decode('latin1'); print('----', n, len(t)); print(t[-9000:])

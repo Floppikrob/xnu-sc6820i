@@ -21,7 +21,8 @@ jobs:
           pip install -q ziglang==0.17.1 capstone; wait
           gh run download "$RUN" -n build-log -D art; find art -name 'mach_kernel*' -type f -size +1M -exec cp {} kernel/ \;; cp $(find art -name rootfs.img) kernel/
           mkdir -p vol && cp $(find art -name ios.img) vol/ && echo 1 > vol/other && truncate -s 24M disk.bin
-          mkfs.ext4 -q -b 4096 -O ^metadata_csum,^64bit,^orphan_file -d vol disk.bin
+          mkfs.ext4 -q -b 4096 -O ^metadata_csum,^64bit,^orphan_file disk.bin
+          mkdir m && sudo mount -o loop disk.bin m && sudo cp --sparse=never vol/other vol/ios.img m/ && sudo umount m
           cc -Wall -I ext4test -o ext4test.out ext4test/test.c
           ./ext4test.out disk.bin ios.img copy.img && cmp copy.img vol/ios.img && echo "ext4 reader: file is equal"
           ./ext4test.out disk.bin nothing || echo "missing file refused"
