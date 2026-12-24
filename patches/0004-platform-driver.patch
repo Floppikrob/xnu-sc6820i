@@ -144,6 +144,21 @@
      lck->lck_mtx_state = 0;
  
      lck_grp_reference(grp);
+--- base3/osfmk/arm/machine_routines.c
++++ work/osfmk/arm/machine_routines.c
+@@ -265,7 +265,11 @@
+  */
+ int ml_get_max_cpus(void)
+ {
+-    return (machine_info.max_cpus);
++    /*
++     * BSD can ask before the CPU driver has called ml_init_max_cpus. Zero
++     * would leave its per-CPU caches uninitialized, and it then loops forever.
++     */
++    return (machine_info.max_cpus ? machine_info.max_cpus : 1);
+ }
+ 
+ void ml_init_max_cpus(unsigned long max_cpus)
 --- base3/pexpert/arm/pe_sc6820i.c
 +++ work/pexpert/arm/pe_sc6820i.c
 @@ -9,6 +9,8 @@
