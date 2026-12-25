@@ -115,6 +115,12 @@ static void prop(const char *name, const char *val){
     zero(dt, (n + 3) & ~3u); for (u32 i = 0; i < n; i++) ((volatile u8 *)dt)[i] = (u8)val[i];
     dt += (n + 3) & ~3u;
 }
+static void propn(const char *name, const u8 *val, u32 n){     /* n is a multiple of 4 */
+    zero(dt, 32); for (u32 i = 0; name[i]; i++) ((volatile u8 *)dt)[i] = (u8)name[i];
+    dt += 32; w32(n);
+    for (u32 i = 0; i < n; i++) ((volatile u8 *)dt)[i] = val[i];
+    dt += n;
+}
 static void prop2(const char *name, u32 a, u32 b){
     zero(dt, 32); for (u32 i = 0; name[i]; i++) ((volatile u8 *)dt)[i] = (u8)name[i];
     dt += 32; w32(8); w32(a); w32(b);
@@ -147,13 +153,17 @@ void cmain(void){
 
     u32 args = P2L(V2P(KERNEL_END)), tree = args + 0x1000; dt = tree;
     zero(args, 0x4000);
-    node(4, 2);
+    node(4, 3);
     prop("name", "device-tree"); prop("compatible", "GT-S7262"); prop("model", "GT-S7262"); prop("device_type", "bootrom");
     u32 rd = (V2P(KERNEL_END) + 0x4000 + 4095) & ~4095u, rdlen = rootfs[0] << 12;
-    node(2, 1); prop("name", "chosen"); prop("firmware-version", "sc6820i-loader");
+    static const u8 one[4] = {1, 0, 0, 0};
+    node(3, 1); prop("name", "chosen"); prop("firmware-version", "sc6820i-loader"); propn("display-scale", one, 4);
     node(2, 0); prop("name", "memory-map"); prop2("RAMDisk", rd, rdlen);
     node(1, 1); prop("name", "cpus");
     node(3, 0); prop("name", "cpu0"); prop("device_type", "cpu"); prop("state", "running");
+    /* iOS tells the models apart by this number; without it it picks the fonts of another iPhone. This one: iPhone2,1 */
+    static const u8 id[20] = {0x87,0x84,0xae,0x8d,0x70,0x66,0xb0,0xf0,0x13,0x6b,0xe9,0x1d,0xcf,0xe6,0x32,0xa4,0x36,0xff,0xd6,0xfb};
+    node(2, 0); prop("name", "product"); propn("product-id", id, 20);
     u32 dtlen = dt - tree, top = (rd + rdlen + 0x3FFF) & ~0x3FFFu;
     zero(P2L(rd), rdlen);
     const u8 *pages = (const u8 *)(rootfs + 2 + rootfs[1]);
