@@ -2198,6 +2198,42 @@
  	/*
  	 * If a thread in this task has already
  	 * called exit(), then halt any others
+--- base4/bsd/kern/kern_sig.c
++++ work/bsd/kern/kern_sig.c
+@@ -1128,7 +1128,7 @@
+ 
+ 
+ int 
+-__pthread_kill(__unused proc_t p, struct __pthread_kill_args *uap,
++__pthread_kill(proc_t p, struct __pthread_kill_args *uap,
+ 	       __unused int32_t *retval) 
+ {
+ 	thread_t target_act;
+@@ -1152,6 +1152,24 @@
+ 		goto out;
+ 	}
+ 
++#ifdef BOARD_CONFIG_SC6820I
++	/* a program gives up (abort): who called it? The frames are those of the calling thread. */
++	if (signum == SIGABRT && target_act == current_thread()) {
++		extern void SC6820i_log(const char *fmt, ...);
++		extern void *find_user_regs(thread_t);
++		uint32_t *r = (uint32_t *) find_user_regs(target_act), frame[2], fp = r[7], k;
++
++		SC6820i_log("%d %s GIVES UP pc %x lr %x", p->p_pid, p->p_comm, r[15], r[14]);
++		for (k = 0; k < 40 && fp && !(fp & 3); k++) {
++			if (copyin((user_addr_t) fp, frame, sizeof(frame)))
++				break;
++			SC6820i_log("  from %x", frame[1]);
++			if (frame[0] <= fp)
++				break;
++			fp = frame[0];
++		}
++	}
++#endif
+ 	if (signum)
+ 		psignal_uthread(target_act, signum);
+ out:
 --- base4/bsd/kern/proc_info.c
 +++ work/bsd/kern/proc_info.c
 @@ -159,6 +159,32 @@
@@ -3576,19 +3612,40 @@
  void cnputc_unbuffered(char c) {
 --- base4/osfmk/ipc/mach_msg.c
 +++ work/osfmk/ipc/mach_msg.c
-@@ -110,6 +110,11 @@
+@@ -110,6 +110,32 @@
  
  #include <sys/kdebug.h>
  
 +#ifdef BOARD_CONFIG_SC6820I
 +extern void SC6820i_log(const char *fmt, ...);
 +extern const char *SC6820i_traced(int *pid);
++
++/* Messages of programs for syslogd carry their text out of line: it goes into our log as well. */
++static void
++SC6820i_log_syslog(int pid, const char *name, uint32_t *m, mach_msg_size_t size)
++{
++	char text[161];
++	uint32_t at, n, i;
++
++	if (m[5] != 118 || !(m[0] & MACH_MSGH_BITS_COMPLEX) || size < 40 || m[6] != 1)
++		return;
++	for (at = 0; at < m[8] && at < 1600; at += n) {
++		n = m[8] - at < sizeof(text) - 1 ? m[8] - at : sizeof(text) - 1;
++		if (copyin((user_addr_t) m[7] + at, text, n))
++			break;
++		for (i = 0; i < n; i++)
++			if (text[i] == 0 || text[i] == '\n')
++				text[i] = ' ';
++		text[n] = 0;
++		SC6820i_log("%d %s SAYS %s", pid, name, text);
++	}
++}
 +#endif
 +
  
  #ifndef offsetof
  #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
-@@ -329,11 +334,31 @@
+@@ -329,11 +355,31 @@
  		}
  		goto out;
  	}
@@ -3620,7 +3677,7 @@
  	return mr;
  }
  
-@@ -418,8 +443,22 @@
+@@ -418,8 +464,24 @@
  		if (mr != MACH_MSG_SUCCESS)
  			return mr;
  
@@ -3633,6 +3690,8 @@
 +			if (name)
 +				SC6820i_log("%d %s sends %d to %x reply %x size %d options %x bits %x", pid, name,
 +					m[5], m[2], m[3], send_size, option, m[0]);
++			if (name)
++				SC6820i_log_syslog(pid, name, m, send_size);
 +		}
 +#endif
  		mr = ipc_kmsg_copyin(kmsg, space, map, option & MACH_SEND_NOTIFY);
@@ -3643,7 +3702,7 @@
  			ipc_kmsg_free(kmsg);
  			return mr;
  		}
-@@ -487,11 +526,16 @@
+@@ -487,11 +549,16 @@
  mach_msg_trap(
  	struct mach_msg_overwrite_trap_args *args)
  {

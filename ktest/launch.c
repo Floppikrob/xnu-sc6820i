@@ -146,12 +146,20 @@ static void guarded(void)
     r = (int)sys(441, (u32)"/dev/null", (u32)none, 15, 0x1000002, 0600, 0, 0); check_r("no guard", r, r < 0 || r > 100);
     r = (int)sys(441, (u32)"/dev/null", (u32)guard, 15, 2, 0600, 0, 0); check_r("no close on exec", r, r < 0 || r > 100);
 }
+/* A message for the system log: its text is out of line and must show up in the kernel's log. */
+static void syslog_text(void)
+{
+    static const char text[] = "[Sender ktest] [Message THE TEXT ARRIVED]";
+    u32 port = new_port(1), r, m[13] = { 0 };
+    m[0] = 0x80000014; m[1] = 52; m[2] = port; m[5] = 118; m[6] = 1; m[7] = (u32)text; m[8] = sizeof(text); m[9] = 0x01000100;
+    r = msg_(m, 1, 52, 0, 0, 0); check_r("syslog text", (int)r, r == 0);
+}
 __attribute__((used)) void start_c(void)
 {
     int kq, r, id[2] = { 0, 0 };
     puts_("launchd checks\n");
     kq = S0(362); check_r("kqueue", kq, kq >= 0);
-    ports(kq); children(kq); sessions(); sockets(kq); memory(); sandbox(); guarded();
+    ports(kq); children(kq); sessions(); sockets(kq); memory(); sandbox(); guarded(); syslog_text();
     r = S1(50, "root"); check_r("setlogin", r, r == 0 || r == -1); (void)id;
     puts_(bad ? "SOME LAUNCHD CHECKS FAILED\n" : "ALL LAUNCHD CHECKS PASSED\n");
     exit_(bad);
