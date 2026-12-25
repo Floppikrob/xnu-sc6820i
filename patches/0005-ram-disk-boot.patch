@@ -158,7 +158,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,645 @@
+@@ -0,0 +1,678 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. Only ios0 can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -226,7 +226,15 @@
 + */
 +#define LOG_SECTORS     8192
 +#define LOG_PLACES      8
++/*
++ * The end of a place holds up to eight pictures of what iOS showed, 320x480 in
++ * 16 bits. Words 8 to 15 of sector 0 say which picture since the start each is.
++ */
++#define PIC_COUNT       8
++#define PIC_SECTORS     600
++#define LOG_TEXT        (LOG_SECTORS - PIC_COUNT * PIC_SECTORS)
 +static uint32_t log_first, log_places, log_at;
++static uint32_t pic_shown[PIC_COUNT];
 +
 +/* The simulator has no such controller: make up a partition table and numbered sectors. */
 +static void sim_read(uint32_t sector, uint32_t blocks, uint32_t *to)
@@ -638,7 +646,29 @@
 +extern void SC6820i_recovery_next(void);
 +extern void SC6820i_pulse(void);
 +extern void SC6820i_boot_cells(int set);
++extern uint32_t SC6820i_screen_count(void);
++extern void SC6820i_screen_copy(uint16_t *to, uint32_t first, uint32_t n);
 +static uint32_t log_done;
++
++/* Keeps the last picture of every part of the run. */
++static void log_picture(uint32_t slot)
++{
++    static uint32_t last;
++    uint32_t i, n, shown = SC6820i_screen_count();
++
++    if (shown == last || slot >= PIC_COUNT)
++        return;
++    lck_mtx_lock(disk_lock);
++    for (i = 0; i < PIC_SECTORS; i += n) {
++        n = PIC_SECTORS - i < EMMC_MAX_BLOCKS ? PIC_SECTORS - i : EMMC_MAX_BLOCKS;
++        SC6820i_screen_copy((uint16_t *) bounce, i * 256, n * 256);
++        if (disk_write(log_at + LOG_TEXT + slot * PIC_SECTORS + i, n))
++            break;
++    }
++    lck_mtx_unlock(disk_lock);
++    last = shown;
++    pic_shown[slot] = shown;
++}
 +
 +static void log_restart(__unused void *a, __unused wait_result_t w)
 +{
@@ -650,7 +680,7 @@
 +static int log_flush(uint32_t seq)
 +{
 +    static uint32_t used, rest[128], shown_lost;
-+    uint32_t in = used & 511, room = (LOG_SECTORS - 1) * 512 - used, n, lost, r = 0;
++    uint32_t in = used & 511, room = (LOG_TEXT - 1) * 512 - used, n, lost, r = 0;
 +
 +    if (room > sizeof(bounce) - in)
 +        room = sizeof(bounce) - in;
@@ -670,6 +700,7 @@
 +        bzero(bounce, 512);
 +        bcopy("STARLOG1", bounce, 8);
 +        bounce[2] = seq; bounce[3] = used; bounce[4] = lost; bounce[5] = log_done;
++        bcopy(pic_shown, bounce + 8, sizeof(pic_shown));
 +        r = disk_write(log_at, 1);
 +    }
 +    lck_mtx_unlock(disk_lock);
@@ -718,6 +749,8 @@
 +        }
 +        (void) tsleep(&log_at, PZERO, "log", hz / 4);
 +        ticks++;
++        if (ticks % 8 == 0)
++            log_picture(end >= PIC_COUNT ? ticks / (end / PIC_COUNT) : ticks / 120);
 +        if (ticks % 4 == 0 && ticks < 600 * 4)
 +            SC6820i_pulse();
 +        if (ticks == (end ? end - 6 : 80))
@@ -1300,7 +1333,7 @@
 +}
 --- base4/bsd/dev/sc6820i_fb.c
 +++ work/bsd/dev/sc6820i_fb.c
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,300 @@
 +/*
 + * /dev/fb0: the screen of the GT-S7262 for one program at a time.
 + *
@@ -1328,6 +1361,8 @@
 +#define FB_FRAME(n)     (FB_CONSOLE + 0x200000 * ((n) + 1))
 +#define FB_WIDTH        480
 +#define FB_HEIGHT       800
++#define IOS_WIDTH       320
++#define IOS_HEIGHT      480
 +#define FB_BYTES        (FB_WIDTH * FB_HEIGHT * 4)
 +
 +extern void SC6820i_display(uint32_t phys);
@@ -1336,6 +1371,10 @@
 +extern void SC6820i_watchdog_feed(void);
 +extern void IOSleep(unsigned int ms);
 +void SC6820i_fb_init(void);
++int SC6820i_screen_take(void);
++void SC6820i_screen_show(const uint32_t *canvas);
++uint32_t SC6820i_screen_count(void);
++void SC6820i_screen_copy(uint16_t *to, uint32_t first, uint32_t n);
 +
 +static volatile uint32_t *frame[2];
 +static int hidden, fb_open_count;
@@ -1481,6 +1520,91 @@
 +    }
 +    lck_mtx_unlock(fb_lock);
 +    return error;
++}
++
++/*
++ * The screen for the iOS display driver: a picture of 320x480, as on an
++ * iPhone 3GS, shown half as large again (480x720) between two dark bars.
++ */
++static const uint32_t *ios_canvas;
++static uint32_t ios_shown;
++
++int SC6820i_screen_take(void)
++{
++    int taken = 0;
++
++    if (!fb_lock || !frame[1])
++        return 0;
++    lck_mtx_lock(fb_lock);
++    if (!fb_open_count) {
++        fb_open_count = 1;
++        fb_clear(0);
++        fb_clear(1);
++        hidden = 0;
++        taken = 1;
++    }
++    lck_mtx_unlock(fb_lock);
++    return taken;
++}
++
++static inline uint32_t half(uint32_t a, uint32_t b)
++{
++    return (a & b) + (((a ^ b) & 0xFEFEFEFE) >> 1);
++}
++
++/* Two pixels become three, the middle one a mixture. */
++static void widen(volatile uint32_t *to, const uint32_t *p, const uint32_t *q)
++{
++    uint32_t x, a, b;
++
++    for (x = 0; x < IOS_WIDTH; x += 2, to += 3) {
++        a = p[x];
++        b = p[x + 1];
++        if (q) {
++            a = half(a, q[x]);
++            b = half(b, q[x + 1]);
++        }
++        to[0] = a;
++        to[1] = half(a, b);
++        to[2] = b;
++    }
++}
++
++void SC6820i_screen_show(const uint32_t *canvas)
++{
++    volatile uint32_t *to;
++    uint32_t y;
++
++    lck_mtx_lock(fb_lock);
++    ios_canvas = canvas;
++    to = frame[hidden] + (FB_HEIGHT - IOS_HEIGHT * 3 / 2) / 2 * FB_WIDTH;
++    for (y = 0; y < IOS_HEIGHT; y += 2, canvas += 2 * IOS_WIDTH, to += 3 * FB_WIDTH) {
++        widen(to, canvas, NULL);
++        widen(to + FB_WIDTH, canvas, canvas + IOS_WIDTH);
++        widen(to + 2 * FB_WIDTH, canvas + IOS_WIDTH, NULL);
++    }
++    __asm__ volatile("dsb");
++    SC6820i_display(FB_FRAME(hidden));
++    hidden ^= 1;
++    fb_wait();
++    ios_shown++;
++    lck_mtx_unlock(fb_lock);
++}
++
++/* For the log: how many pictures were shown, and pixels of the last one in 16 bits. */
++uint32_t SC6820i_screen_count(void)
++{
++    return ios_shown;
++}
++
++void SC6820i_screen_copy(uint16_t *to, uint32_t first, uint32_t n)
++{
++    uint32_t i, p;
++
++    for (i = 0; i < n; i++) {
++        p = first + i < IOS_WIDTH * IOS_HEIGHT && ios_canvas ? ios_canvas[first + i] : 0;
++        to[i] = (p >> 8 & 0xF800) | (p >> 5 & 0x07E0) | (p >> 3 & 0x001F);
++    }
 +}
 +
 +static struct cdevsw fb_cdevsw = {
@@ -2471,6 +2595,1101 @@
  __ZN18IOMemoryDescriptor17getVirtualSegmentEmPm
  __ZN18IOMemoryDescriptor17withAddressRangesEP14IOAddressRangemmP4task
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
+--- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
++++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
+@@ -0,0 +1,1092 @@
++/*
++ * What iOS 6 needs to show something on the Samsung GT-S7262:
++ *
++ *  IOCoreSurfaceRoot  hands out picture memory that several programs share
++ *                     (the IOSurface library is its client);
++ *  AppleCLCD          is the screen of an iPhone 3GS, 320x480 (the
++ *                     IOMobileFramebuffer library is its client). It puts the
++ *                     layers of a frame together and lets the kernel's screen
++ *                     code enlarge the result to the panel.
++ *
++ * Command numbers and structures follow from the way these two libraries call
++ * the drivers. Nothing here is accelerated.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOWorkLoop.h>
++#include <libkern/c++/OSUnserialize.h>
++#include <libkern/c++/OSSerialize.h>
++
++extern "C" {
++void SC6820i_log(const char *fmt, ...);
++int SC6820i_screen_take(void);
++void SC6820i_screen_show(const uint32_t *canvas);
++}
++
++enum { kWidth = 320, kHeight = 480, kMaxPlanes = 4, kMaxBytes = 64 << 20, kMaxInput = 1 << 20 };
++enum { kBGRA = 0x42475241 };
++
++/* ---- Data a program passes in or gets back: short data comes in the message, long data as a memory descriptor. ---- */
++
++/* A copy of the input with a zero behind it, to be freed with IOFree(p, *n + 1). */
++static char *take_input(IOExternalMethodArguments *a, uint32_t *n)
++{
++    IOMemoryDescriptor *d = a->structureInputDescriptor;
++    IOByteCount size = d ? d->getLength() : a->structureInputSize;
++    char *p;
++
++    if (!size || size > kMaxInput || !(p = (char *) IOMalloc(size + 1)))
++        return NULL;
++    if (d) {
++        bool ok = false;
++
++        if (d->prepare(kIODirectionOut) == kIOReturnSuccess) {
++            ok = d->readBytes(0, p, size) == size;
++            d->complete(kIODirectionOut);
++        }
++        if (!ok) {
++            IOFree(p, size + 1);
++            return NULL;
++        }
++    } else
++        bcopy(a->structureInput, p, size);
++    p[size] = 0;
++    *n = (uint32_t) size;
++    return p;
++}
++
++static IOReturn give_output(IOExternalMethodArguments *a, const void *p, uint32_t n)
++{
++    IOMemoryDescriptor *d = a->structureOutputDescriptor;
++    IOReturn r = kIOReturnSuccess;
++
++    if (d) {
++        if (d->getLength() < n)
++            return kIOReturnNoSpace;
++        if (n && (r = d->prepare(kIODirectionIn)) == kIOReturnSuccess) {
++            if (d->writeBytes(0, p, n) != n)
++                r = kIOReturnVMError;
++            d->complete(kIODirectionIn);
++        }
++        a->structureOutputDescriptorSize = r ? 0 : n;
++        return r;
++    }
++    if (a->structureOutputSize < n || (n && !a->structureOutput))
++        return kIOReturnNoSpace;
++    if (n)
++        bcopy(p, a->structureOutput, n);
++    a->structureOutputSize = n;
++    return r;
++}
++
++static IOReturn give_number(IOExternalMethodArguments *a, uint32_t i, uint64_t value)
++{
++    if (a->scalarOutputCount <= i)
++        return kIOReturnBadArgument;
++    a->scalarOutput[i] = value;
++    return kIOReturnSuccess;
++}
++
++static uint32_t number(OSDictionary *d, const char *key, uint32_t other)
++{
++    OSNumber *n = OSDynamicCast(OSNumber, d->getObject(key));
++
++    return n ? n->unsigned32BitValue() : other;
++}
++
++static uint32_t pixel_bytes(uint32_t format)
++{
++    switch (format) {
++    case 0x4C353635: case 0x35363562:   /* L565, 565b */
++    case 0x35353562: case 0x4C353535:   /* 555b, L555 */
++    case 0x32767579: case 0x79757673:   /* 2vuy, yuvs */
++        return 2;
++    case 0x4C303038: case 0x41303038: case 0x34323076: case 0x34323066:        /* L008, A008, 420v, 420f */
++        return 1;
++    }
++    return 4;
++}
++
++/* ---- One picture. ---- */
++
++class SC6820iSurface : public OSObject {
++    OSDeclareDefaultStructors(SC6820iSurface);
++ public:
++    /* Shared with the programs: accelerator (2 words), changes, users, state, size of the values. */
++    enum { kSeed = 2, kUsers = 3, kValuesSize = 5, kPlaneWords = 16, kPlaneStep = 8 };
++    struct Plane { uint32_t width, height, offset, row, bytes, element; } plane[kMaxPlanes];
++    uint32_t id, size, width, height, row, offset, format, bytes, element, cache, planes, matrix, tiled, purge;
++    IOMemoryDescriptor *memory;
++    IOBufferMemoryDescriptor *page;
++    IOMemoryMap *map;
++    volatile uint32_t *shared;
++    OSDictionary *values;
++    bool wired;
++
++    static SC6820iSurface *create(OSDictionary *what, task_t task, mach_vm_address_t address);
++    virtual void free(void);
++    const uint8_t *pixels(void);
++    void changed(void);
++    void valuesChanged(void);
++};
++OSDefineMetaClassAndStructors(SC6820iSurface, OSObject);
++
++SC6820iSurface *SC6820iSurface::create(OSDictionary *what, task_t task, mach_vm_address_t address)
++{
++    SC6820iSurface *s = new SC6820iSurface;
++    OSArray *list = OSDynamicCast(OSArray, what->getObject("IOSurfacePlaneInfo"));
++    uint64_t need, end;
++    uint32_t i;
++
++    if (!s || !s->init()) {
++        if (s)
++            s->release();
++        return NULL;
++    }
++    s->format = number(what, "IOSurfacePixelFormat", 0);
++    s->width = number(what, "IOSurfaceWidth", 0);
++    s->height = number(what, "IOSurfaceHeight", 0);
++    s->bytes = number(what, "IOSurfaceBytesPerElement", pixel_bytes(s->format));
++    s->element = (number(what, "IOSurfaceElementWidth", 1) & 0xFF) | (number(what, "IOSurfaceElementHeight", 1) & 0xFF) << 8;
++    s->offset = number(what, "IOSurfaceOffset", 0);
++    s->cache = number(what, "IOSurfaceCacheMode", 0);
++    if (s->width > 16384 || s->height > 16384 || s->bytes > 64)
++        goto bad;
++    s->row = number(what, "IOSurfaceBytesPerRow", (s->width * s->bytes + 63) & ~63u);
++    need = (uint64_t) s->offset + (uint64_t) s->row * s->height;
++    if (list) {
++        s->planes = list->getCount();
++        if (s->planes > kMaxPlanes)
++            goto bad;
++        for (i = 0; i < s->planes; i++) {
++            OSDictionary *d = OSDynamicCast(OSDictionary, list->getObject(i));
++            Plane *p = &s->plane[i];
++
++            if (!d)
++                goto bad;
++            p->width = number(d, "IOSurfacePlaneWidth", s->width);
++            p->height = number(d, "IOSurfacePlaneHeight", s->height);
++            p->bytes = number(d, "IOSurfacePlaneBytesPerElement", 1);
++            if (p->width > 16384 || p->height > 16384 || p->bytes > 64)
++                goto bad;
++            p->row = number(d, "IOSurfacePlaneBytesPerRow", (p->width * p->bytes + 63) & ~63u);
++            p->offset = number(d, "IOSurfacePlaneOffset", number(d, "IOSurfacePlaneBase", 0));
++            p->element = (number(d, "IOSurfacePlaneElementWidth", 1) & 0xFF) | (number(d, "IOSurfacePlaneElementHeight", 1) & 0xFF) << 8;
++            end = (uint64_t) p->offset + (uint64_t) p->row * p->height;
++            if (end > need)
++                need = end;
++        }
++    }
++    s->size = number(what, "IOSurfaceAllocSize", need < kMaxBytes ? (uint32_t) need : 0);
++    if (!s->size || s->size > kMaxBytes || need > s->size)
++        goto bad;
++    s->values = OSDictionary::withCapacity(4);
++    s->page = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionOutIn | kIOMemoryKernelUserShared, page_size, page_size);
++    if (address)
++        s->memory = IOMemoryDescriptor::withAddressRange(address, s->size, kIODirectionOutIn, task);
++    else
++        s->memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionOutIn | kIOMemoryPageable | kIOMemoryKernelUserShared,
++                                                                round_page(s->size), page_size);
++    if (!s->values || !s->page || !s->memory)
++        goto bad;
++    s->shared = (volatile uint32_t *) s->page->getBytesNoCopy();
++    bzero((void *) s->shared, page_size);
++    return s;
++bad:
++    SC6820i_log("surface: refused %ux%u, row %u, %u bytes, format %x", s->width, s->height, s->row, s->size, s->format);
++    s->release();
++    return NULL;
++}
++
++void SC6820iSurface::free(void)
++{
++    if (map)
++        map->release();
++    if (wired)
++        memory->complete(kIODirectionOutIn);
++    if (memory)
++        memory->release();
++    if (page)
++        page->release();
++    if (values)
++        values->release();
++    OSObject::free();
++}
++
++/* The kernel's own view, made for pictures that go to the screen. */
++const uint8_t *SC6820iSurface::pixels(void)
++{
++    if (!wired)
++        wired = memory->prepare(kIODirectionOutIn) == kIOReturnSuccess;
++    if (wired && !map)
++        map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
++    return map ? (const uint8_t *) map->getVirtualAddress() : NULL;
++}
++
++void SC6820iSurface::changed(void)
++{
++    uint32_t i;
++
++    shared[kSeed]++;
++    for (i = 0; i < planes; i++)
++        shared[kPlaneWords + i * kPlaneStep + kSeed]++;
++}
++
++/* The library asks for values only when their size is not 0. */
++void SC6820iSurface::valuesChanged(void)
++{
++    OSSerialize *text = values->getCount() ? OSSerialize::withCapacity(4096) : NULL;
++
++    shared[kValuesSize] = text && values->serialize(text) ? text->getLength() : 0;
++    if (text)
++        text->release();
++}
++
++/* ---- The service that hands pictures out. ---- */
++
++class IOSurfaceRootUserClient;
++
++class IOCoreSurfaceRoot : public IOService {
++    OSDeclareDefaultStructors(IOCoreSurfaceRoot);
++ public:
++    enum { kMaxSurfaces = 512, kMaxClients = 64 };
++    static IOCoreSurfaceRoot *root;
++    IOLock *lock;
++    /* Not counted: a picture leaves the table together with its last holder. */
++    SC6820iSurface *surface[kMaxSurfaces];
++    int holders[kMaxSurfaces];
++    IOSurfaceRootUserClient *client[kMaxClients];
++
++    virtual bool start(IOService *provider);
++    bool add(SC6820iSurface *s);                /* the caller becomes a holder; with the lock held */
++    SC6820iSurface *hold(uint32_t id);
++    void drop(SC6820iSurface *s);
++    SC6820iSurface *holdLocked(uint32_t id) { IOLockLock(lock); SC6820iSurface *s = hold(id); IOLockUnlock(lock); return s; }
++    void dropLocked(SC6820iSurface *s) { IOLockLock(lock); drop(s); IOLockUnlock(lock); }
++};
++IOCoreSurfaceRoot *IOCoreSurfaceRoot::root;
++
++class IOSurfaceRootUserClient : public IOUserClient {
++    OSDeclareDefaultStructors(IOSurfaceRootUserClient);
++    struct Entry { SC6820iSurface *surface; IOMemoryMap *pixels, *page; uint32_t count, uses; Entry *next; };
++    IOCoreSurfaceRoot *owner;
++    task_t task;
++    uint32_t type;
++    SC6820iSurface *passed;                     /* a connection made to pass one picture on */
++    Entry *entries;
++    int calls;
++
++    Entry *find(uint32_t id);
++    IOReturn give(SC6820iSurface *s, IOExternalMethodArguments *a);
++    IOReturn describe(Entry *e, IOExternalMethodArguments *a);
++    void remove(Entry *e);
++    IOReturn create(IOExternalMethodArguments *a);
++    IOReturn value(uint32_t selector, IOExternalMethodArguments *a);
++    IOReturn call(uint32_t selector, IOExternalMethodArguments *a);
++ public:
++    virtual bool initWithTask(task_t owningTask, void *security, UInt32 openType);
++    virtual bool start(IOService *provider);
++    virtual void stop(IOService *provider);
++    virtual IOReturn clientClose(void);
++    virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++                                    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference);
++};
++
++#define super IOService
++OSDefineMetaClassAndStructors(IOCoreSurfaceRoot, IOService);
++
++bool IOCoreSurfaceRoot::start(IOService *provider)
++{
++    if (!super::start(provider) || !(lock = IOLockAlloc()))
++        return false;
++    root = this;
++    setProperty("IOUserClientClass", "IOSurfaceRootUserClient");
++    setName("IOCoreSurfaceRoot");
++    registerService();
++    return true;
++}
++
++bool IOCoreSurfaceRoot::add(SC6820iSurface *s)
++{
++    static uint32_t last;
++    uint32_t i;
++
++    for (i = 0; i < kMaxSurfaces; i++) {
++        last = last % (kMaxSurfaces - 1) + 1;   /* 0 means "no picture" */
++        if (!surface[last]) {
++            surface[last] = s;
++            holders[last] = 1;
++            s->id = last;
++            return true;
++        }
++    }
++    return false;
++}
++
++SC6820iSurface *IOCoreSurfaceRoot::hold(uint32_t id)
++{
++    if (id >= kMaxSurfaces || !surface[id])
++        return NULL;
++    holders[id]++;
++    return surface[id];
++}
++
++void IOCoreSurfaceRoot::drop(SC6820iSurface *s)
++{
++    if (!--holders[s->id]) {
++        surface[s->id] = NULL;
++        s->release();
++    }
++}
++
++#undef super
++#define super IOUserClient
++OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
++
++bool IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *security, UInt32 openType)
++{
++    task = owningTask;
++    type = openType;
++    return super::initWithTask(owningTask, security, openType);
++}
++
++bool IOSurfaceRootUserClient::start(IOService *provider)
++{
++    int i;
++
++    owner = OSDynamicCast(IOCoreSurfaceRoot, provider);
++    if (!owner || !super::start(provider))
++        return false;
++    if (type)
++        return (passed = owner->holdLocked(type)) != NULL;
++    IOLockLock(owner->lock);
++    for (i = 0; i < IOCoreSurfaceRoot::kMaxClients && owner->client[i]; i++)
++        continue;
++    if (i < IOCoreSurfaceRoot::kMaxClients)
++        owner->client[i] = this;
++    IOLockUnlock(owner->lock);
++    return i < IOCoreSurfaceRoot::kMaxClients;
++}
++
++void IOSurfaceRootUserClient::stop(IOService *provider)
++{
++    int i;
++
++    if (owner) {
++        IOLockLock(owner->lock);
++        for (i = 0; i < IOCoreSurfaceRoot::kMaxClients; i++)
++            if (owner->client[i] == this)
++                owner->client[i] = NULL;
++        while (entries)
++            remove(entries);
++        if (passed)
++            owner->drop(passed);
++        passed = NULL;
++        IOLockUnlock(owner->lock);
++    }
++    super::stop(provider);
++}
++
++IOReturn IOSurfaceRootUserClient::clientClose(void)
++{
++    terminate();
++    return kIOReturnSuccess;
++}
++
++IOSurfaceRootUserClient::Entry *IOSurfaceRootUserClient::find(uint32_t id)
++{
++    Entry *e;
++
++    for (e = entries; e && e->surface->id != id; e = e->next)
++        continue;
++    return e;
++}
++
++void IOSurfaceRootUserClient::remove(Entry *e)
++{
++    Entry **p;
++
++    for (p = &entries; *p != e; p = &(*p)->next)
++        continue;
++    *p = e->next;
++    e->surface->shared[SC6820iSurface::kUsers] -= e->uses;
++    if (e->pixels)
++        e->pixels->release();
++    if (e->page)
++        e->page->release();
++    owner->drop(e->surface);
++    IODelete(e, Entry, 1);
++}
++
++/* The structure the library keeps for every picture: 0x548 bytes. */
++IOReturn IOSurfaceRootUserClient::describe(Entry *e, IOExternalMethodArguments *a)
++{
++    SC6820iSurface *s = e->surface;
++    uint32_t *w = (uint32_t *) IOMalloc(0x548), page = (uint32_t) e->page->getAddress(), i;
++    IOReturn r;
++
++    if (!w)
++        return kIOReturnNoMemory;
++    bzero(w, 0x548);
++    w[0] = (uint32_t) e->pixels->getAddress();
++    w[2] = page;
++    w[4] = s->id;
++    w[5] = s->size;
++    w[6] = s->width;
++    w[7] = s->height;
++    w[8] = s->row;
++    w[9] = s->offset;
++    w[10] = s->format;
++    w[11] = s->size;
++    w[12] = s->planes;
++    w[14] = s->bytes | s->element << 16;
++    w[15] = s->cache;
++    w[16] = s->shared[SC6820iSurface::kSeed];
++    for (i = 0; i < s->planes; i++) {
++        uint32_t *p = w + 18 + i * 10, at = SC6820iSurface::kPlaneWords + i * SC6820iSurface::kPlaneStep;
++
++        p[0] = page + at * 4;
++        p[2] = s->plane[i].width;
++        p[3] = s->plane[i].height;
++        p[5] = s->plane[i].offset;
++        p[6] = s->plane[i].row;
++        p[8] = s->plane[i].bytes | s->plane[i].element << 16;
++        p[9] = s->shared[at + SC6820iSurface::kSeed];
++    }
++    r = give_output(a, w, 0x548);
++    IOFree(w, 0x548);
++    return r;
++}
++
++/* Shows a picture to this program. Takes over the caller's hold on it. */
++IOReturn IOSurfaceRootUserClient::give(SC6820iSurface *s, IOExternalMethodArguments *a)
++{
++    Entry *e = find(s->id);
++    IOReturn r;
++
++    if (e)
++        owner->drop(s);
++    else {
++        if (!(e = IONew(Entry, 1))) {
++            owner->drop(s);
++            return kIOReturnNoMemory;
++        }
++        bzero(e, sizeof(*e));
++        e->surface = s;
++        e->next = entries;
++        entries = e;
++        e->pixels = s->memory->createMappingInTask(task, 0, kIOMapAnywhere);
++        e->page = s->page->createMappingInTask(task, 0, kIOMapAnywhere);
++        if (!e->pixels || !e->page) {
++            SC6820i_log("surface: %u does not fit into the program, %u bytes", s->id, s->size);
++            remove(e);
++            return kIOReturnVMError;
++        }
++    }
++    e->count++;
++    if ((r = describe(e, a)) && !--e->count)
++        remove(e);
++    return r;
++}
++
++IOReturn IOSurfaceRootUserClient::create(IOExternalMethodArguments *a)
++{
++    uint32_t n;
++    char *text = take_input(a, &n);
++    OSObject *o;
++    OSDictionary *what;
++    OSNumber *address;
++    SC6820iSurface *s = NULL;
++
++    if (!text)
++        return kIOReturnBadArgument;
++    o = OSUnserializeXML(text, (OSString **) NULL);
++    IOFree(text, n + 1);
++    if ((what = OSDynamicCast(OSDictionary, o))) {
++        address = OSDynamicCast(OSNumber, what->getObject("IOSurfaceAddress"));
++        s = SC6820iSurface::create(what, task, address ? address->unsigned64BitValue() : 0);
++    }
++    if (o)
++        o->release();
++    if (!s)
++        return kIOReturnBadArgument;
++    if (!owner->add(s)) {
++        s->release();
++        return kIOReturnNoResources;
++    }
++    return give(s, a);
++}
++
++/* 11 sets values ([value, name] or [dictionary]), 12 reads one or all, 13 removes one. */
++IOReturn IOSurfaceRootUserClient::value(uint32_t selector, IOExternalMethodArguments *a)
++{
++    uint32_t n;
++    char *in = take_input(a, &n);
++    const char *key = in + 4;
++    IOReturn r = kIOReturnBadArgument;
++    Entry *e;
++
++    if (!in)
++        return r;
++    if (n > 4 && (e = find(*(uint32_t *) in))) {
++        OSDictionary *values = e->surface->values;
++
++        if (selector == 0xb) {
++            OSObject *o = OSUnserializeXML(key, (OSString **) NULL);
++            OSArray *list = OSDynamicCast(OSArray, o);
++            OSString *name = list ? OSDynamicCast(OSString, list->getObject(1)) : NULL;
++            OSDictionary *many = list && list->getCount() == 1 ? OSDynamicCast(OSDictionary, list->getObject(0)) : NULL;
++
++            if (name && values->setObject(name, list->getObject(0)))
++                r = kIOReturnSuccess;
++            else if (many && values->merge(many))
++                r = kIOReturnSuccess;
++            if (o)
++                o->release();
++            e->surface->valuesChanged();
++        } else if (selector == 0xc) {
++            OSObject *o = *key ? values->getObject(key) : values;
++            OSSerialize *text = o ? OSSerialize::withCapacity(4096) : NULL;
++
++            if (!o)
++                r = give_output(a, NULL, 0);
++            else if (text && o->serialize(text))
++                r = give_output(a, text->text(), text->getLength());
++            if (text)
++                text->release();
++        } else {
++            values->removeObject(key);
++            e->surface->valuesChanged();
++            r = kIOReturnSuccess;
++        }
++    }
++    IOFree(in, n + 1);
++    return r;
++}
++
++IOReturn IOSurfaceRootUserClient::call(uint32_t selector, IOExternalMethodArguments *a)
++{
++    const uint32_t *in = (const uint32_t *) a->structureInput;
++    uint32_t words = in ? a->structureInputSize / 4 : 0;
++    uint64_t first = a->scalarInputCount ? a->scalarInput[0] : 0;
++    SC6820iSurface *s;
++    Entry *e;
++    int i;
++
++    if (passed) {               /* whoever holds the connection may take the picture */
++        if (selector)
++            return kIOReturnUnsupported;
++        for (i = 0; i < IOCoreSurfaceRoot::kMaxClients; i++)
++            if (owner->client[i] && owner->client[i]->task == current_task())
++                return owner->client[i]->give(owner->hold(passed->id), a);
++        return kIOReturnNotOpen;
++    }
++    switch (selector) {
++    case 0:
++        return create(a);
++    case 6:
++        return (s = owner->hold((uint32_t) first)) ? give(s, a) : kIOReturnNotFound;
++    case 8: case 9: {           /* memory the program has already */
++        OSDictionary *what = OSDictionary::withCapacity(8);
++        static const char *const name[] = { "IOSurfaceWidth", "IOSurfaceHeight", "IOSurfacePixelFormat", "IOSurfaceBytesPerElement",
++                                            "IOSurfaceBytesPerRow", "IOSurfaceAllocSize" };
++        uint32_t v[6] = { 0 };
++
++        if (!what || words < (selector == 8 ? 8 : 4)) {
++            if (what)
++                what->release();
++            return kIOReturnBadArgument;
++        }
++        if (selector == 8)
++            bcopy(in + 2, v, sizeof(v));
++        else {
++            v[0] = v[4] = v[5] = in[2];
++            v[1] = v[3] = 1;
++        }
++        for (i = 0; i < 6; i++) {
++            OSNumber *n = OSNumber::withNumber(v[i], 32);
++
++            if (n && (i != 5 || v[i]))
++                what->setObject(name[i], n);
++            if (n)
++                n->release();
++        }
++        s = SC6820iSurface::create(what, task, in[0]);
++        what->release();
++        if (!s)
++            return kIOReturnBadArgument;
++        if (!owner->add(s)) {
++            s->release();
++            return kIOReturnNoResources;
++        }
++        return give(s, a);
++    }
++    case 0xb: case 0xc: case 0xd:
++        return value(selector, a);
++    case 0x10: {
++        static const uint32_t limits[5] = { 63, 63, 16384 * 4, 16384, 16384 };
++
++        return give_output(a, limits, sizeof(limits));
++    }
++    case 0x14: case 0x15: case 0x16:            /* messages about released pictures, a line for the log */
++        return kIOReturnSuccess;
++    case 2: case 3: case 4: case 5:
++        if (words < 2)
++            return kIOReturnBadArgument;
++        first = in[0];
++    }
++    if (!(e = find((uint32_t) first)))
++        return kIOReturnNotFound;
++    s = e->surface;
++    switch (selector) {
++    case 1:
++        if (!--e->count)
++            remove(e);
++        return kIOReturnSuccess;
++    case 2: case 4:             /* the cache works by physical address: nothing to clean */
++        return describe(e, a);
++    case 3: case 5:
++        if (!(in[1] & 1))       /* not only read */
++            s->changed();
++        return give_output(a, (const void *) &s->shared[SC6820iSurface::kSeed], 4);
++    case 7:
++        s->matrix = a->scalarInputCount > 1 ? (uint32_t) a->scalarInput[1] : 0;
++        return kIOReturnSuccess;
++    case 0xa:
++        return give_number(a, 0, s->matrix);
++    case 0xe: case 0xf:
++        return kIOReturnSuccess;
++    case 0x11:
++        e->uses++;
++        s->shared[SC6820iSurface::kUsers]++;
++        return kIOReturnSuccess;
++    case 0x12:
++        if (!e->uses)
++            return kIOReturnUnderrun;
++        e->uses--;
++        s->shared[SC6820iSurface::kUsers]--;
++        return kIOReturnSuccess;
++    case 0x17: {
++        uint32_t before = s->purge;
++
++        if (a->scalarInputCount > 1 && a->scalarInput[1] < 3)
++            s->purge = (uint32_t) a->scalarInput[1];
++        return give_number(a, 0, before);
++    }
++    case 0x18:
++        s->tiled = a->scalarInputCount > 1 ? (uint32_t) a->scalarInput[1] : 0;
++        return kIOReturnSuccess;
++    case 0x19:
++        return give_number(a, 0, s->tiled);
++    }
++    return kIOReturnUnsupported;
++}
++
++IOReturn IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++                                                 IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
++{
++    IOReturn r;
++
++    if (!owner || isInactive())
++        return kIOReturnNotAttached;
++    IOLockLock(owner->lock);
++    r = call(selector, a);
++    IOLockUnlock(owner->lock);
++    if (r || calls < 30) {
++        calls++;
++        SC6820i_log("surface: command %d, %d numbers %d bytes in, room %d: %x", selector, a->scalarInputCount,
++                    a->structureInputSize, a->structureOutputSize, r);
++    }
++    return r;
++}
++
++/* ---- The screen. ---- */
++
++/* What the library sends for a frame. Layers it did not touch keep what they had. */
++struct Rect { int x, y, w, h; };
++struct Swap {
++    uint32_t id, surface[3];
++    Rect from[3], ui[3];                        /* 0x10, 0x40 */
++    uint32_t edge[3], soft[3];                  /* 0x70, 0x7c */
++    Rect to[3];                                 /* 0x88 */
++    uint32_t enabled, changed, background, gamma, turn[3], alpha;       /* 0xb8 */
++};
++
++class IOMobileFramebuffer : public IOService {
++    OSDeclareDefaultStructors(IOMobileFramebuffer);
++};
++OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
++
++class AppleCLCD : public IOMobileFramebuffer {
++    OSDeclareDefaultStructors(AppleCLCD);
++    IOLock *lock;
++    uint32_t *canvas;
++    SC6820iSurface *screen, *layer[3];
++    Rect from[3], to[3];
++    uint32_t background, frames, swaps, taken;
++
++    void draw(int i);
++    void selfTest(void);
++ public:
++    virtual bool start(IOService *provider);
++    uint32_t screenID(void) { return screen->id; }
++    uint32_t beginSwap(void) { return OSIncrementAtomic((volatile SInt32 *) &swaps) + 1; }
++    IOReturn endSwap(const Swap *s);
++};
++
++class IOMobileFramebufferUserClient : public IOUserClient {
++    OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
++    AppleCLCD *owner;
++    IOLock *lock;
++    mach_port_t port;
++    OSAsyncReference64 whom;
++    IOWorkLoop *loop;
++    IOTimerEventSource *timer;
++    uint64_t ticks;
++    bool on;
++    int calls;
++
++    void tick(IOTimerEventSource *sender);
++    void quiet(void);
++    IOReturn call(uint32_t selector, IOExternalMethodArguments *a);
++ public:
++    virtual bool start(IOService *provider);
++    virtual void stop(IOService *provider);
++    virtual void free(void);
++    virtual IOReturn clientClose(void);
++    virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon);
++    virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++                                    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference);
++};
++
++#undef super
++#define super IOMobileFramebuffer
++OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
++
++static inline uint32_t from565(uint32_t p)
++{
++    uint32_t r = p >> 11 & 31, g = p >> 5 & 63, b = p & 31;
++
++    return 0xFF000000 | (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
++}
++
++/* Colours are already multiplied by their alpha. */
++static inline uint32_t over(uint32_t top, uint32_t below)
++{
++    uint32_t k = 256 - (top >> 24) - (top >> 31);
++
++    return top + ((((below & 0xFF00FF) * k) >> 8) & 0xFF00FF) + ((((below >> 8) & 0xFF00FF) * k) & 0xFF00FF00);
++}
++
++void AppleCLCD::draw(int i)
++{
++    SC6820iSurface *s = layer[i];
++    Rect f = from[i], t = to[i];
++    const uint8_t *p;
++    uint64_t end;
++    int x, y, x0, x1, y0, y1;
++    uint32_t stepx, stepy;
++
++    if (f.w <= 0 || f.h <= 0 || t.w <= 0 || t.h <= 0 || f.x < 0 || f.y < 0 || f.w > 16384 || f.h > 16384 || t.w > 16384
++        || t.h > 16384 || t.x < -16384 || t.y < -16384 || t.x > 16384 || t.y > 16384 || s->planes
++        || (uint32_t) f.x + f.w > s->width || (uint32_t) f.y + f.h > s->height || (s->bytes != 2 && s->bytes != 4)
++        || s->width * s->bytes > s->row || ((s->row | s->offset) & (s->bytes - 1)))
++        return;
++    end = (uint64_t) s->offset + (uint64_t) s->row * s->height;
++    if (end > s->size || !(p = s->pixels()))
++        return;
++    x0 = t.x < 0 ? 0 : t.x;
++    y0 = t.y < 0 ? 0 : t.y;
++    x1 = t.x + t.w > kWidth ? kWidth : t.x + t.w;
++    y1 = t.y + t.h > kHeight ? kHeight : t.y + t.h;
++    stepx = ((uint32_t) f.w << 16) / t.w;       /* rounded down: never leaves the source */
++    stepy = ((uint32_t) f.h << 16) / t.h;
++    for (y = y0; y < y1; y++) {
++        const uint8_t *row = p + s->offset + (f.y + (((uint64_t) (y - t.y) * stepy) >> 16)) * s->row;
++        uint32_t *out = canvas + y * kWidth;
++
++        if (s->bytes == 4 && f.w == t.w && !i) {
++            if (x1 > x0)
++                bcopy((const uint32_t *) row + f.x + x0 - t.x, out + x0, (x1 - x0) * 4);
++            continue;
++        }
++        for (x = x0; x < x1; x++) {
++            uint32_t at = f.x + (uint32_t) (((uint64_t) (x - t.x) * stepx) >> 16);
++            uint32_t c = s->bytes == 4 ? ((const uint32_t *) row)[at] : from565(((const uint16_t *) row)[at]);
++
++            out[x] = i ? over(c, out[x]) : c;
++        }
++    }
++}
++
++IOReturn AppleCLCD::endSwap(const Swap *w)
++{
++    IOCoreSurfaceRoot *root = IOCoreSurfaceRoot::root;
++    uint32_t bits = w->changed | w->enabled;
++    IOReturn r = kIOReturnSuccess;
++    int i;
++
++    IOLockLock(lock);
++    for (i = 0; i < 3; i++) {
++        SC6820iSurface *old = layer[i];
++
++        if (!(bits >> i & 1))
++            continue;
++        layer[i] = NULL;
++        if (w->surface[i] && (w->enabled >> i & 1) && !(layer[i] = root->holdLocked(w->surface[i])))
++            r = kIOReturnNotFound;
++        from[i] = w->from[i];
++        to[i] = w->to[i];
++        if (old)
++            root->dropLocked(old);
++    }
++    if (bits >> 31)
++        background = w->background;
++    for (i = 0; i < kWidth * kHeight; i++)
++        canvas[i] = background;
++    for (i = 0; i < 3; i++)
++        if (layer[i])
++            draw(i);
++    if (!taken && !(taken = SC6820i_screen_take()))
++        r = kIOReturnBusy;
++    if (taken)
++        SC6820i_screen_show(canvas);
++    frames++;
++    if (frames <= 40 || r || frames % 500 == 0)
++        SC6820i_log("screen: frame %u, masks %x %x, pictures %u %u %u, first %d,%d %dx%d to %d,%d %dx%d turn %u: %x", frames,
++                    w->enabled, w->changed, w->surface[0], w->surface[1], w->surface[2], w->from[0].x, w->from[0].y, w->from[0].w,
++                    w->from[0].h, w->to[0].x, w->to[0].y, w->to[0].w, w->to[0].h, w->turn[0], r);
++    IOLockUnlock(lock);
++    return r;
++}
++
++/* Two layers, one enlarged and half clear, put together on the canvas only. */
++void AppleCLCD::selfTest(void)
++{
++    uint32_t *p = (uint32_t *) screen->pixels();
++    Rect whole = { 0, 0, kWidth, kHeight }, part = { 0, 0, 10, 10 }, big = { 300, 100, 40, 20 };
++    bool ok = p && sizeof(Swap) == 0xD8;
++
++    if (ok) {
++        p[0] = 0xFF102030;
++        p[9] = 0x80404040;
++        p[kWidth * kHeight - 1] = 0xFF445566;
++        layer[0] = layer[1] = screen;
++        from[0] = to[0] = whole;
++        from[1] = part;
++        to[1] = big;
++        draw(0);
++        draw(1);
++        ok = canvas[0] == 0xFF102030 && canvas[kWidth * kHeight - 1] == 0xFF445566 && canvas[100 * kWidth + 300] == 0xFF102030
++             && canvas[101 * kWidth + 303] == 0xFF102030 && canvas[100 * kWidth + 304] == 0 && over(0x80404040, 0xFF808080) == 0xFE7F7F7F
++             && over(0xFF123456, 0xFFFFFFFF) == 0xFF123456 && over(0, 0xFF808182) == 0xFF808182 && from565(0xF800) == 0xFFFF0000;
++        layer[0] = layer[1] = NULL;
++        bzero(p, kWidth * kHeight * 4);
++    }
++    IOLog("AppleCLCD: 320x480, self test %s\n", ok ? "OK" : "FAILED");
++}
++
++bool AppleCLCD::start(IOService *provider)
++{
++    OSDictionary *what = OSDictionary::withCapacity(4);
++    static const struct { const char *name; uint32_t value; } about[] = {
++        { "IOSurfaceWidth", kWidth }, { "IOSurfaceHeight", kHeight }, { "IOSurfaceBytesPerElement", 4 }, { "IOSurfacePixelFormat", kBGRA } };
++    uint32_t i;
++
++    if (!super::start(provider) || !IOCoreSurfaceRoot::root || !what || !(lock = IOLockAlloc()) || !(canvas = (uint32_t *) IOMallocAligned(kWidth * kHeight * 4, 64)))
++        return false;
++    bzero(canvas, kWidth * kHeight * 4);
++    for (i = 0; i < sizeof(about) / sizeof(about[0]); i++) {
++        OSNumber *n = OSNumber::withNumber(about[i].value, 32);
++
++        if (n) {
++            what->setObject(about[i].name, n);
++            n->release();
++        }
++    }
++    screen = SC6820iSurface::create(what, kernel_task, 0);
++    what->release();
++    if (!screen)
++        return false;
++    IOLockLock(IOCoreSurfaceRoot::root->lock);
++    IOCoreSurfaceRoot::root->add(screen);
++    IOLockUnlock(IOCoreSurfaceRoot::root->lock);
++    background = 0xFF000000;
++    selfTest();
++    setProperty("IOUserClientClass", "IOMobileFramebufferUserClient");
++    registerService();
++    return true;
++}
++
++#undef super
++#define super IOUserClient
++OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
++
++bool IOMobileFramebufferUserClient::start(IOService *provider)
++{
++    owner = OSDynamicCast(AppleCLCD, provider);
++    if (!owner || !super::start(provider) || !(lock = IOLockAlloc()) || !(loop = IOWorkLoop::workLoop()))
++        return false;
++    timer = IOTimerEventSource::timerEventSource(this, OSMemberFunctionCast(IOTimerEventSource::Action, this,
++                                                                            &IOMobileFramebufferUserClient::tick));
++    return timer && loop->addEventSource(timer) == kIOReturnSuccess;
++}
++
++/* The start of a refresh, 60 times a second: its number, its time and the time between two. */
++void IOMobileFramebufferUserClient::tick(IOTimerEventSource *sender)
++{
++    io_user_reference_t args[6];
++    uint64_t now = mach_absolute_time(), period;
++    IOReturn r = kIOReturnNotOpen;
++
++    clock_interval_to_absolutetime_interval(16667, NSEC_PER_USEC, &period);
++    ticks++;
++    args[0] = (uint32_t) ticks;
++    args[1] = (uint32_t) (ticks >> 32);
++    args[2] = (uint32_t) now;
++    args[3] = (uint32_t) (now >> 32);
++    args[4] = (uint32_t) period;
++    args[5] = (uint32_t) (period >> 32);
++    IOLockLock(lock);
++    if (on && port) {
++        r = sendAsyncResult64(whom, kIOReturnSuccess, args, 6);
++        if (r && r != MACH_SEND_TIMED_OUT && r != MACH_SEND_NO_BUFFER)
++            on = false;
++        if (on)
++            sender->setTimeoutUS(16667);
++    }
++    IOLockUnlock(lock);
++}
++
++void IOMobileFramebufferUserClient::quiet(void)
++{
++    IOLockLock(lock);
++    on = false;
++    IOLockUnlock(lock);
++}
++
++void IOMobileFramebufferUserClient::stop(IOService *provider)
++{
++    if (lock)
++        quiet();
++    if (timer) {
++        timer->cancelTimeout();
++        loop->removeEventSource(timer);
++    }
++    super::stop(provider);
++}
++
++void IOMobileFramebufferUserClient::free(void)
++{
++    if (timer)
++        timer->release();
++    if (loop)
++        loop->release();
++    if (port)
++        releaseNotificationPort(port);
++    if (lock)
++        IOLockFree(lock);
++    super::free();
++}
++
++IOReturn IOMobileFramebufferUserClient::clientClose(void)
++{
++    terminate();
++    return kIOReturnSuccess;
++}
++
++/* 0: refresh, 1: another screen plugged in, 2: check sums. Only the first ever sends. */
++IOReturn IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t newPort, UInt32 type, UInt32 refCon)
++{
++    mach_port_t old;
++
++    if (type) {
++        if (newPort)
++            releaseNotificationPort(newPort);
++        return kIOReturnSuccess;
++    }
++    IOLockLock(lock);
++    old = port;
++    port = newPort;
++    whom[0] = 0;
++    setAsyncReference64(whom, port, (mach_vm_address_t) whom[1], whom[2]);
++    IOLockUnlock(lock);
++    if (old)
++        releaseNotificationPort(old);
++    return kIOReturnSuccess;
++}
++
++IOReturn IOMobileFramebufferUserClient::call(uint32_t selector, IOExternalMethodArguments *a)
++{
++    const uint64_t *in = a->scalarInput;
++    uint32_t n = a->scalarInputCount;
++
++    switch (selector) {
++    case 3:
++        if (n && in[0])
++            return kIOReturnUnsupported;
++        return give_number(a, 0, owner->screenID());
++    case 4:
++        return give_number(a, 0, owner->beginSwap());
++    case 5:
++        if (!a->structureInput || a->structureInputSize != sizeof(Swap))
++            return kIOReturnBadArgument;
++        return owner->endSwap((const Swap *) a->structureInput);
++    case 7:
++        return give_number(a, 0, 0);
++    case 8:
++        return give_number(a, 0, kWidth) ? kIOReturnBadArgument : give_number(a, 1, kHeight);
++    case 9:
++        if (n < 2)
++            return kIOReturnBadArgument;
++        IOLockLock(lock);
++        whom[0] = 0;
++        setAsyncReference64(whom, port, (mach_vm_address_t) in[0], in[1]);
++        on = in[0] != 0;
++        if (on)
++            timer->setTimeoutUS(16667);
++        IOLockUnlock(lock);
++        return kIOReturnSuccess;
++    case 0x12:
++        return give_number(a, 0, 1);
++    case 0xe: case 0xf: case 0x19:
++        return give_number(a, 0, 0);
++    case 0x1c:
++        return give_number(a, 0, 163);          /* dots per inch of an iPhone 3GS */
++    case 0x1d: {
++        static const float area[2] = { 49.4f, 74.1f };          /* millimetres */
++
++        return give_output(a, area, sizeof(area));
++    }
++    case 0x18: case 0x1b: case 0x2a:            /* copy protection, colours, mirroring: all zero */
++        if (a->structureOutput)
++            bzero(a->structureOutput, a->structureOutputSize);
++        return kIOReturnSuccess;
++    }
++    /* A frame is on the screen when command 5 returns, so there is nothing to wait for (1, 2, 6); the rest are settings. */
++    return selector <= 0x2c ? kIOReturnSuccess : kIOReturnUnsupported;
++}
++
++IOReturn IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++                                                       IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
++{
++    IOReturn r;
++
++    if (!owner || isInactive())
++        return kIOReturnNotAttached;
++    r = call(selector, a);
++    if (r || calls < 60) {
++        calls++;
++        SC6820i_log("screen: command %x, %d numbers (%x %x) %d bytes in, room %d %d: %x", selector, a->scalarInputCount,
++                    a->scalarInputCount ? (uint32_t) a->scalarInput[0] : 0, a->scalarInputCount > 1 ? (uint32_t) a->scalarInput[1] : 0,
++                    a->structureInputSize, a->scalarOutputCount, a->structureOutputSize, r);
++    }
++    return r;
++}
++
++#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iKeyStore.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iKeyStore.cpp
 @@ -0,0 +1,206 @@
@@ -2690,7 +3909,14 @@
  #include <kern/debug.h>
  
  class SC6820iPE : public IODTPlatformExpert {
-@@ -25,6 +26,55 @@
+@@ -19,12 +20,62 @@
+     virtual const char *deleteList(void);
+     virtual const char *excludeList(void);
+     virtual bool getMachineName(char *name, int maxLength);
++    virtual bool getModelName(char *name, int maxLength);
+     virtual long getGMTTimeOfDay(void);
+ };
+ 
  #define super IODTPlatformExpert
  OSDefineMetaClassAndStructors(SC6820iPE, IODTPlatformExpert);
  
@@ -2746,7 +3972,12 @@
  bool SC6820iPE::start(IOService * provider)
  {
      char name[64];
-@@ -41,6 +91,7 @@
+@@ -38,9 +89,12 @@
+     if (getMachineName(name, sizeof(name)))
+         populate_model_name(name);
+ 
++    present_as_iphone(provider);
++
      /* No RTC driver yet: without this, BSD start-up waits for one. */
      publishResource("IORTC", this);
  
@@ -2754,9 +3985,46 @@
      registerService();
      IOLog("SC6820iPE: platform started\n");
      return true;
+@@ -56,13 +110,34 @@
+     return "('chosen', 'memory', 'options', 'aliases', 'cpus')";
+ }
+ 
++/* iOS only knows Apple's devices: this phone passes for an iPhone 3GS, whose system it runs. */
+ bool SC6820iPE::getMachineName(char *name, int maxLength)
+ {
+-    if (!super::getMachineName(name, maxLength))
+-        strlcpy(name, "GT-S7262", maxLength);
++    strlcpy(name, "iPhone2,1", maxLength);
++    return true;
++}
++
++bool SC6820iPE::getModelName(char *name, int maxLength)
++{
++    strlcpy(name, "N88AP", maxLength);
+     return true;
+ }
+ 
++static void present_as_iphone(IOService *root)
++{
++    static const char names[] = "N88AP\0iPhone2,1\0AppleARM";
++    OSData *model = OSData::withBytes("iPhone2,1", 10), *compatible = OSData::withBytes(names, sizeof(names));
++
++    if (model && compatible) {
++        root->setProperty("model", model);
++        root->setProperty("compatible", compatible);
++    }
++    if (model)
++        model->release();
++    if (compatible)
++        compatible->release();
++}
++
+ /* The RTC sits behind the ADI bus and is not driven yet: time starts at 1970. */
+ long SC6820iPE::getGMTTimeOfDay(void)
+ {
 --- base4/iokit/KernelConfigTables.cpp
 +++ work/iokit/KernelConfigTables.cpp
-@@ -47,6 +47,12 @@
+@@ -47,6 +47,23 @@
  "     'IOProviderClass' = IOPlatformExpertDevice;"
  "     'IOProbeScore'    = 1000:32;"
  "   },"
@@ -2765,6 +4033,17 @@
 +"     'IOProviderClass' = IOResources;"
 +"     'IOResourceMatch' = IOKit;"
 +"     'IOMatchCategory' = AppleKeyStore;"
++"   },"
++"   {"
++"     'IOClass'         = IOCoreSurfaceRoot;"
++"     'IOProviderClass' = IOResources;"
++"     'IOResourceMatch' = IOKit;"
++"     'IOMatchCategory' = IOCoreSurfaceRoot;"
++"   },"
++"   {"
++"     'IOClass'         = AppleCLCD;"
++"     'IOProviderClass' = IOCoreSurfaceRoot;"
++"     'IOMatchCategory' = AppleCLCD;"
 +"   },"
  #endif
  "   {"
@@ -2809,11 +4088,12 @@
  //
 --- base4/iokit/conf/files.arm
 +++ work/iokit/conf/files.arm
-@@ -16,6 +16,7 @@
+@@ -16,6 +16,8 @@
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMNMI.cpp        optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMCHRPNVRAM.cpp  optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp         optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iKeyStore.cpp   optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp    optional iokitcpp
  
  # libIOKit
  iokit/Kernel/IOSyncer.cpp                             optional iokitcpp

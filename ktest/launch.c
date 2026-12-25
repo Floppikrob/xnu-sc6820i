@@ -154,12 +154,92 @@ static void syslog_text(void)
     m[0] = 0x80000014; m[1] = 52; m[2] = port; m[5] = 118; m[6] = 1; m[7] = (u32)text; m[8] = sizeof(text); m[9] = 0x01000100;
     r = msg_(m, 1, 52, 0, 0, 0); check_r("syslog text", (int)r, r == 0);
 }
+/* The drivers for pictures and the screen, called the way Apple's libraries do it. */
+static u32 io_msg[1200];
+static u32 io_send(u32 size, u32 to, u32 id, u32 complex)
+{
+    u32 reply = trap(-26, 0, 0, 0, 0, 0), r;
+    io_msg[0] = 0x1513 | complex << 31; io_msg[1] = size; io_msg[2] = to; io_msg[3] = reply; io_msg[4] = 0; io_msg[5] = id;
+    r = msg_(io_msg, 3, size, sizeof io_msg, reply, 0); return r;
+}
+static u32 io_service(const char *match)
+{
+    u32 master, n = 0, r;
+    if (io_send(24, trap(-29, 0, 0, 0, 0, 0), 205, 0)) return 0;
+    master = io_msg[7];
+    while (match[n]) n++;
+    n++; io_msg[6] = 0; io_msg[7] = 1; io_msg[8] = 0; io_msg[9] = n; memcpy(io_msg + 10, match, n);
+    r = io_send(40 + ((n + 3) & ~3u), master, 2892, 0);
+    return r || !(io_msg[0] >> 31) ? 0 : io_msg[7];
+}
+static u32 io_open(u32 service, u32 type)
+{
+    io_msg[6] = 2; io_msg[7] = task(); io_msg[8] = 0; io_msg[9] = 19u << 16;
+    io_msg[10] = 0; io_msg[11] = 0; io_msg[12] = 1u << 24 | 1u << 8;
+    io_msg[13] = 0; io_msg[14] = 1; io_msg[15] = type; io_msg[16] = 0; io_msg[17] = 1; io_msg[18] = 0;
+    if (io_send(76, service, 2877, 1) || !(io_msg[0] >> 31)) return 0;
+    return io_msg[7];
+}
+static u32 io_call(u32 to, u32 sel, const u32 *in, u32 nin, const void *data, u32 size, u32 *out, u32 nout, void *back, u32 room)
+{
+    u32 k = 8, i, r, n;
+    io_msg[6] = 0; io_msg[7] = 1; io_msg[k++] = sel; io_msg[k++] = nin;
+    for (i = 0; i < nin; i++) { io_msg[k++] = in[i]; io_msg[k++] = 0; }
+    io_msg[k++] = size; memcpy(io_msg + k, data, size); k += (size + 3) / 4;
+    for (i = 0; i < 4; i++) io_msg[k++] = 0;
+    io_msg[k++] = room; io_msg[k++] = nout;
+    for (i = 0; i < 4; i++) io_msg[k++] = 0;
+    if ((r = io_send(k * 4, to, 2880, 0)) || (r = io_msg[8])) return r;
+    n = io_msg[9]; if (n > room) return 1;
+    memcpy(back, io_msg + 10, n); k = 10 + (n + 3) / 4;
+    for (i = 0; i < io_msg[k] && i < nout; i++) out[i] = io_msg[k + 1 + 2 * i];
+    return 0;
+}
+static void screen(void)
+{
+    static const char what[] = "<dict><key>IOSurfaceWidth</key><integer size=\"32\">0x140</integer><key>IOSurfaceHeight</key><integer size=\"32\">0x1e0</integer>"
+        "<key>IOSurfaceBytesPerElement</key><integer size=\"32\">0x4</integer><key>IOSurfacePixelFormat</key><integer size=\"32\">0x42475241</integer></dict>";
+    static const char value[] = "\0\0\0\0<array><string>hello</string><string>TestKey</string></array>";
+    static u32 a[338], b[338], c[338], swap[54]; char text[256]; u32 v[4], x, y, r, id, root, conn, pass, lcd, fb, port; volatile u32 *p;
+    root = io_service("<dict><key>IONameMatch</key><string>IOCoreSurfaceRoot</string></dict>");
+    conn = root ? io_open(root, 0) : 0; check_r("surface service", (int)root, root && conn);
+    r = io_call(conn, 0, 0, 0, what, sizeof what, 0, 0, a, sizeof a); id = a[4];
+    check_r("surface made", (int)r, r == 0 && a[6] == 320 && a[7] == 480 && a[8] == 1280 && a[0] && a[2] && id);
+    if (r) return;
+    p = (volatile u32 *)a[0];
+    for (y = 0; y < 480; y++) for (x = 0; x < 320; x++)
+        p[y * 320 + x] = 0xFF000000 | (x * 255 / 319) << 16 | (y * 255 / 479) << 8 | ((x / 20 + y / 20) & 1 ? 0xC0 : 0x20);
+    r = io_call(conn, 6, &id, 1, 0, 0, 0, 0, b, sizeof b); check_r("surface found again", (int)r, r == 0 && b[0] == a[0] && b[4] == id);
+    pass = io_open(root, id); r = pass ? io_call(pass, 0, 0, 0, 0, 0, 0, 0, c, sizeof c) : 1; check_r("surface passed on", (int)r, r == 0 && c[4] == id);
+    v[0] = id; v[1] = 0; v[2] = 0; r = io_call(conn, 3, 0, 0, v, 12, 0, 0, b, 4); check_r("surface changed", (int)b[0], r == 0 && b[0] == 1 && ((volatile u32 *)a[2])[2] == 1);
+    memcpy(text, value, sizeof value); memcpy(text, &id, 4); r = io_call(conn, 11, 0, 0, text, sizeof value, 0, 0, b, 0);
+    check_r("surface value set", (int)r, r == 0 && ((volatile u32 *)a[2])[5] > 0);
+    memcpy(text + 4, "TestKey", 8); r = io_call(conn, 12, 0, 0, text, 12, 0, 0, b, 256); check_r("surface value read", (int)r, r == 0 && same((u8 *)b, (const u8 *)"<string", 7));
+    r = io_call(conn, 6, (u32[]){ 400 }, 1, 0, 0, 0, 0, c, sizeof c); check_r("no such surface", (int)r, r != 0);
+    lcd = io_service("<dict><key>IOProviderClass</key><string>IOMobileFramebuffer</string></dict>");
+    fb = lcd ? io_open(lcd, 0) : 0; check_r("screen service", (int)lcd, lcd && fb);
+    r = io_call(fb, 8, 0, 0, 0, 0, v, 2, c, 0); check_r("screen size", (int)r, r == 0 && v[0] == 320 && v[1] == 480);
+    r = io_call(fb, 3, (u32[]){ 0 }, 1, 0, 0, v, 1, c, 0); check_r("screen picture", (int)r, r == 0 && v[0] && v[0] != id);
+    r = io_call(fb, 4, 0, 0, 0, 0, v, 1, c, 0); check_r("swap begun", (int)r, r == 0 && v[0]);
+    swap[0] = v[0]; swap[1] = id; swap[6] = swap[36] = 320; swap[7] = swap[37] = 480; swap[46] = swap[47] = 1;
+    r = io_call(fb, 5, 0, 0, swap, 216, 0, 0, c, 0); check_r("swap shown", (int)r, r == 0);
+    /* the refresh signal */
+    port = new_port(1);
+    { u32 m[12] = { 0x80001413, 48, fb, 0, 0, 2882, 1, port, 0, 20u << 16, 0, 1 }, reply = trap(-26, 0, 0, 0, 0, 0);
+      u32 k[20]; memcpy(k, m, 48); k[0] = 0x80001513; k[1] = 60; k[3] = reply; k[12] = 0; k[13] = 0; k[14] = 0; r = msg_(k, 3, 60, sizeof k, reply, 0); if (!r) r = k[8]; }
+    check_r("signal port", (int)r, r == 0);
+    r = io_call(fb, 9, (u32[]){ 0x1234, 0x5678 }, 2, 0, 0, 0, 0, c, 0); x = take_id(port, 500); y = take_id(port, 500);
+    check_r("refresh signal", (int)x, r == 0 && x == 53 && y == 53);
+    r = io_call(fb, 9, (u32[]){ 0, 0 }, 2, 0, 0, 0, 0, c, 0); check_r("signal off", (int)r, r == 0);
+    for (x = 0; x < 3; x++) r = io_call(conn, 1, &id, 1, 0, 0, 0, 0, c, 0);
+    y = io_call(conn, 1, &id, 1, 0, 0, 0, 0, c, 0); check_r("surface released", (int)r, r == 0 && y != 0);
+}
 __attribute__((used)) void start_c(void)
 {
     int kq, r, id[2] = { 0, 0 };
     puts_("launchd checks\n");
     kq = S0(362); check_r("kqueue", kq, kq >= 0);
-    ports(kq); children(kq); sessions(); sockets(kq); memory(); sandbox(); guarded(); syslog_text();
+    ports(kq); children(kq); sessions(); sockets(kq); memory(); sandbox(); guarded(); syslog_text(); screen();
     r = S1(50, "root"); check_r("setlogin", r, r == 0 || r == -1); (void)id;
     puts_(bad ? "SOME LAUNCHD CHECKS FAILED\n" : "ALL LAUNCHD CHECKS PASSED\n");
     exit_(bad);
