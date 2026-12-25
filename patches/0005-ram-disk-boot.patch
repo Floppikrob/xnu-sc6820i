@@ -1709,7 +1709,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,432 @@
 +/*
 + * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
 + * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
@@ -1760,6 +1760,7 @@
 +#define IOS_TOP         40
 +#define IOS_LINES       720
 +struct hid_finger { int down, changed; uint32_t x, y; };        /* x and y: 0 to 1 in 1/65536 */
++extern int SC6820i_power_key(int start);
 +extern int SC6820i_hid_ready(void);
 +extern int SC6820i_hid_fingers(const struct hid_finger *f);
 +extern int SC6820i_hid_key(uint32_t page, uint32_t usage, int down);
@@ -1831,13 +1832,78 @@
 +}
 +
 +/*
++ * The buttons: a matrix on the chip's keypad block (volume and Home, places as
++ * in the vendor's devices.c) and the power button. Polled like the panel.
++ * Bits follow the two touch keys: 2 Home, 3 volume up, 4 volume down, 5 power.
++ */
++#define KPD_PHYS        0x47000000
++#define KEYS            6
++
++static uint32_t keys_poll(int start)
++{
++    static vm_offset_t kpd, glb;
++    static uint32_t down, turn, no_power, shown;
++    static const uint8_t bit[6] = { 3, 4, 3, 0, 2, 0 };         /* by row * 2 + column */
++    uint32_t raw, place, before = down, i;
++
++    if (start) {
++        kpd = ml_io_map(KPD_PHYS, PAGE_SIZE);
++        glb = ml_io_map(GREG_PHYS, PAGE_SIZE);
++        REG(glb + GLB_SOFT_RST) |= 2;
++        IOSleep(2);
++        REG(glb + GLB_SOFT_RST) &= ~2u;
++        REG(glb + GLB_GEN0) |= 1u << 8 | 1u << 26;
++        REG(kpd + 0x10) = 0xFFF;                /* forget old events */
++        REG(kpd + 0x18) = 0xFFFF;               /* polarity */
++        REG(kpd + 0x28) = 1;                    /* clock divider */
++        REG(kpd + 0x20) = 0xC;
++        REG(kpd + 0x1C) = 5;                    /* debounce */
++        REG(kpd + 0x24) = 32767;
++        REG(kpd + 0x04) = 0xFF;                 /* events, not wired to the processor: the GIC input stays off */
++        REG(kpd + 0x00) = 1u << 19 | 1u << 10 | 2 | 1;
++        __asm__ volatile("dsb");
++        no_power = SC6820i_power_key(1);
++        printf("keys: control %x state %x power %s\n", REG(kpd), REG(kpd + 0x2C), no_power ? "stuck, not used" : "ok");
++        return 0;
++    }
++    raw = REG(kpd + 0x08) & 0xFF;
++    if (raw) {
++        place = REG(kpd + 0x2C);
++        REG(kpd + 0x10) = 0xFFF;
++        for (i = 0; i < 4; i++) {
++            uint32_t p = place >> (i * 8), n = (p >> 4 & 7) * 2 + (p & 7);
++
++            if (!(raw >> i & 0x11))
++                continue;
++            if (shown < 20) {
++                shown++;
++                printf("keys: place %x %s\n", p & 0x77, raw >> i & 0x10 ? "up" : "down");
++            }
++            if (n >= sizeof(bit) || !bit[n])
++                continue;
++            if (raw >> i & 0x10)
++                down &= ~(1u << bit[n]);
++            else
++                down |= 1u << bit[n];
++        }
++    }
++    if (!no_power && turn++ % 4 == 0)
++        down = (down & ~(1u << 5)) | (SC6820i_power_key(0) ? 1u << 5 : 0);
++    if ((before ^ down) & 1u << 5 && shown < 20) {
++        shown++;
++        printf("keys: power %s\n", down & 1u << 5 ? "down" : "up");
++    }
++    return down;
++}
++
++/*
 + * Keeps iOS informed: compares what it was told last with what is. What does
 + * not fit into its queue is told 10 ms later. Movement goes out every 20 ms.
-+ * Touch key 0 (left) is the power button of an iPhone, key 1 (right) is Home.
++ * Both touch keys stand for Home, like the button between them.
 + */
 +static void tell_ios(const struct zt_state *is)
 +{
-+    static const uint16_t usage[ZT_BUTTONS] = { 0x30, 0x40 };
++    static const uint16_t usage[KEYS] = { 0x40, 0x40, 0x40, 0xE9, 0xEA, 0x30 };
 +    static struct zt_state told;
 +    static uint32_t skip;
 +    struct hid_finger f[ZT_FINGERS];
@@ -1860,7 +1926,7 @@
 +    }
 +    if ((changed || (moved && skip++ % 2)) && SC6820i_hid_fingers(f))
 +        bcopy(is->finger, told.finger, sizeof(told.finger));
-+    for (i = 0; i < ZT_BUTTONS; i++)
++    for (i = 0; i < KEYS; i++)
 +        if (((told.buttons ^ is->buttons) & (1u << i)) && SC6820i_hid_key(0x0C, usage[i], (is->buttons >> i) & 1))
 +            told.buttons ^= 1u << i;
 +}
@@ -1969,6 +2035,8 @@
 +    }
 +    if (!touch_sim)
 +        printf("touch0: chip %04x hw %04x firmware %u checksum %u\n", zt.chip, zt.hw_id, zt.firmware, zt.use_sum);
++    if (!touch_sim)
++        (void) keys_poll(1);
 +    for (;;) {
 +        IOSleep(10);
 +        r = touch_sim ? sim_poll(&is) : zt_poll(&is, WIDTH, HEIGHT);
@@ -1984,6 +2052,8 @@
 +            was = is;
 +        }
 +        ios = is;
++        if (!touch_sim)
++            ios.buttons |= keys_poll(0);
 +        ghost(&ios);
 +        tell_ios(&ios);
 +    }
@@ -6713,10 +6783,27 @@
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
-@@ -267,6 +343,118 @@
+@@ -267,6 +343,135 @@
      return value & 0xFFFF;
  }
  
++/* The power button hangs on the power chip: input 3 of its block at 0x100, low while pressed. */
++int SC6820i_power_key(int start)
++{
++    uint32_t cpsr, v;
++
++    if (gQemu)
++        return 0;
++    cpsr = irq_off();
++    if (start) {
++        adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 8);
++        adi_write(0x104, adi_read(0x104) | 8);
++    }
++    v = adi_read(0x100);
++    irq_back(cpsr);
++    return !(v & 8);
++}
++
 +/* The next start goes to RECOVERY, also when the watchdog causes it. */
 +static int gRecovery;
 +void SC6820i_recovery_next(void)
@@ -6832,7 +6919,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +467,9 @@
+@@ -279,6 +484,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -6842,7 +6929,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +485,114 @@
+@@ -294,6 +502,114 @@
      return 0;
  }
  
