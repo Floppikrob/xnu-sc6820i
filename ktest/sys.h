@@ -41,7 +41,7 @@ static int fork_(void) { int r = S0(2); return r >= 0 && sys_r1 ? 0 : r; }
 static int wait_(int pid, int *status) { return S4(7, pid, status, 0, 0); }
 static void exit_(int c) { S1(1, c); for (;;) ; }
 static void *mmap_(u32 at, u32 n, int prot, int flags, int fd, u32 off) { return (void *)sys(197, at, n, (u32)prot, (u32)flags, (u32)fd, off, 0); }
-static void sleep_ms(int ms) { int tv[2] = { 0, ms * 1000 }; sys(93, 0, 0, 0, 0, (u32)tv, 0, 0); }
+static void sleep_ms(int ms) { int tv[2] = { ms / 1000, ms % 1000 * 1000 }; sys(93, 0, 0, 0, 0, (u32)tv, 0, 0); }
 static int same(const u8 *a, const u8 *b, u32 n) { while (n && *a == *b) a++, b++, n--; return !n; }
 __attribute__((used)) void *memset(void *to, int c, unsigned long n) { volatile u8 *p = to; while (n--) *p++ = (u8)c; return to; }
 __attribute__((used)) void *memcpy(void *to, const void *from, unsigned long n) { volatile u8 *p = to; const u8 *q = from; while (n--) *p++ = *q++; return to; }
