@@ -4553,7 +4553,26 @@
  iokit/Kernel/IOSyncer.cpp                             optional iokitcpp
 --- base4/osfmk/arm/arm_vm_init.c
 +++ work/osfmk/arm/arm_vm_init.c
-@@ -378,6 +378,7 @@
+@@ -171,6 +171,7 @@
+  * Maps a linear range of physical pages starting at 'phys_start' and ending
+  * at 'phys_end' into an L2 cache region starting at PA 'pa_cache_start'.
+  */
++#define L2_WRITEBACK    ((5 << 6) | (MMU_TEXCB_CA_WB_WA << 2))
+ void l2_map_linear_range(uint32_t pa_cache_start, uint32_t phys_start,
+                          uint32_t phys_end)
+ {
+@@ -194,8 +195,8 @@
+         *ptv |= L2_SMALL_PAGE;
+         *ptv |= L2_ACCESS_PRW;
+ 
+-        /* Writethrough, no write allocate. */
+-        *ptv |= (MMU_TEXCB_CA_WT_NWA << 2);
++        /* Writeback, write allocate, as pmap.c maps the same pages: the Cortex-A5 does not cache write-through memory. */
++        *ptv |= L2_WRITEBACK;
+ 
+         pte_iter += sizeof(unsigned int);
+         phys_iter += PAGE_SIZE;
+@@ -378,6 +379,7 @@
       * Map them... 
       */
      vm_offset_t *vecpt_start = (vm_offset_t *)(first_avail), *vectp, *va_vecpt;
@@ -4561,6 +4580,19 @@
      vectp = (vm_offset_t *)addr_to_tte(phys_to_virt(cpu_ttb), VECTORS_BASE);
      *vectp = (((uint32_t) vecpt_start) | L1_TYPE_PTE);
      va_vecpt = (vm_offset_t *)(phys_to_virt(vecpt_start) + pte_offset(VECTORS_BASE));
+@@ -385,10 +387,10 @@
+     /* NS-VBAR support */
+ #ifndef _ARM_ARCH_7
+     *va_vecpt =
+-        virt_to_phys(&ExceptionVectorsBase) | L2_ACCESS_PRW | L2_SMALL_PAGE;
++        virt_to_phys(&ExceptionVectorsBase) | L2_ACCESS_PRW | L2_SMALL_PAGE | L2_WRITEBACK;
+ #else
+     *va_vecpt =
+-        virt_to_phys(&HighExceptionVectorsBase) | L2_ACCESS_PRW | L2_SMALL_PAGE;
++        virt_to_phys(&HighExceptionVectorsBase) | L2_ACCESS_PRW | L2_SMALL_PAGE | L2_WRITEBACK;
+ #endif
+ 
+     /*
 --- base4/osfmk/arm/armv/cpufunc-v7.s
 +++ work/osfmk/arm/armv/cpufunc-v7.s
 @@ -48,22 +48,23 @@
@@ -4599,6 +4631,145 @@
  	mov r0, #0
  #ifdef MULTIPROCESSOR
  	mcr	p15, 0, r0, c8, c3, 0	@ flush I+D tlb all
+@@ -269,14 +271,10 @@
+ 
+ /* * LINTSTUB: void arm_idcache_wbinv_all(void); */
+ ENTRY_NP(arm_idcache_wbinv_all)
+-	/*
+-	 * We assume that the code here can never be out of sync with the
+-	 * dcache, so that we can safely flush the Icache and fall through
+-	 * into the Dcache purging code.
+-	 */
+-	dmb
+-	mcr	p15, 0, r0, c7, c5, 0
+-	b	_C_LABEL(arm_dcache_wbinv_all)
++	stmdb	sp!, {r0, lr}
++	bl	_C_LABEL(arm_dcache_wbinv_all)	@ new code goes to memory first
++	ldmia	sp!, {r0, lr}
++	b	_C_LABEL(arm_icache_inv_all)
+ END(arm_idcache_wbinv_all)
+ 
+ /*
+@@ -286,102 +284,16 @@
+ /* * LINTSTUB: void arm_icache_inv_all(void); */
+ ENTRY_NP(arm_icache_inv_all)
+ 	mov	r0, #0
+-	mcr	p15, 2, r0, c0, c0, 0	@ set cache level to L1
+-	mrc	p15, 1, r0, c0, c0, 0	@ read CCSIDR
+-
+-	ubfx	r2, r0, #13, #15	@ get num sets - 1 from CCSIDR
+-	ubfx	r3, r0, #3, #10		@ get numways - 1 from CCSIDR
+-	clz	r1, r3			@ number of bits to MSB of way
+-	lsl	r3, r3, r1		@ shift into position
+-	mov	ip, #1			@ 
+-	lsl	ip, ip, r1		@ ip now contains the way decr
+-
+-	ubfx	r0, r0, #0, #3		@ get linesize from CCSIDR
+-	add	r0, r0, #4		@ apply bias
+-	lsl	r2, r2, r0		@ shift sets by log2(linesize)
+-	add	r3, r3, r2		@ merge numsets - 1 with numways - 1
+-	sub	ip, ip, r2		@ subtract numsets - 1 from way decr
+-	mov	r1, #1
+-	lsl	r1, r1, r0		@ r1 now contains the set decr
+-	mov	r2, ip			@ r2 now contains set way decr
+-
+-	/* r3 = ways/sets, r2 = way decr, r1 = set decr, r0 and ip are free */
+-1:	mcr	p15, 0, r3, c7, c6, 2	@ invalidate line
+-	movs	r0, r3			@ get current way/set
+-	beq	2f			@ at 0 means we are done.
+-	movs	r0, r0, lsl #10		@ clear way bits leaving only set bits
+-	subne	r3, r3, r1		@ non-zero?, decrement set #
+-	subeq	r3, r3, r2		@ zero?, decrement way # and restore set count
+-	b	1b
+-
+-2:	dsb				@ wait for stores to finish
+-	mov	r0, #0			@ and ...
+-	mcr	p15, 0, r0, c7, c5, 0	@ invalidate L1 cache
+-	isb				@ instruction sync barrier
+-	bx	lr			@ return
+-END(arm_icache_inv_all)
+-
+-/* * LINTSTUB: void arm_dcache_inv_all(void); */
+-ENTRY_NP(arm_dcache_inv_all)
+-	mrc	p15, 1, r0, c0, c0, 1	@ read CLIDR
+-	ands	r3, r0, #0x07000000
+-	beq	.Ldone_inv
+-	lsr	r3, r3, #23		@ left align loc (low 4 bits)
+-
+-	mov	r1, #0
+-.Lstart_inv:
+-	add	r2, r3, r3, lsr #1	@ r2 = level * 3 / 2
+-	mov	r1, r0, lsr r2		@ r1 = cache type
+-	and	r1, r1, #7
+-	cmp	r1, #2			@ is it data or i&d?
+-	blt	.Lnext_level_inv	@ nope, skip level
+-
+-	mcr	p15, 2, r3, c0, c0, 0	@ select cache level
+-	isb
+-	mrc	p15, 1, r0, c0, c0, 0	@ read CCSIDR
+-
+-	ubfx	ip, r0, #0, #3		@ get linesize from CCSIDR
+-	add	ip, ip, #4		@ apply bias
+-	ubfx	r2, r0, #13, #15	@ get numsets - 1 from CCSIDR
+-	lsl	r2, r2, ip		@ shift to set position
+-	orr	r3, r3, r2		@ merge set into way/set/level 
+-	mov	r1, #1
+-	lsl	r1, r1, ip		@ r1 = set decr
+-
+-	ubfx	ip, r0, #3, #10		@ get numways - 1 from [to be discarded] CCSIDR
+-	clz	r2, ip			@ number of bits to MSB of way
+-	lsl	ip, ip, r2		@ shift by that into way position
+-	mov	r0, #1			@ 
+-	lsl	r2, r0, r2		@ r2 now contains the way decr
+-	mov	r0, r3 			@ get sets/level (no way yet)
+-	orr	r3, r3, ip		@ merge way into way/set/level
+-	bfc	r0, #0, #4		@ clear low 4 bits (level) to get numset - 1
+-	sub	r2, r2, r0		@ subtract from way decr
+-
+-	/* r3 = ways/sets/level, r2 = way decr, r1 = set decr, r0 and ip are free */
+-1:	mcr	p15, 0, r3, c7, c6, 2	@ invalidate line
+-	cmp	r3, #15			@ are we done with this level (way/set == 0) 
+-	bls	.Lnext_level_inv	@ yes, go to next level
+-	lsl	r0, r3, #10		@ clear way bits leaving only set/level bits
+-	lsr	r0, r0, #4		@ clear level bits leaving only set bits
+-	subne	r3, r3, r1		@ non-zero?, decrement set #
+-	subeq	r3, r3, r2		@ zero?, decrement way # and restore set count
+-	b	1b
+-
+-.Lnext_level_inv:
+-	mrc	p15, 1, r0, c0, c0, 1	@ read CLIDR
+-	and	ip, r0, #0x07000000	@ narrow to LoC
+-	lsr	ip, ip, #23		@ left align LoC (low 4 bits)
+-	add	r3, r3, #2		@ go to next level
+-	cmp	r3, ip			@ compare
+-	blt	.Lstart_inv		@ not done, next level (r0 == CLIDR)
+-
+-.Ldone_inv:
+-	mov	r0, #0			@ default back to cache level 0
+-	mcr	p15, 2, r0, c0, c0, 0	@ select cache level
++	mcr	p15, 0, r0, c7, c5, 0	@ instruction cache
++	mcr	p15, 0, r0, c7, c5, 6	@ branches
+ 	dsb
+ 	isb
+ 	bx	lr
++END(arm_icache_inv_all)
++
++/* Data that is only in the cache must survive: write it back too. */
++ENTRY_NP(arm_dcache_inv_all)
++	b	_C_LABEL(arm_dcache_wbinv_all)
+ END(arm_dcache_inv_all)
+ 
+ /* * LINTSTUB: void arm_dcache_wbinv_all(void); */
+@@ -425,8 +337,7 @@
+ 1:	mcr	p15, 0, r3, c7, c14, 2	@ writeback and invalidate line
+ 	cmp	r3, #15			@ are we done with this level (way/set == 0) 
+ 	bls	.Lnext_level_wbinv	@ yes, go to next level
+-	lsl	r0, r3, #10		@ clear way bits leaving only set/level bits
+-	lsr	r0, r0, #4		@ clear level bits leaving only set bits
++	movs	r0, r3, lsl #10	@ only set bits are left: zero after the last set of a way
+ 	subne	r3, r3, r1		@ non-zero?, decrement set #
+ 	subeq	r3, r3, r2		@ zero?, decrement way # and restore set count
+ 	b	1b
 --- base4/osfmk/arm/bcopyinout.s
 +++ work/osfmk/arm/bcopyinout.s
 @@ -1038,7 +1038,7 @@
@@ -4821,7 +4992,42 @@
          vfp_context_save(thread->machine.uvfp);
 --- base4/osfmk/arm/pmap.c
 +++ work/osfmk/arm/pmap.c
-@@ -1292,10 +1292,11 @@
+@@ -1179,9 +1179,9 @@
+  * pmap_get_cache_attributes
+  */
+ unsigned int pmap_get_cache_attributes(ppnum_t pn) {
+-    /* If the pmap subsystem isn't up, just assume writethrough cache. */
++    /* The Cortex-A5 caches write-back memory only: it treats write-through as not cacheable. */
+     if(!pmap_initialized)
+-        return (ARM_CACHEBIT_WT_NWA_BUFFERED << 2) | (ARM_L2_4KB_TEX(ARM_L2_TEX_100 | ARM_CACHEBIT_WT_NWA_BUFFERED));
++        return (ARM_CACHEBIT_WB_WA_BUFFERED << 2) | (ARM_L2_4KB_TEX(ARM_L2_TEX_100 | ARM_CACHEBIT_WB_WA_BUFFERED));
+ 
+     /* If it's out of memory, assume it's not cacheable at all. */
+     if(!pmap_valid_page(pn))
+@@ -1198,8 +1198,7 @@
+         /* No cache, strongly ordered memory. */
+         template |= 0;
+     else
+-        /* Assume writethrough, no write allocate for now. */
+-        template |= (ARM_CACHEBIT_WT_NWA_BUFFERED << 2) | (ARM_L2_4KB_TEX(ARM_L2_TEX_100 | ARM_CACHEBIT_WT_NWA_BUFFERED));
++        template |= (ARM_CACHEBIT_WB_WA_BUFFERED << 2) | (ARM_L2_4KB_TEX(ARM_L2_TEX_100 | ARM_CACHEBIT_WB_WA_BUFFERED));
+ 
+     return template;
+ }
+@@ -1247,6 +1246,12 @@
+ }
+ 
+ 
++/*
++ * Tables live in write-back memory, but the walker reads them past the data cache:
++ * push every changed entry out. The caller's TLB flush brings the barrier.
++ */
++#define PTE_CLEAN(p) __asm__ volatile("mcr p15, 0, %0, c7, c10, 1"::"r"(p):"memory")
++
+ /**
+  * pmap_flush_tlbs
+  */
+@@ -1292,10 +1297,11 @@
      if (flush_self) {
          if (pmap_asid_ncpus) {
              pmap_asid_validate_cpu(pmap, my_cpu);
@@ -4837,7 +5043,37 @@
          }
          else
              arm_tlb_flushID();
-@@ -1455,7 +1456,7 @@
+@@ -1354,6 +1360,7 @@
+             pt_entry_t* cpte = (pt_entry_t*)ptep;
+             *cpte &= cacheability_mask;
+             *cpte |= attributes;
++            PTE_CLEAN(cpte);
+             pmap_flush_tlbs(pmap, vaddr, vaddr + PAGE_SIZE);
+ 
+             pvh_e = nexth;
+@@ -1379,10 +1386,10 @@
+         template &= cacheability_mask;
+     } else {
+         /*
+-         * Writethrough.
++         * Writethrough: the same as writeback, one page may not have two kinds of mappings.
+          */
+         if(cacheattr == VM_WIMG_WTHRU)
+-            template |= (ARM_CACHEBIT_WT_NWA_BUFFERED << 2) | (ARM_L2_4KB_TEX(ARM_L2_TEX_100 | ARM_CACHEBIT_WT_NWA_BUFFERED));
++            template |= (ARM_CACHEBIT_WB_WA_BUFFERED << 2) | (ARM_L2_4KB_TEX(ARM_L2_TEX_100 | ARM_CACHEBIT_WB_WA_BUFFERED));
+         /*
+          * Writecombine/copyback = writeback.
+          */
+@@ -1400,6 +1407,8 @@
+ 
+     LOCK_PVH(pai);
+     pmap_update_cache_attributes_locked(pn, template);
++    if (pmap_valid_page(pn))
++        arm_dcache_wbinv_range(phys_to_virt(pn << PAGE_SHIFT), PAGE_SIZE);
+ 
+     if(cacheattr & VM_MEM_NOT_CACHEABLE)
+         phys_attribute_set(pn, PMAP_OSPTE_TYPE_NOCACHE);
+@@ -1455,7 +1464,7 @@
          pmap_ledger_credit(map, task_ledgers.wired_mem, PAGE_SIZE);
          OSAddAtomic(+1, &map->pm_stats.wired_count);
          phys_attribute_set(pa >> PAGE_SHIFT, PMAP_OSPTE_TYPE_WIRED);
@@ -4846,7 +5082,7 @@
          /*
           * Unwiring the mapping.
           */
-@@ -1505,7 +1506,7 @@
+@@ -1505,7 +1514,7 @@
       * This is because the TTBCR is set to 4kB, and all higher page table
       * address accesses will go to the kernel.
       */
@@ -4855,7 +5091,7 @@
          return 0;
  
      /*
-@@ -2349,9 +2350,9 @@
+@@ -2349,9 +2358,9 @@
      virt_begin = *__first_avail;
  
      /*
@@ -4867,7 +5103,31 @@
  
      /*
       * Set the available page amount. 
-@@ -2852,7 +2853,7 @@
+@@ -2455,6 +2464,7 @@
+     assert((page->phys_page << PAGE_SHIFT) > gPhysBase);
+     ctr = (page->phys_page) - (gPhysBase >> PAGE_SHIFT);
+     bzero((void *)phys_to_virt(page->phys_page << PAGE_SHIFT), PAGE_SIZE);
++    arm_dcache_wb_range(phys_to_virt(page->phys_page << PAGE_SHIFT), PAGE_SIZE);
+     vm_page_insert(page, pmap->pm_obj, ctr);
+ 
+     /*
+@@ -2725,6 +2735,7 @@
+              * Copy the old entries to the new area.
+              */
+             bcopy((void *) map->pm_l1_virt, (void *) phys_to_virt(pages->phys_page << PAGE_SHIFT), map->pm_l1_size);
++            arm_dcache_wb_range(phys_to_virt(pages->phys_page << PAGE_SHIFT), expansion_size);
+ #if 1
+             kprintf("pmap_expand_ttb: 0x%x => 0x%x\n", map->pm_l1_virt, phys_to_virt(pages->phys_page << PAGE_SHIFT));
+ #endif
+@@ -2817,6 +2828,7 @@
+      * Overwrite the old L1 mapping in this region with a fresh L1 descriptor.
+      */
+     *tte = ((page->phys_page << PAGE_SHIFT) & L1_PTE_ADDR_MASK) | L1_TYPE_PTE;
++    PTE_CLEAN(tte);
+ 
+     /*
+      * Flush the TLBs since we updated the page tables.
+@@ -2852,7 +2864,7 @@
      /*
       * Only low addresses are supported for user pmaps.
       */
@@ -4876,7 +5136,7 @@
          kprintf("pmap_enter_options: low address 0x%08X is invalid for pmap %p\n", va, pmap);
          return KERN_INVALID_ARGUMENT;
      }
-@@ -2919,8 +2920,7 @@
+@@ -2919,14 +2931,14 @@
                  OSAddAtomic(+1, &pmap->pm_stats.wired_count);
                  phys_attribute_set(pa, PMAP_OSPTE_TYPE_WIRED);
                  pmap_ledger_credit(pmap, task_ledgers.wired_mem, PAGE_SIZE);
@@ -4886,7 +5146,14 @@
                  OSAddAtomic(-1, &pmap->pm_stats.wired_count);
                  pmap_ledger_debit(pmap, task_ledgers.wired_mem, PAGE_SIZE);
              }
-@@ -2968,7 +2968,7 @@
+         }
+ 
+         *(uint32_t *) pte = template_pte;
++    PTE_CLEAN(pte);
+ 
+         /*
+          * The work here is done, the PTE will now have new permissions. Flush the TLBs for the
+@@ -2968,7 +2980,7 @@
                  OSAddAtomic(-1, &pmap->pm_stats.resident_count);
              }
  
@@ -4895,7 +5162,15 @@
                  assert(pmap->pm_stats.wired_count >= 1);
                  OSAddAtomic(-1, &pmap->pm_stats.wired_count);
                  phys_attribute_clear(pa, PMAP_OSPTE_TYPE_WIRED);
-@@ -3113,6 +3113,14 @@
+@@ -3103,6 +3115,7 @@
+     template_pte |= pmap_get_cache_attributes(pa);
+ 
+     *(uint32_t *) pte = template_pte;
++    PTE_CLEAN(pte);
+ 
+     /* 
+      * Unlock the pv. (if it is managed by us)
+@@ -3113,6 +3126,14 @@
  
   enter_options_done:
      /*
@@ -4910,7 +5185,27 @@
       * Done, now invalidate the TLB for a single page.
       */
      pmap_flush_tlbs(pmap, va, va + PAGE_SIZE);
-@@ -3373,7 +3381,8 @@
+@@ -3246,8 +3267,10 @@
+          */
+         for (kva = vm_kernel_stext; kva < vm_kernel_etext; kva += PAGE_SIZE) {
+             ptep = (pt_entry_t *)pmap_pte(kernel_pmap, (vm_map_offset_t) kva);
+-            if (ptep)
++            if (ptep) {
+                 *ptep |= L2_ACCESS_APX;
++                PTE_CLEAN(ptep);
++            }
+         }
+     }
+ 
+@@ -3297,6 +3320,7 @@
+             dpte |= L2_ACCESS_APX;
+         }
+         *pte = dpte;
++        PTE_CLEAN(pte);
+     }
+ 
+     /*
+@@ -3373,7 +3397,8 @@
              continue;
  
          num_removed++;
@@ -4920,6 +5215,71 @@
              phys_attribute_clear(pai, PMAP_OSPTE_TYPE_WIRED);
              num_unwired++;
          }
+@@ -3382,6 +3407,7 @@
+          * Nuke the page table entry.
+          */
+         *cpte = 0;
++        PTE_CLEAN(cpte);
+ 
+         /*
+          * Continue onwards if pmap isn't up yet.. (keep nuking pages!)
+@@ -3555,6 +3581,7 @@
+     our_pmap->pm_l1_phys = new_l1->phys_page << PAGE_SHIFT;
+     our_pmap->pm_l1_virt = phys_to_virt(new_l1->phys_page << PAGE_SHIFT);
+     bzero((void *)phys_to_virt(new_l1->phys_page << PAGE_SHIFT), PAGE_SIZE);
++    arm_dcache_wb_range(our_pmap->pm_l1_virt, PAGE_SIZE);
+ 
+     /*
+      * New pmaps have 4096 bytes of TTB area.
+@@ -3650,6 +3677,7 @@
+                  * Remove the mapping, collecting any modify bits.
+                  */
+                 *(pt_entry_t *) pte = 0;
++                PTE_CLEAN(pte);
+                 pmap_flush_tlbs(pmap, vaddr, vaddr + PAGE_SIZE);
+                 phys_attribute_clear(pn, PMAP_OSPTE_TYPE_REFERENCED | PMAP_OSPTE_TYPE_MODIFIED);
+                 if (pmap->pm_stats.resident_count < 1)
+@@ -3684,6 +3712,7 @@
+                  * Write-protect.
+                  */
+                 *(pt_entry_t *) pte |= (L2_ACCESS_APX);
++                PTE_CLEAN(pte);
+                 pmap_flush_tlbs(pmap, vaddr, vaddr + PAGE_SIZE);
+             }
+ 
+@@ -3930,8 +3959,15 @@
+                      */
+                     if (set_NX)
+                         *spte |= L2_NX_BIT;
+-                    else
++                    else {
++                        ppnum_t code = (*spte & L2_ADDR_MASK) >> PAGE_SHIFT;
++                        if ((*spte & L2_NX_BIT) && pmap_valid_page(code)) {     /* data becomes code */
++                            arm_dcache_wb_range(phys_to_virt(code << PAGE_SHIFT), PAGE_SIZE);
++                            __asm__ volatile("mcr p15, 0, %0, c7, c5, 0\n mcr p15, 0, %0, c7, c5, 6"::"r"(0):"memory");
++                        }
+                         *spte &= ~(L2_NX_BIT);
++                    }
++                    PTE_CLEAN(spte);
+                     num_found++;
+                 }
+                 spte++;
+@@ -4041,6 +4077,7 @@
+          * Store the TTE.
+          */
+         *tte = target;
++        PTE_CLEAN(tte);
+         vaddr += (_1MB);
+     }
+     PMAP_UNLOCK(grand);
+@@ -4091,6 +4128,7 @@
+         if (tte == 0)
+             panic("pmap_unnest: no tte, grand %p vaddr 0x%llx\n", grand, vaddr);
+         *tte = 0;
++        PTE_CLEAN(tte);
+         vaddr += (_1MB);
+     }
+ 
 --- base4/osfmk/arm/status.c
 +++ work/osfmk/arm/status.c
 @@ -60,6 +60,8 @@
@@ -5352,7 +5712,7 @@
      /* Is it a trap? */
      cmp     r11, #0x80000000
      beq     swi_trap
-@@ -199,8 +199,10 @@
+@@ -199,15 +199,17 @@
      b       thread_get_cthread_trap
  
  swi_trap_tb:
@@ -5364,7 +5724,16 @@
 +    bl      _thread_exception_return
  
  icache_inv_trap:
-     bl      _arm_icache_inv_all
+-    bl      _arm_icache_inv_all
++    bl      _arm_idcache_wbinv_all       /* the new code may still be in the data cache */
+     bl      _thread_exception_return
+ 
+ dcache_inv_trap:
+-    bl      _arm_dcache_inv_all
++    bl      _arm_dcache_wbinv_all
+     bl      _thread_exception_return
+ 
+ thread_set_cthread_trap:
 @@ -566,6 +568,9 @@
  
      /* The following routine should also be shared with data abort. */
@@ -5737,7 +6106,7 @@
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
-@@ -267,6 +340,44 @@
+@@ -267,6 +340,76 @@
      return value & 0xFFFF;
  }
  
@@ -5765,11 +6134,43 @@
 +    }
 +}
 +
++/* For the log: how fast the processor and the memory are, small area (level 1 cache) and large area (behind it). */
++static void speed(void)
++{
++    static uint32_t area[65536];            /* 256 KB */
++    uint32_t sctlr, actlr, mpidr, mmfr3, i, n, x = 0, t[5];
++
++    __asm__ volatile("mrc p15, 0, %0, c1, c0, 0":"=r"(sctlr));
++    __asm__ volatile("mrc p15, 0, %0, c1, c0, 1":"=r"(actlr));
++    __asm__ volatile("mrc p15, 0, %0, c0, c0, 5":"=r"(mpidr));
++    __asm__ volatile("mrc p15, 0, %0, c0, c1, 7":"=r"(mmfr3));
++    t[0] = (uint32_t) SC6820i_get_timebase();
++    __asm__ volatile("mov %0, #1000000\n1: subs %0, %0, #1\n bne 1b":"=&r"(i)::"cc");
++    t[1] = (uint32_t) SC6820i_get_timebase();
++    for (n = 0; n < 64; n++)
++        for (i = 0; i < 4096; i += 4)
++            x += ((volatile uint32_t *) area)[i];
++    t[2] = (uint32_t) SC6820i_get_timebase();
++    for (i = 0; i < 65536; i += 4)
++        x += ((volatile uint32_t *) area)[i];
++    t[3] = (uint32_t) SC6820i_get_timebase();
++    for (i = 0; i < 65536; i += 4)
++        ((volatile uint32_t *) area)[i] = x;
++    t[4] = (uint32_t) SC6820i_get_timebase();
++    SC6820i_log("speed: 1000000 loops %u us, 65536 reads of 16 KB %u us, 16384 reads of 256 KB %u us, writes %u us",
++                t[1] - t[0], t[2] - t[1], t[3] - t[2], t[4] - t[3]);
++    SC6820i_log("speed: sctlr %x actlr %x mpidr %x mmfr3 %x", sctlr, actlr, mpidr, mmfr3);
++    if (!gQemu)
++        SC6820i_log("speed: clocks %x %x %x %x", REG(gAhbBase + 0x200), REG(gAhbBase + 0x220), REG(gAhbBase + 0x224), REG(gAhbBase + 0x228));
++}
++
 +/* For the log: what the cells hold, and whether they can be changed. */
 +void SC6820i_boot_cells(int set)
 +{
 +    int i;
 +
++    if (!set)
++        speed();
 +    if (gQemu)
 +        return;
 +    boot_cells(set);
@@ -5782,7 +6183,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +390,9 @@
+@@ -279,6 +422,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -5792,7 +6193,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +408,114 @@
+@@ -294,6 +440,114 @@
      return 0;
  }
  
