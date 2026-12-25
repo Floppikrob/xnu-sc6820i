@@ -1946,7 +1946,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_mali.c
 +++ work/bsd/dev/sc6820i_mali.c
-@@ -0,0 +1,468 @@
+@@ -0,0 +1,473 @@
 +/*
 + * The graphics processor of the SC6820i: a Mali-400 with one geometry core and two pixel cores.
 + * Switched on and tried at the start: its version numbers, its address translation, and a whole screen filled with
@@ -2201,7 +2201,7 @@
 +        for (i = 0; i < sizeof(same) / sizeof(same[0]); i++)
 +            REG(p + same[i].at) = same[i].value;
 +        for (i = 0; i < 4; i++)
-+            REG(p + 0x18 + i * 4) = colour;
++            REG(p + 0x18 + i * 4) = (colour & 0xFF00FF00) | (colour >> 16 & 0xFF) | (colour & 0xFF) << 16;      /* red first here */
 +        REG(p) = MEM + LIST(k);
 +        REG(p + 0x30) = MEM + STACK;
 +    }
@@ -2285,6 +2285,7 @@
 +        { (WIDTH / 16 - 1) << 24 | (HEIGHT / 16 - 1) << 8, 0x10000109 }, { BINS_WIDE, 0x30000000 },
 +        { MEM + BIN_TABLE, 0x28000000 | (BINS_WIDE * BINS_HIGH - 1) | 1 },
 +        { 0, 0x10000107 }, { real(WIDTH), 0x10000108 }, { 0, 0x10000105 }, { real(HEIGHT), 0x10000106 },
++        { (HEIGHT - 1) << 15, 0x70000000 | (WIDTH - 1) << 13 }, { 0, 0x1000010E }, { real(1), 0x1000010F },
 +        { MEM + COPY, 0x80000000 | (MEM + COPY_PLACES) >> 4 }, { 0x200, 0x1000010B }, { 0, 0x1000010A },
 +        { MEM + COPY_ORDER, 0x10000101 }, { MEM + COPY_PLACES, 0x10000100 }, { 3u << 24, 0x00200000 | 0xF << 16 },
 +        { 0, 0x50000000 } };
@@ -2329,6 +2330,9 @@
 +    SC6820i_log("mali: bins %s in %u us: events %x state %x, translation %x at %x, first bin %x %x %x %x", i ? "sorted" : "NOT sorted", took,
 +                REG(gpu + 0x24), REG(gpu + 0x68), REG(gpu + MMU(0) + 4), REG(gpu + MMU(0) + 0x0C), REG(mem + BINS), REG(mem + BINS + 4),
 +                REG(mem + BINS + 8), REG(mem + BINS + 12));
++    for (start = took = 0; start < BINS_WIDE * BINS_HIGH; start++)
++        took += REG(mem + BINS + start * BIN_BYTES + 4) != 0xB0000000;
++    SC6820i_log("mali: %u of %u bins have something in them", took, BINS_WIDE * BINS_HIGH);
 +    return (int) i;
 +}
 +
@@ -2389,7 +2393,8 @@
 +    w[(STATE >> 2) + 13] = 0x100;
 +    for (i = 0; i < 8; i++)
 +        w[(PROGRAM >> 2) + i] = clear[i];
-+    w[(EMPTY >> 2) + 1] = 0xBC000000;
++    w[EMPTY >> 2] = 0xE0000003;                 /* nothing in here, back to the list of tiles */
++    w[(EMPTY >> 2) + 1] = 0xB0000000;
 +    __asm__ volatile("dsb");
 +    REG(gpu + L2 + 0x10) = 1;
 +    (void) until(gpu + L2 + 8, 1, 0, 1000);
