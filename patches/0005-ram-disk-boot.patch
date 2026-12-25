@@ -2108,7 +2108,7 @@
 +        printf("touch0: ghost drag %u\n", ++drags);
 +    is->finger[0].down = 1;
 +    is->finger[0].x = (uint16_t)(80 + (n < 20 ? 0 : n > 90 ? 70 : n - 20) * 360 / 70);
-+    is->finger[0].y = IOS_TOP + 645;
++    is->finger[0].y = 717;
 +    is->finger[0].width = 10;
 +}
 +
@@ -3234,6 +3234,312 @@
  __ZN18IOMemoryDescriptor17getVirtualSegmentEmPm
  __ZN18IOMemoryDescriptor17withAddressRangesEP14IOAddressRangemmP4task
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
+--- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
++++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
+@@ -0,0 +1,303 @@
++/*
++ * The loudspeaker of the Samsung GT-S7262.
++ *
++ * Samples wait in a ring in memory. Two DMA channels carry them, left and right
++ * apart, to the sound block (VBC), and from there they go through the converter
++ * and the amplifier in the power chip. The order in which things are switched
++ * on is that of the vendor's kernel, and so are the amplifier's settings.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++
++extern "C" {
++void SC6820i_log(const char *fmt, ...);
++int SC6820i_simulated(void);
++uint64_t SC6820i_get_timebase(void);            /* microseconds */
++uint32_t SC6820i_ana(uint32_t off, uint32_t mask, uint32_t value);
++vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size);
++}
++
++#define REG(a) (*(volatile uint32_t *) (a))
++#define BIT(n) (1u << (n))
++
++enum { kGlobal = 0x4B000000, kAHB = 0x20900000, kDMA = 0x20100000, kVBC = 0x42003000, kDigital = 0x42004000 };
++enum { kGen1 = 0x18, kBusClock = 0x44, kSoftReset = 0x4C };
++enum { kAnaClocks = 0x67C };
++/* sound block */
++enum { kBufferSize = 0x10, kInControl = 0x14, kOutControl = 0x18 };
++/* converter, digital half */
++enum { kTop = 0x00, kDacControl = 0x0C, kSdm0 = 0x10, kSdm1 = 0x14 };
++/* converter and amplifier in the power chip */
++enum { kIfEnable = 0x700, kPmu1 = 0x740, kPmu2 = 0x744, kPmu3 = 0x748, kPmu6 = 0x754, kDac = 0x774, kSpeakerMix = 0x77C,
++       kDrive1 = 0x784, kDrive2 = 0x788, kDrive3 = 0x78C, kGain3 = 0x79C, kClocks = 0x7AC };
++/* data mover */
++enum { kDmaConfig = 0x00, kDmaList = 0x08, kDmaSoftList = 0x0C, kDmaIntList = 0x40, kDmaIntBurst = 0x44, kDmaIntDone = 0x48,
++       kDmaClrList = 0x70, kDmaClrBurst = 0x74, kDmaClrDone = 0x78, kDmaState = 0x84, kDmaUser = 0x98, kDmaOn = 0xC0, kDmaOff = 0xC4 };
++
++/* The ring: 100 blocks of 160 frames, two samples of 16 bits each. It lies above the pictures. */
++enum { kRing = 0x9F600000, kNodes = 0x9F610000, kFrames = 16000, kBlock = 160, kFirstChannel = 4, kRate = 44100 };
++
++struct node { uint32_t config, length, from, to, next, step, fromBlock, toBlock; };
++
++class SC6820iAudio : public IOService {
++    OSDeclareDefaultStructors(SC6820iAudio);
++    vm_offset_t global, ahb, dma, vbc, digital, ring, nodes;
++    static void thread(void *me, wait_result_t);
++    void power(bool on);
++    void mover(bool on);
++    void channelOff(uint32_t n);
++    void tone(void);
++    uint32_t position(void);
++    void report(const char *when);
++    void test(void);
++ public:
++    virtual bool start(IOService *provider);
++};
++
++#define super IOService
++OSDefineMetaClassAndStructors(SC6820iAudio, IOService);
++
++static void bits(vm_offset_t reg, uint32_t mask, uint32_t value)
++{
++    REG(reg) = (REG(reg) & ~mask) | (value & mask);
++    __asm__ volatile("dsb");
++}
++
++void SC6820iAudio::power(bool on)
++{
++    uint32_t i, n;
++
++    if (!on) {
++        bits(digital + kDacControl, BIT(14), BIT(14));          /* silent */
++        IOSleep(20);
++        SC6820i_ana(kPmu2, BIT(5) | BIT(6) | BIT(7), 0);        /* amplifier */
++        SC6820i_ana(kGain3, 0xF0, 0);
++        SC6820i_ana(kSpeakerMix, 0x0F, 0);
++        SC6820i_ana(kDrive1, BIT(4), 0);
++        SC6820i_ana(kDac, BIT(7) | BIT(6), 0);
++        SC6820i_ana(kIfEnable, BIT(0), 0);
++        bits(digital + kTop, BIT(0) | BIT(2), 0);
++        SC6820i_ana(kClocks, BIT(4) | BIT(3), 0);
++        mover(false);
++        SC6820i_ana(kPmu1, BIT(4), 0);
++        IOSleep(2);
++        SC6820i_ana(kPmu1, BIT(3) | BIT(7) | BIT(2) | BIT(5) | BIT(6), 0);
++        SC6820i_ana(kAnaClocks, BIT(1) | BIT(2) | BIT(3), 0);
++        bits(global + kBusClock, BIT(2) | BIT(3) | BIT(6), 0);
++        bits(global + kGen1, BIT(12) | BIT(13) | BIT(14) | BIT(21), 0);
++        return;
++    }
++    /* This processor owns the sound block and the converter, not the modem's. */
++    bits(global + kBusClock, BIT(26) | BIT(27) | BIT(28), BIT(26) | BIT(28));
++    bits(global + kGen1, BIT(14) | BIT(22) | BIT(17) | BIT(13), ~0u);
++    SC6820i_ana(kAnaClocks, BIT(15) | BIT(0), ~0u);
++    SC6820i_ana(kAnaClocks, BIT(6) | BIT(3) | BIT(2) | BIT(1), ~0u);
++    bits(global + kGen1, BIT(12) | BIT(21), BIT(21));
++    bits(global + kSoftReset, BIT(7) | BIT(9), ~0u);
++    SC6820i_ana(kAnaClocks, BIT(8) | BIT(9) | BIT(10), ~0u);
++    IODelay(10);
++    bits(global + kSoftReset, BIT(7) | BIT(9), 0);
++    SC6820i_ana(kAnaClocks, BIT(8) | BIT(9) | BIT(10), 0);
++    SC6820i_ana(kPmu3, 7 << 5, 0);                              /* 2.9 V: fits any charge of the battery */
++    static const uint8_t order[] = { 5, 6, 4, 3, 7, 2 };        /* references and supplies */
++    for (i = 0; i < sizeof(order); i++)
++        SC6820i_ana(kPmu1, BIT(order[i]), ~0u);
++    IOSleep(5);
++    bits(digital + kDacControl, 0x0F, 2);                       /* 44100 Hz */
++    REG(digital + kSdm0) = 0x400;
++    REG(digital + kSdm1) = 0;
++
++    /* The sound block's two buffers start out silent. */
++    bits(global + kBusClock, BIT(6) | BIT(2) | BIT(3), ~0u);
++    bits(vbc + kOutControl, BIT(10), BIT(10));
++    bits(vbc + kBufferSize, 0xFF00, (kBlock - 1) << 8);
++    for (n = 2; n--; ) {
++        bits(vbc + kOutControl, BIT(9), n ? BIT(9) : 0);
++        for (i = 0; i < kBlock; i++) {
++            REG(vbc + 0) = 0;
++            REG(vbc + 4) = 0;
++        }
++    }
++    bits(vbc + kOutControl, BIT(10), 0);
++
++    SC6820i_ana(kClocks, BIT(4), ~0u);
++    SC6820i_ana(kClocks, BIT(3), ~0u);
++    bits(digital + kTop, BIT(0) | BIT(2), ~0u);
++    SC6820i_ana(kIfEnable, BIT(0), ~0u);
++    SC6820i_ana(kDac, BIT(7) | BIT(6), ~0u);
++    SC6820i_ana(kDrive1, BIT(4), ~0u);
++    SC6820i_ana(kPmu2, BIT(7), ~0u);
++    SC6820i_ana(kSpeakerMix, 0x0F, ~0u);                        /* left and right: there is one loudspeaker */
++    SC6820i_ana(kGain3, 0xF0, 10 << 4);
++
++    SC6820i_ana(kPmu6, 7 << 5, 5 << 5);                         /* the amplifier as the phone's settings have it */
++    SC6820i_ana(kDrive2, BIT(7), 0);
++    SC6820i_ana(kDrive2, BIT(4), ~0u);
++    SC6820i_ana(kDrive3, BIT(7) | BIT(6), ~0u);
++    SC6820i_ana(kPmu2, BIT(6), 0);
++    SC6820i_ana(kDrive2, 3 << 5, 3 << 5);
++    SC6820i_ana(kPmu2, BIT(5), ~0u);
++    bits(digital + kDacControl, BIT(14), 0);
++}
++
++void SC6820iAudio::channelOff(uint32_t n)
++{
++    uint32_t spin = 100000;
++
++    bits(dma + kDmaConfig, BIT(8), BIT(8));                     /* pause, or it can stop in mid-transfer */
++    while (!(REG(dma + kDmaState) & BIT(30)) && --spin)
++        ;
++    REG(dma + kDmaOff) = BIT(n);
++    bits(dma + kDmaConfig, BIT(8), 0);
++    if (!spin)
++        SC6820i_log("audio: the data mover did not pause");
++}
++
++void SC6820iAudio::mover(bool on)
++{
++    uint32_t i, k, n, shift;
++    volatile uint32_t *to;
++
++    if (!on) {
++        bits(vbc + kOutControl, BIT(13) | BIT(14) | BIT(15), 0);
++        for (i = 0; i < 2; i++)
++            channelOff(kFirstChannel + i);
++        return;
++    }
++    bits(ahb + 0, BIT(6), BIT(6));
++    bits(dma + kDmaConfig, 0xFF, 0x0F);
++    for (i = 0; i < 2; i++) {
++        n = kFirstChannel + i;
++        channelOff(n);
++        REG(dma + kDmaClrList) = BIT(n);
++        REG(dma + kDmaClrBurst) = BIT(n);
++        REG(dma + kDmaClrDone) = BIT(n);
++        bits(dma + kDmaIntList, BIT(n), 0);
++        bits(dma + kDmaIntBurst, BIT(n), 0);
++        bits(dma + kDmaIntDone, BIT(n), 0);
++        shift = 8 * (n % 4);
++        bits(dma + kDmaUser + n / 4 * 4, 0x1Fu << shift, (11 + i) << shift);
++
++        /* One step round the whole ring, then again. */
++        struct node round = { 1u << 26 | 1u << 24 | kBlock * 2, kFrames * 2, kRing + 2 * i, kVBC + 4 * i,
++                              kNodes + i * (uint32_t) sizeof(struct node), 4u << 16, 0, 0 };
++        to = (volatile uint32_t *) (nodes + i * sizeof(struct node));
++        for (k = 0; k < sizeof(round) / 4; k++)
++            to[k] = ((uint32_t *) &round)[k];
++        __asm__ volatile("dsb");
++        bits(dma + kDmaSoftList, BIT(n), 0);
++        bits(dma + kDmaList, BIT(n), BIT(n));
++        to = (volatile uint32_t *) (dma + 0x400 + 0x20 * n);
++        for (k = 0; k < 8; k++)                                 /* the first round comes from the list too */
++            to[k] = k == 4 ? round.next : k == 0 ? 1u << 26 | 1u << 24 : 0;
++        __asm__ volatile("dsb");
++    }
++    for (i = 0; i < 2; i++)
++        REG(dma + kDmaOn) = BIT(kFirstChannel + i);
++    bits(vbc + kInControl, BIT(15), 0);
++    bits(vbc + kOutControl, BIT(13) | BIT(14), ~0u);
++    bits(vbc + kOutControl, BIT(15), ~0u);
++}
++
++/* The frame the mover takes next. */
++uint32_t SC6820iAudio::position(void)
++{
++    uint32_t at = REG(dma + 0x400 + 0x20 * kFirstChannel + 8) - kRing;
++
++    return at < kFrames * 4 ? at / 4 : 0;
++}
++
++/* 1 kHz for a fifth of a second, swelling and fading, then silence to the end of the ring. */
++void SC6820iAudio::tone(void)
++{
++    volatile uint32_t *to = (volatile uint32_t *) ring;
++    int32_t before = -854, now = 0, next, level, v;             /* 6000 * sin(2 pi / 44) */
++    uint32_t i;
++
++    for (i = 0; i < kFrames; i++) {
++        level = i < 1100 ? i : i < 7700 ? 1100 : i < 8800 ? 8800 - i : 0;
++        v = now * level / 1100;
++        to[i] = (uint32_t) (v & 0xFFFF) << 16 | (v & 0xFFFF);
++        if (i % 44 == 43) {                                     /* no rounding errors pile up */
++            before = -854;
++            now = 0;
++            continue;
++        }
++        next = (32434 * now) / 16384 - before;
++        before = now;
++        now = next;
++    }
++    __asm__ volatile("dsb");
++}
++
++void SC6820iAudio::report(const char *when)
++{
++    SC6820i_log("audio: %s: clocks %x %x %x, supplies %x %x, converter %x %x %x, drive %x %x %x mix %x gain %x", when,
++                REG(global + kGen1), REG(global + kBusClock), SC6820i_ana(kAnaClocks, 0, 0), SC6820i_ana(kPmu1, 0, 0),
++                SC6820i_ana(kPmu2, 0, 0), REG(digital + kTop), REG(digital + kDacControl), SC6820i_ana(kDac, 0, 0),
++                SC6820i_ana(kDrive1, 0, 0), SC6820i_ana(kDrive2, 0, 0), SC6820i_ana(kDrive3, 0, 0),
++                SC6820i_ana(kSpeakerMix, 0, 0), SC6820i_ana(kGain3, 0, 0));
++    SC6820i_log("audio: %s: block %x %x %x, mover %x %x users %x, at %u", when, REG(vbc + kBufferSize), REG(vbc + kInControl),
++                REG(vbc + kOutControl), REG(dma + 4), REG(dma + kDmaState), REG(dma + kDmaUser + 4), position());
++}
++
++/* Three short tones: is the way to the loudspeaker right, and does the ring run at the right speed? */
++void SC6820iAudio::test(void)
++{
++    uint32_t last, now, frames = 0, start, us, i;
++
++    tone();
++    power(true);
++    report("ready");
++    mover(true);
++    start = (uint32_t) SC6820i_get_timebase();
++    last = position();
++    for (i = 0; i < 108; i++) {
++        IOSleep(10);
++        now = position();
++        frames += (now + kFrames - last) % kFrames;
++        last = now;
++        if (i == 10)
++            report("playing");
++    }
++    us = (uint32_t) SC6820i_get_timebase() - start;
++    power(false);
++    SC6820i_log("audio: %u frames in %u ms, %u per second", frames, us / 1000, frames * 100 / (us / 10000));
++}
++
++void SC6820iAudio::thread(void *me, wait_result_t)
++{
++    SC6820iAudio *a = (SC6820iAudio *) me;
++
++    IOSleep(3000);
++    a->test();
++}
++
++bool SC6820iAudio::start(IOService *provider)
++{
++    thread_t t;
++
++    if (!super::start(provider))
++        return false;
++    if (SC6820i_simulated()) {
++        SC6820i_log("audio: none in the simulation");
++        return true;
++    }
++    global = ml_io_map(kGlobal, PAGE_SIZE);
++    ahb = ml_io_map(kAHB, PAGE_SIZE);
++    dma = ml_io_map(kDMA, PAGE_SIZE);
++    vbc = ml_io_map(kVBC, PAGE_SIZE);
++    digital = ml_io_map(kDigital, PAGE_SIZE);
++    ring = ml_io_map(kRing, 0x10000);
++    nodes = ml_io_map(kNodes, PAGE_SIZE);
++    if (!global || !ahb || !dma || !vbc || !digital || !ring || !nodes)
++        return false;
++    if (kernel_thread_start(&SC6820iAudio::thread, this, &t) != KERN_SUCCESS)
++        return false;
++    thread_deallocate(t);
++    return true;
++}
++
++#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBattery.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBattery.cpp
 @@ -0,0 +1,215 @@
@@ -5370,7 +5676,7 @@
          * messages the kernel after the in-kernel linker has been
 --- base4/iokit/KernelConfigTables.cpp
 +++ work/iokit/KernelConfigTables.cpp
-@@ -47,6 +47,73 @@
+@@ -47,6 +47,79 @@
  "     'IOProviderClass' = IOPlatformExpertDevice;"
  "     'IOProbeScore'    = 1000:32;"
  "   },"
@@ -5391,6 +5697,12 @@
 +"     'IOProviderClass' = IOResources;"
 +"     'IOResourceMatch' = IOKit;"
 +"     'IOMatchCategory' = SC6820iBattery;"
++"   },"
++"   {"
++"     'IOClass'         = SC6820iAudio;"
++"     'IOProviderClass' = IOResources;"
++"     'IOResourceMatch' = IOKit;"
++"     'IOMatchCategory' = SC6820iAudio;"
 +"   },"
 +"   {"
 +"     'IOClass'         = IOCoreSurfaceRoot;"
@@ -5484,7 +5796,7 @@
  //
 --- base4/iokit/conf/files.arm
 +++ work/iokit/conf/files.arm
-@@ -16,6 +16,11 @@
+@@ -16,6 +16,12 @@
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMNMI.cpp        optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMCHRPNVRAM.cpp  optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp         optional iokitcpp
@@ -5493,6 +5805,7 @@
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp    optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iHID.cpp        optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBattery.cpp    optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp      optional iokitcpp
  
  # libIOKit
  iokit/Kernel/IOSyncer.cpp                             optional iokitcpp
@@ -7258,10 +7571,45 @@
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
-@@ -267,6 +343,239 @@
+@@ -248,25 +324,274 @@
+ static void adi_write(uint32_t off, uint32_t value)
+ {
+     int spin = 0x100000;
++    boolean_t on = ml_set_interrupts_enabled(FALSE);
+ 
+     REG(gAdiBase + off) = value;
+     __asm__ volatile("dsb");
+     while (!(REG(gAdiBase + ADI_FIFO_STS) & 0x400) && --spin)
+         barrier();
++    ml_set_interrupts_enabled(on);
+ }
+ 
+ static uint32_t adi_read(uint32_t off)
+ {
+     int spin = 0x100000;
+     uint32_t value;
++    boolean_t on = ml_set_interrupts_enabled(FALSE);    /* a question and its answer belong together */
+ 
+     REG(gAdiBase + ADI_READ_CMD) = SC6820I_ADI_PHYS + off;
+     __asm__ volatile("dsb");
+     while (((value = REG(gAdiBase + ADI_READ_DATA)) & 0x80000000) && --spin)
+         barrier();
++    ml_set_interrupts_enabled(on);
      return value & 0xFFFF;
  }
  
++/* For the drivers: changes the bits of mask in a register of the power chip and says what is there now. */
++uint32_t SC6820i_ana(uint32_t off, uint32_t mask, uint32_t value)
++{
++    boolean_t on = ml_set_interrupts_enabled(FALSE);
++
++    if (mask)
++        adi_write(off, (adi_read(off) & ~mask) | (value & mask));
++    value = adi_read(off);
++    ml_set_interrupts_enabled(on);
++    return value;
++}
++
 +/* The power button hangs on the power chip: input 3 of its block at 0x100, high while pressed. */
 +int SC6820i_power_key(int start)
 +{
@@ -7498,7 +7846,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +588,9 @@
+@@ -279,6 +604,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -7508,7 +7856,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +606,114 @@
+@@ -294,6 +622,114 @@
      return 0;
  }
  
