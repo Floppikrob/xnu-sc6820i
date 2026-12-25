@@ -43,7 +43,7 @@
       * Call the trampoline.
 --- base4/bsd/dev/arm/unix_syscalls.c
 +++ work/bsd/dev/arm/unix_syscalls.c
-@@ -91,6 +91,63 @@
+@@ -91,6 +91,71 @@
  /* dynamically generated at build time based on syscalls.master */
  extern const char *syscallnames[];
  
@@ -59,6 +59,12 @@
 +        return NULL;
 +    *pid = p->p_pid;
 +    return p->p_comm;
++}
++/* On the phone every line costs time: there only the files that these programs use are logged. */
++extern int SC6820i_simulated(void);
++static int traced_files(const char *name)
++{
++    return !strcmp(name, "SpringBoard") || !strcmp(name, "backboardd");
 +}
 +static void log_syscall(unsigned int code, uint32_t *a, int error, uint32_t result, int before)
 +{
@@ -91,6 +97,8 @@
 +            return;
 +        snprintf(text, sizeof(text), "change %x filter %d flags %x/%x", e[0], (short) e[1], e[1] >> 16, e[2]);
 +    }
++    if (!SC6820i_simulated() && (!at || !traced_files(name)))
++        return;
 +    if (at && copyinstr(at, text, sizeof(text) - 1, &n))
 +        text[sizeof(text) - 1] = 0;
 +    for (i = 0; text[i]; i++)
@@ -107,7 +115,7 @@
  /*
   * Function:	unix_syscall
   *
-@@ -187,10 +244,23 @@
+@@ -187,10 +252,23 @@
      uthread->uu_rval[0] = 0;
      uthread->uu_rval[1] = 0;
  
@@ -131,7 +139,7 @@
  #if 0
      kprintf("SYSCALL: %s (%d, routine %p), args %p, return %x (%x, %x) pc 0x%08x\n", syscallnames[code >= NUM_SYSENT ? 63 : code], code, callp->sy_call, (void *) uthread->uu_arg, error, uthread->uu_rval[0], uthread->uu_rval[1], state->pc);
  #endif
-@@ -203,7 +273,9 @@
+@@ -203,7 +281,9 @@
          state->cpsr |= (1 << 29);  /* C-bit IIRC, turn this into a Define */
  
      if (error == ERESTART) {
@@ -142,7 +150,7 @@
      } else if(error != EJUSTRETURN) {
          if(error) {
              state->r[0] = error;
-@@ -283,9 +355,12 @@
+@@ -283,9 +363,12 @@
      AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
  
      if (error == ERESTART) {
@@ -709,7 +717,7 @@
 +
 +static void log_thread(__unused void *a, __unused wait_result_t w)
 +{
-+    uint32_t i, seq = 0, low = ~0u, at = 0, ticks = 0, end = disk_sim ? 25 * 4 : 240 * 4, first_done = 0;
++    uint32_t i, seq = 0, low = ~0u, at = 0, ticks = 0, end = disk_sim ? 25 * 4 : 420 * 4, first_done = 0;
 +    int r;
 +
 +    lck_mtx_lock(disk_lock);
@@ -4331,7 +4339,7 @@
  
 --- base4/osfmk/arm/model_dep.c
 +++ work/osfmk/arm/model_dep.c
-@@ -484,6 +484,16 @@
+@@ -484,6 +484,17 @@
  extern const char *mach_syscall_name_table[];
  void mach_syscall_trace(arm_saved_state_t * state)
  {
@@ -4342,7 +4350,8 @@
 +    const char *name;
 +
 +    /* messages are logged where they are sent and received */
-+    if ((n < 26 || n > 32) && n != 59 && n != 60 && n != 61 && (name = SC6820i_traced(&pid)))
++    extern int SC6820i_simulated(void);
++    if (SC6820i_simulated() && (n < 26 || n > 32) && n != 59 && n != 60 && n != 61 && (name = SC6820i_traced(&pid)))
 +        SC6820i_log("%d %s trap %d (, %x, %x, %x) = %x", pid, name, n, state->r[1], state->r[2], state->r[3], state->r[0]);
 +#endif
  
@@ -4934,13 +4943,14 @@
  void cnputc_unbuffered(char c) {
 --- base4/osfmk/ipc/mach_msg.c
 +++ work/osfmk/ipc/mach_msg.c
-@@ -110,6 +110,32 @@
+@@ -110,6 +110,33 @@
  
  #include <sys/kdebug.h>
  
 +#ifdef BOARD_CONFIG_SC6820I
 +extern void SC6820i_log(const char *fmt, ...);
 +extern const char *SC6820i_traced(int *pid);
++extern int SC6820i_simulated(void);
 +
 +/* Messages of programs for syslogd carry their text out of line: it goes into our log as well. */
 +static void
@@ -4967,7 +4977,7 @@
  
  #ifndef offsetof
  #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
-@@ -329,11 +355,31 @@
+@@ -329,11 +356,31 @@
  		}
  		goto out;
  	}
@@ -4977,7 +4987,7 @@
 +		const char *name = SC6820i_traced(&pid);
 +		uint32_t *m = (uint32_t *) kmsg->ikm_header;
 +
-+		if (name)
++		if (name && SC6820i_simulated())
 +			SC6820i_log("%d %s received %d from %x on %x size %d: %x %x %x", pid, name, m[5], m[2], m[3], m[1],
 +				m[1] >= 28 ? m[6] : 0, m[1] >= 32 ? m[7] : 0, m[1] >= 36 ? m[8] : 0);
 +	}
@@ -4992,14 +5002,14 @@
 +		int pid;
 +		const char *name = SC6820i_traced(&pid);
 +
-+		if (name)
++		if (name && SC6820i_simulated())
 +			SC6820i_log("%d %s receive failed %x", pid, name, mr);
 +	}
 +#endif
  	return mr;
  }
  
-@@ -418,8 +464,24 @@
+@@ -418,8 +465,25 @@
  		if (mr != MACH_MSG_SUCCESS)
  			return mr;
  
@@ -5009,7 +5019,7 @@
 +			const char *name = SC6820i_traced(&pid);
 +			uint32_t *m = (uint32_t *) kmsg->ikm_header;
 +
-+			if (name)
++			if (name && SC6820i_simulated())
 +				SC6820i_log("%d %s sends %d to %x reply %x size %d options %x bits %x", pid, name,
 +					m[5], m[2], m[3], send_size, option, m[0]);
 +			if (name)
@@ -5019,12 +5029,13 @@
  		mr = ipc_kmsg_copyin(kmsg, space, map, option & MACH_SEND_NOTIFY);
  		if (mr != MACH_MSG_SUCCESS) {
 +#ifdef BOARD_CONFIG_SC6820I
-+			SC6820i_log("  not sent: %x", mr);
++			if (SC6820i_simulated())
++				SC6820i_log("  not sent: %x", mr);
 +#endif
  			ipc_kmsg_free(kmsg);
  			return mr;
  		}
-@@ -487,11 +549,16 @@
+@@ -487,11 +551,16 @@
  mach_msg_trap(
  	struct mach_msg_overwrite_trap_args *args)
  {
@@ -5294,7 +5305,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +408,109 @@
+@@ -294,6 +408,114 @@
      return 0;
  }
  
@@ -5353,6 +5364,11 @@
 +    adi_write(WDG_LOAD_LOW, 0);
 +    adi_write(WDG_LOCK, 0x1AAE);
 +    ml_set_interrupts_enabled(istate);
++}
++
++int SC6820i_simulated(void)
++{
++    return gQemu != 0;
 +}
 +
 +/* Shows another frame from the next refresh on. */
