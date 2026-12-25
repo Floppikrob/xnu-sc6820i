@@ -3831,7 +3831,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,666 @@
+@@ -0,0 +1,667 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -3881,7 +3881,7 @@
 +/* What iOS reads while it plays: when the ring last came to its start. It writes its own places behind that. */
 +struct status { uint64_t sample, host, seed, readHead, writeHead; };
 +
-+enum { kVolume = 1, kMute = 2, kSource = 3, kInVolume = 4, kInMute = 5, kInSource = 6, kReceiver = 7, kControls = 8,
++enum { kVolume = 1, kMute = 2, kSource = 3, kInVolume = 4, kInMute = 5, kInSource = 6, kReceiver = 7, kDeepMute = 8, kControls = 9,
 +       /* iOS knows each output by the number of its volume: without number 4 there is no loudspeaker for it. */
 +       kReceiverElement = 3, kSpeakerElement = 4,
 +       kSteps = 70, kLowest = -58, kStream = 1, kInStream = 2 };
@@ -4102,7 +4102,7 @@
 +void SC6820iAudio::loudness(void)
 +{
 +    int below = (int) kSteps - (int) level, gain = 10 - below / 4;
-+    bool silent = muted || level == 0;
++    bool silent = muted || other[kDeepMute] || level == 0;
 +
 +    if (gain < 1)
 +        gain = 1;
@@ -4363,6 +4363,7 @@
 +    a = list(volume(kVolume, level, false, kSpeakerElement));
 +    add(a, volume(kReceiver, other[kReceiver], false, kReceiverElement));
 +    add(a, controlled(kMute, 'mute', 'togl', 0));
++    add(a, controlled(kDeepMute, 'dmut', 'togl', 0));     /* iOS sets it whenever it picks a loudspeaker */
 +    add(a, chooser(kSource, other[kSource], out, sizeof(out) / sizeof(out[0]), false));
 +    add(a, volume(kInVolume, other[kInVolume], true, 0));
 +    add(a, controlled(kInMute, 'mute', 'togl', 0, true));
