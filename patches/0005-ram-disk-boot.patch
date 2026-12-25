@@ -218,11 +218,11 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,829 @@
+@@ -0,0 +1,866 @@
 +/*
-+ * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. Only ios0 can be written:
++ * /dev/emmc0, /dev/emmc0pN, /dev/ios0 and /dev/ios1 for the SC6820i. Only the last two can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
-+ * knows no sectors but those of the iOS volume.
++ * knows no sectors but those of the iOS volumes.
 + *
 + * Polled, no DMA and no interrupt, so nothing else has to work first.
 + */
@@ -249,10 +249,12 @@
 +#define EMMC_PHYS       0x20F00000
 +#define AHB_PHYS        0x20900000
 +#define AHB_CTL0_EMMC   (1u << 23)
-+#define MAX_PARTS       33
++#define MAX_PARTS       34
 +#define IOS_PART        32          /* /dev/ios0: the file ios.img in the top folder of userdata */
++#define DATA_PART       33          /* /dev/ios1: a second volume, for /private/var, in place of Android's data */
 +#define SIM_DISK_PHYS   0x81600000  /* the simulator keeps a userdata volume in memory */
 +#define SIM_DISK_BYTES  0x1800000
++#define SIM_DATA_BYTES  0x800000    /* and behind it a second volume */
 +
 +extern uint64_t SC6820i_get_timebase(void);
 +void SC6820i_disk_init(void);
@@ -271,7 +273,7 @@
 +static int disk_bmajor = -1, disk_cmajor = -1;
 +static uint32_t disk_sim;
 +static vm_offset_t sim_disk;
-+static int userdata_part, system_part;
++static int userdata_part, system_part, simdata_part;
 +
 +static const void *ext4_sector(uint32_t sector);
 +#include "sc6820i_ext4.h"
@@ -316,7 +318,11 @@
 +            to[96] = 1; to[104] = 8192; to[106] = 8191 + SIM_DISK_BYTES / 512;      /* partition 12 */
 +            for (i = 0; i < 8; i++)
 +                ((unsigned char *) to)[384 + 56 + i * 2] = "userdata"[i];
-+        } else if (sector >= 8192 && sector < 8192 + SIM_DISK_BYTES / 512) {
++        } else if (sector == 5) {
++            to[0] = 1; to[8] = 8192 + SIM_DISK_BYTES / 512; to[10] = to[8] - 1 + SIM_DATA_BYTES / 512;          /* 13 */
++            for (i = 0; i < 7; i++)
++                ((unsigned char *) to)[56 + i * 2] = "simdata"[i];
++        } else if (sector >= 8192 && sector < 8192 + (SIM_DISK_BYTES + SIM_DATA_BYTES) / 512) {
 +            for (i = 0; i < 128; i++)
 +                to[i] = ((volatile uint32_t *)(sim_disk + (sector - 8192) * 512))[i];
 +        } else {
@@ -334,6 +340,9 @@
 +    if (!blocks)
 +        return 0;
 +    if (log_at && sector >= log_at && sector - log_at < LOG_SECTORS && blocks <= LOG_SECTORS - (sector - log_at))
++        return 1;
++    if (part[DATA_PART].count && sector >= part[DATA_PART].start && sector - part[DATA_PART].start < part[DATA_PART].count
++        && blocks <= part[DATA_PART].count - (sector - part[DATA_PART].start))
 +        return 1;
 +    if (!ios_writable)
 +        return 0;
@@ -433,11 +442,17 @@
 +    return ios_run[a].disk + in;
 +}
 +
++/* What may be written: the volumes of iOS, nothing else. */
++static int disk_mine(int m)
++{
++    return m == DATA_PART || (m == IOS_PART && ios_writable);
++}
++
 +static int disk_open(dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
 +{
 +    if (minor(dev) >= MAX_PARTS || !part[minor(dev)].count)
 +        return ENXIO;
-+    return (flags & FWRITE) && !(minor(dev) == IOS_PART && ios_writable) ? EROFS : 0;
++    return (flags & FWRITE) && !disk_mine(minor(dev)) ? EROFS : 0;
 +}
 +
 +static int disk_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
@@ -460,7 +475,7 @@
 +
 +    if (offset > size || left > size - offset)
 +        return EINVAL;
-+    if (write && (m != IOS_PART || !ios_writable))
++    if (write && !disk_mine(m))
 +        return EROFS;
 +    while (left && !error) {
 +        uint32_t skip = (uint32_t) offset & 511, n = sizeof(bounce) - skip, sectors, at;
@@ -506,7 +521,7 @@
 +    buf_setresid(bp, count);
 +    if (m >= MAX_PARTS || !part[m].count)
 +        error = ENXIO;
-+    else if (write && (m != IOS_PART || !ios_writable))
++    else if (write && !disk_mine(m))
 +        error = EROFS;
 +    else {
 +        uint64_t offset = (uint64_t) buf_blkno(bp) * part[m].blksize, size = (uint64_t) part[m].count * 512;
@@ -540,7 +555,7 @@
 +
 +    if (m >= MAX_PARTS || !part[m].count)
 +        return ENXIO;
-+    if (write && (m != IOS_PART || !ios_writable))
++    if (write && !disk_mine(m))
 +        return EROFS;
 +    size = (uint64_t) part[m].count * 512;
 +    if (uio_offset(uio) < 0)
@@ -576,7 +591,7 @@
 +        part[m].blksize = *(uint32_t *) data;
 +        return 0;
 +    case DKIOCISWRITABLE:
-+        *(uint32_t *) data = m == IOS_PART && ios_writable;
++        *(uint32_t *) data = disk_mine(m);
 +        return 0;
 +    case DKIOCSYNCHRONIZECACHE:         /* every write waits for the card, whose cache stays off */
 +        return 0;
@@ -610,12 +625,14 @@
 +    part[m].blksize = 512;
 +    if (m == IOS_PART)
 +        snprintf(name, sizeof(name), "ios0");
++    else if (m == DATA_PART)
++        snprintf(name, sizeof(name), "ios1");
 +    else if (m)
 +        snprintf(name, sizeof(name), "emmc0p%d", m);
 +    else
 +        snprintf(name, sizeof(name), "emmc0");
-+    (void) devfs_make_node(makedev(disk_bmajor, m), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, m == IOS_PART ? 0600 : 0400, "%s", name);
-+    (void) devfs_make_node(makedev(disk_cmajor, m), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, m == IOS_PART ? 0600 : 0400, "r%s", name);
++    (void) devfs_make_node(makedev(disk_bmajor, m), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, m >= IOS_PART ? 0600 : 0400, "%s", name);
++    (void) devfs_make_node(makedev(disk_cmajor, m), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, m >= IOS_PART ? 0600 : 0400, "r%s", name);
 +    printf("%s %u+%u %s\n", name, start, count, label);
 +}
 +
@@ -654,11 +671,13 @@
 +            userdata_part = i + 1;
 +        if (!strncmp(label, "system", sizeof(label)))
 +            system_part = i + 1;
++        if (disk_sim && !strncmp(label, "simdata", sizeof(label)))
++            simdata_part = i + 1;
 +    }
 +}
 +
-+/* An iOS volume that fills a whole partition, in place of Android's. Called with disk_lock held. */
-+static int disk_ios_partition(int m)
++/* How many sectors the volume has that lies in a partition; 0 if there is none. Called with disk_lock held. */
++static uint32_t disk_volume(int m)
 +{
 +    const unsigned char *h = (const unsigned char *) bounce;
 +    uint32_t bs, blocks;
@@ -671,9 +690,19 @@
 +        printf("ios0: the volume in partition %d has a wrong size\n", m);
 +        return 0;
 +    }
++    return bs / 512 * blocks;
++}
++
++/* An iOS volume that fills a whole partition, in place of Android's. Called with disk_lock held. */
++static int disk_ios_partition(int m)
++{
++    uint32_t bs, count = disk_volume(m);
++
++    if (!count)
++        return 0;
 +    ios_run[0].file = 0;
 +    ios_run[0].disk = part[m].start;
-+    ios_run[0].count = bs / 512 * blocks;
++    ios_run[0].count = count;
 +    ios_runs = 1;
 +    ios_writable = 1;
 +    printf("ios0: partition %d\n", m);
@@ -694,7 +723,15 @@
 +    const unsigned char *h;
 +    int i;
 +
-+    if (disk_ios_partition(system_part) || disk_ios_partition(userdata_part) || !userdata_part)
++    /* The second volume counts only beside a first one that has a partition of its own. */
++    if (disk_ios_partition(system_part)) {
++        if ((sectors = disk_volume(userdata_part)))
++            disk_add(DATA_PART, part[userdata_part].start, sectors, "iOS data, writable");
++        return;
++    }
++    if ((sectors = disk_volume(simdata_part)))
++        disk_add(DATA_PART, part[simdata_part].start, sectors, "iOS data, writable");
++    if (disk_ios_partition(userdata_part) || !userdata_part)
 +        return;
 +    ios_runs = ext4_find(part[userdata_part].start, part[userdata_part].count, "ios.img", ios_run, IOS_RUNS, &sectors);
 +    if (ios_runs <= 0) {
@@ -980,7 +1017,7 @@
 +    disk_lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
 +    if (PE_parse_boot_argn("qemu", &disk_sim, sizeof(disk_sim)) && disk_sim) {
 +        emmc.sectors = 1 << 20;
-+        sim_disk = ml_io_map(SIM_DISK_PHYS, SIM_DISK_BYTES);
++        sim_disk = ml_io_map(SIM_DISK_PHYS, SIM_DISK_BYTES + SIM_DATA_BYTES);
 +    } else {
 +        disk_sim = 0;
 +        ahb = ml_io_map(AHB_PHYS, PAGE_SIZE);

@@ -8,9 +8,10 @@ FIRST_ID = 16
 
 
 class Volume:
-    def __init__(self, name, free_mb=1):
+    def __init__(self, name, free_mb=1, blocks=0, nodes=0, mark=b'StarPlus'):
         self.name, self.free = name, free_mb * 256
         self.next = FIRST_ID
+        self.blocks, self.nodes, self.mark = blocks, nodes, mark    # a fixed size; the least size of the catalog
         self.dirs = {'': 2}                 # path -> id
         self.items = []                     # (parent id, name, id, mode, data or None for a folder, special)
         self.root_mode = 0o755
@@ -137,7 +138,7 @@ class Volume:
         recs.sort(key=lambda r: r[0])
         for a, b in zip(recs, recs[1:]):
             assert a[0] != b[0], ('two items with one name', a[0])
-        return self.tree([r[1:] for r in recs], NODE, 516, 0xBC, 6, len(recs) // 16 + 8)
+        return self.tree([r[1:] for r in recs], NODE, 516, 0xBC, 6, max(self.nodes, len(recs) // 16 + 8))
 
     def write(self, out):
         blocks = lambda n: (n + BS - 1) // BS
@@ -147,7 +148,10 @@ class Volume:
         total = 2 + blocks(len(ext)) + cat_n + data_n + self.free
         total += blocks((total + 7) // 8 + 64)
         total += -total % 8
-        bm_n = blocks(total // 8)
+        if self.blocks:
+            assert total <= self.blocks
+            total = self.blocks
+        bm_n = blocks((total + 7) // 8)
         pos = 1
         bm_at, pos = pos, pos + bm_n
         ext_at, pos = pos, pos + blocks(len(ext))
@@ -167,7 +171,7 @@ class Volume:
         files = sum(d is not None for *_, d in self.items)
         vh = struct.pack('>2sHI4sI', b'HX', 5, 0x100, b'10.0', 0) + struct.pack('>IIII', NOW, NOW, 0, NOW) + \
             struct.pack('>IIIII', files, len(self.items) - files, BS, total, total - pos - 1) + \
-            struct.pack('>IIIIIQ', pos, 65536, 65536, self.next, 1, 1) + bytes(24) + b'StarPlus' + \
+            struct.pack('>IIIIIQ', pos, 65536, 65536, self.next, 1, 1) + bytes(24) + self.mark + \
             self.fork(bm_n * BS, bm_at) + self.fork(len(ext), ext_at) + self.fork(len(cat), cat_at) + bytes(160)
         assert len(vh) == 512
         with open(out, 'wb') as f:
@@ -192,6 +196,10 @@ class Volume:
                 else:
                     f.write(d)
                 f.write(bytes(-self.size(d) % BS))
+            if self.blocks:                             # what is used, and the last block for itself: the rest does not matter
+                with open(out + '.end', 'wb') as e:
+                    e.write(bytes(BS - 1024) + vh + bytes(512))
+                return total * BS
             f.write(bytes(total * BS - f.tell() - 1024) + vh + bytes(512))
             assert f.tell() == total * BS
         return total * BS

@@ -39,6 +39,9 @@ mkdir -p "$T/pack/private/var/db" "$T/pack/test/pack/sub"; printf 12345 > "$T/pa
 head -c 200001 /dev/urandom > "$T/pack/test/pack/large"; ln -s sub/empty "$T/pack/test/pack/link"
 python3 ../tools/pack.py "$Q/sbin/launchd" "$T/pack" 1
 echo "Hello from the test volume" > "$Q/etc/motd"
+# What the second volume is to take over.
+mkdir -p "$Q/private/var/mobile/Library/deep/er"; printf 'kept' > "$Q/private/var/mobile/Library/deep/er/file"; ln -s deep/er "$Q/private/var/mobile/Library/link"
+head -c 150001 /dev/zero | tr '\0' 'V' > "$Q/private/var/mobile/large"; for i in $(seq 1 90); do echo $i > "$Q/private/var/mobile/Library/a file with a longer name $i"; done
 printf '/test/basic\n/test/dyn hello\n/no/such/program\n/test/write\n/test/launch\n@3\n=/test/pid1\n' > "$Q/etc/starplus.run"
 printf '@2\n' > "$Q/etc/starplus.service"
 python3 -c "import struct,sys; sys.stdout.buffer.write(b''.join(struct.pack('<I', i * 2654435761 & 0xffffffff) + bytes([i >> 12 & 255]) * 4092 for i in range(0, 1 << 20, 4096)) + b'Z' * 100)" > "$Q/test/big"

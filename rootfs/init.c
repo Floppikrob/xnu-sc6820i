@@ -436,6 +436,174 @@ static int unpack(int fd)
     puts_("pack: "); num(files); puts_(" entries, "); num(bad); puts_(" bad\n");
     return bad ? -1 : 0;
 }
+/*
+ * The second volume, /dev/ios1, becomes /private/var. The first time it takes over what the first volume has there;
+ * that copy stays, hidden under the new one. Until everything has been copied the old folder remains in use.
+ */
+#define SYS_unmount      159
+#define SYS_utimes       138
+#define SYS_lstat64      340
+#define SYS_getdirent64  344
+static char copy_from[1024], copy_to[1024];
+static int copied, copy_bad;
+
+static void copy_failed(int r)
+{
+    if (copy_bad++ < 10) {
+        puts_("data: "); puts_(copy_from); puts_(" error "); num(-r); puts_("\n");
+    }
+}
+
+static int copy_name(char *path, int at, const char *name)
+{
+    int n = 0;
+
+    while (name[n])
+        n++;
+    if (at + 1 + n >= 1024)
+        return -1;
+    path[at++] = '/';
+    while (*name)
+        path[at++] = *name++;
+    path[at] = 0;
+    return at;
+}
+
+/* Copies what copy_from names, a folder with all that is in it. a and b are the lengths of both paths. */
+static void copy_tree(int a, int b)
+{
+    static char target[1024];
+    static u32 piece[16384];
+    u32 st[40], when[4], buf[1024];                 /* mode at 4, owner at 16, group at 20, read and changed at 28 and 36 */
+    int r, in, out, n, k;
+    u32 kind;
+
+    if ((r = sys(SYS_lstat64, (u32)copy_from, (u32)st, 0, 0, 0, 0)) < 0) {
+        copy_failed(r);
+        return;
+    }
+    if (alive >= 0)
+        sys(SYS_ioctl, (u32)alive, FBIOALIVE, 0, 0, 0, 0);
+    kind = st[1] & 0170000;
+    if (kind == 0120000) {
+        n = sys(SYS_readlink, (u32)copy_from, (u32)target, sizeof target - 1, 0, 0, 0);
+        if (n < 0) {
+            copy_failed(n);
+            return;
+        }
+        target[n] = 0;
+        sys(SYS_unlink, (u32)copy_to, 0, 0, 0, 0, 0);
+        if ((r = sys(SYS_symlink, (u32)target, (u32)copy_to, 0, 0, 0, 0)) < 0)
+            copy_failed(r);
+        copied++;
+        return;
+    }
+    if (kind != 0040000 && kind != 0100000)         /* sockets and the like are made anew by their owners */
+        return;
+    if ((in = sys(SYS_open, (u32)copy_from, 0, 0, 0, 0, 0)) < 0) {
+        copy_failed(in);
+        return;
+    }
+    if (kind == 0040000) {
+        long long base = 0;
+
+        r = sys(SYS_mkdir, (u32)copy_to, 0700, 0, 0, 0, 0);
+        if (r < 0 && r != -17)                      /* 17: it is there */
+            copy_failed(r);
+        while ((n = sys(SYS_getdirent64, (u32)in, (u32)buf, sizeof buf, (u32)&base, 0, 0)) > 0)
+            for (k = 0; k < n; ) {
+                unsigned char *e = (unsigned char *)buf + k;    /* length of the entry at 16, name at 21 */
+                char *name = (char *)e + 21;
+                int c, d;
+
+                k += e[16] | e[17] << 8;
+                if (!(e[16] | e[17]))
+                    break;
+                if (name[0] == '.' && (!name[1] || (name[1] == '.' && !name[2])))
+                    continue;
+                c = copy_name(copy_from, a, name);
+                d = copy_name(copy_to, b, name);
+                if (c > 0 && d > 0)
+                    copy_tree(c, d);
+                else
+                    copy_failed(-63);
+                copy_from[a] = copy_to[b] = 0;
+            }
+        if (n < 0)
+            copy_failed(n);
+    } else {
+        sys(SYS_unlink, (u32)copy_to, 0, 0, 0, 0, 0);
+        if ((out = sys(SYS_open, (u32)copy_to, 0x601, 0600, 0, 0, 0)) < 0) {
+            copy_failed(out);
+        } else {
+            while ((n = sys(SYS_read, (u32)in, (u32)piece, sizeof piece, 0, 0, 0)) > 0) {
+                r = sys(SYS_write, (u32)out, (u32)piece, (u32)n, 0, 0, 0);
+                if (r != n) {
+                    copy_failed(r < 0 ? r : -28);
+                    break;
+                }
+                if (alive >= 0)
+                    sys(SYS_ioctl, (u32)alive, FBIOALIVE, 0, 0, 0, 0);
+            }
+            if (n < 0)
+                copy_failed(n);
+            sys(SYS_close, (u32)out, 0, 0, 0, 0, 0);
+        }
+    }
+    sys(SYS_close, (u32)in, 0, 0, 0, 0, 0);
+    if ((r = sys(SYS_chown, (u32)copy_to, st[4], st[5], 0, 0, 0)) < 0 || (r = sys(SYS_chmod, (u32)copy_to, st[1] & 07777, 0, 0, 0, 0)) < 0)
+        copy_failed(r);
+    when[0] = st[7]; when[1] = 0; when[2] = st[9]; when[3] = 0;
+    sys(SYS_utimes, (u32)copy_to, (u32)when, 0, 0, 0, 0);
+    copied++;
+}
+
+static void data_volume(void)
+{
+    static const char old[] = "/private/var", new[] = "/private/newvar", mark[] = "/private/newvar/.starplus";
+    static char fsck[] = "/sbin/fsck_hfs -y /dev/rios1";
+    static u32 hfs[16];
+    u32 from = millis();
+    int r, i, fd = sys(SYS_open, (u32)"/dev/rios1", 0, 0, 0, 0, 0);
+
+    if (fd < 0)
+        return;
+    sys(SYS_close, (u32)fd, 0, 0, 0, 0, 0);
+    run_line(fsck);
+    hfs[0] = (u32)"/dev/ios1";
+    sys(SYS_mkdir, (u32)new, 0755, 0, 0, 0, 0);
+    if ((r = sys(SYS_mount, (u32)"hfs", (u32)new, 0, (u32)hfs, 0, 0)) < 0) {
+        puts_("data: cannot be mounted: error "); num(-r); puts_("\n");
+        return;
+    }
+    fd = sys(SYS_open, (u32)mark, 0, 0, 0, 0, 0);
+    if (fd < 0) {
+        for (i = 0; (copy_from[i] = old[i]); i++) ;
+        for (i = 0; (copy_to[i] = new[i]); i++) ;
+        copy_tree(sizeof old - 1, sizeof new - 1);
+        puts_("data: "); num(copied); puts_(" things copied, "); num(copy_bad); puts_(" bad, "); num((int)(millis() - from)); puts_(" ms\n");
+        if (!copy_bad) {
+            sys(SYS_sync, 0, 0, 0, 0, 0, 0);
+            fd = sys(SYS_open, (u32)mark, 0x601, 0644, 0, 0, 0);
+        }
+    }
+    if (fd >= 0)
+        sys(SYS_close, (u32)fd, 0, 0, 0, 0, 0);
+    if ((r = sys(SYS_unmount, (u32)new, 0, 0, 0, 0, 0)) < 0) {
+        puts_("data: cannot be unmounted: error "); num(-r); puts_("\n");
+        return;
+    }
+    if (fd < 0) {
+        puts_("DATA VOLUME NOT USED\n");
+        return;
+    }
+    if ((r = sys(SYS_mount, (u32)"hfs", (u32)old, 0, (u32)hfs, 0, 0)) < 0) {
+        puts_("data: not mounted: error "); num(-r); puts_("\n");
+        return;
+    }
+    puts_("DATA VOLUME IN USE after "); num((int)(millis() - from)); puts_(" ms\n");
+}
+
 static void unpack_once(void)
 {
     static char mark[] = "/private/var/db/starplus.pack";
@@ -499,6 +667,7 @@ static void hand_over(char *path)
         puts_("the volume stays read-only: error "); num(-r); puts_("\n");
     }
     set_up();
+    data_volume();
     unpack_once();
     if (!fork_()) {
         for (i = 3; i < 32; i++)

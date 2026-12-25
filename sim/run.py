@@ -5,7 +5,7 @@ secs = int(sys.argv[1]) if len(sys.argv) > 1 else 20
 q = subprocess.Popen(['qemu-system-arm', '-M', 'vexpress-a15', '-m', '512', '-display', 'none', '-serial', 'null', '-audio', 'none',
   '-S', '-gdb', 'tcp:127.0.0.1:1234', '-monitor', 'unix:mon,server,nowait', '-d', 'int,guest_errors,unimp', '-D', 'qemu.log',
   '-device', 'loader,file=sim/stub.bin,addr=0x80000000,force-raw=on', '-device', 'loader,file=loader/payload.bin,addr=0x84508000,force-raw=on',
-  '-device', 'loader,file=disk.bin,addr=0x81600000,force-raw=on',
+  '-device', 'loader,file=disk.bin,addr=0x81600000,force-raw=on', '-device', 'loader,file=data.bin,addr=0x82e00000,force-raw=on',
   '-device', 'loader,addr=0x80000000,cpu-num=0'])
 sys.path.insert(0, 'sim'); import gdb; gdb.watch(secs); time.sleep(4)
 if q.poll() is not None: sys.exit('qemu ended early')
@@ -16,7 +16,7 @@ for i in range(8): cmd('pmemsave 0x9f200000 1536000 ui%d.bin' % i); time.sleep(1
 print(cmd('info registers')); cmd('stop'); cmd('pmemsave 0x9f000000 1536000 fb.bin'); time.sleep(1); 
 for n in ('_debug_buf', '_smsg_bufc', '_msgbufc', '_smsg'):
     if n in k.S: cmd('pmemsave 0x%x 32768 %s.mem' % (k.S[n][0] + 0x6000000, n))
-cmd('pmemsave 0x81600000 25165824 after.bin'); s.sendall(b'quit\n'); q.wait(20)
+cmd('pmemsave 0x81600000 25165824 after.bin'); cmd('pmemsave 0x82e00000 8388608 data_after.bin'); s.sendall(b'quit\n'); q.wait(20)
 ch = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
 def png(src, dst):
     px = struct.unpack('<384000I', open(src, 'rb').read())

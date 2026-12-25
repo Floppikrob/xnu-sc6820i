@@ -25,6 +25,8 @@ jobs:
           gh run download "$RUN" -n build-log -D art; find art -name 'mach_kernel*' -type f -size +1M -exec cp {} kernel/ \;; cp $(find art -name rootfs.img) kernel/
           mkdir -p vol && cp $(find art -name ios.img) vol/ && echo 1 > vol/other && truncate -s 24M disk.bin
           mkfs.ext4 -q -b 4096 -O ^metadata_csum,^64bit,^orphan_file disk.bin
+          python -c "import sys; sys.path.insert(0, 'tools'); import mkhfs; mkhfs.Volume('Data', blocks=2048, nodes=64, mark=b'StarData').write('data')"
+          truncate -s 8384512 data && cat data data.end > data.bin && fsck.hfsplus -fn data.bin && echo "DATA VOLUME MADE"; ls -l data.bin
           mkdir m && sudo mount -o loop disk.bin m && sudo cp --sparse=never vol/other vol/ios.img m/ && sudo umount m
           cc -Wall -I ext4test -o ext4test.out ext4test/test.c
           ./ext4test.out disk.bin ios.img copy.img && cmp copy.img vol/ios.img && echo "ext4 reader: file is equal"
@@ -43,6 +45,10 @@ jobs:
           else debugfs -R "blocks /ios.img" disk.bin 2>/dev/null > blocks.txt; ./ext4test.out after.bin ios.img after.img; fi
           python sim/check_disk.py disk.bin after.bin after.img blocks.txt && echo "DISK OK" || echo "DISK WRONG"
           fsck.hfsplus -fn after.img && echo "FSCK OK" || echo "FSCK FAILED"
+          fsck.hfsplus -fn data_after.bin && echo "DATA FSCK OK" || echo "DATA FSCK FAILED"
+          mkdir -p d v; sudo mount -t hfsplus -o loop,ro data_after.bin d && sudo mount -t hfsplus -o loop,ro after.img v || true
+          sudo test -e d/.starplus && sudo diff -r --no-dereference v/private/var d | grep -vE '^Only in d|/db: ' ; [ "$(sudo cat d/mobile/Library/deep/er/file)" = kept ] && echo "DATA COPIED" || echo "DATA NOT COPIED"
+          sudo ls -lR d | head -30
           if [ "${{ inputs.raw }}" = 2 ]; then echo "---- log"; python tools/readlog.py after.bin $((F * 512)); fi
           echo "---- exceptions"; grep -c 'Taking exception' qemu.log || true; grep -A6 'Taking exception' qemu.log | head -60; grep -vE 'exception|^\.\.\.' qemu.log | sort | uniq -c | sort -rn | head -20
       - uses: actions/upload-artifact@v4
