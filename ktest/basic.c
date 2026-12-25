@@ -230,6 +230,13 @@ static void ports(void)
         kq_task = trap(-28, 0, 0, 0, 0, 0); kq_fd = (u32)S0(362);
         r = trap(-16, kq_task, 3, (u32)&set, 0, 0); __asm__ volatile("" : : : "memory"); check_r("a port set", (int)r, !r && set);
         for (i = 0; i < 3; i++) { r = trap(-16, kq_task, 1, (u32)&port[i], 0, 0); __asm__ volatile("" : : : "memory"); check_r("a port", (int)r, !r && port[i]); }
+        { static struct { u32 h[6], ndr[2], name, flavor, count, room[16]; } a;      /* mach_port_set_attributes(port, 4, nothing), as libxpc does */
+          u32 reply = trap(-26, 0, 0, 0, 0, 0);
+          memset(&a, 0, sizeof a); a.h[0] = 0x1513; a.h[1] = 44; a.h[2] = kq_task; a.h[3] = reply; a.h[5] = 3218; a.ndr[1] = 1; a.name = port[0]; a.flavor = 4;
+          __asm__ volatile("" : : : "memory");
+          r = (u32)call_(-31, (u32)&a, 3, 44, sizeof a, reply, 0, 0, 1);
+          __asm__ volatile("" : : : "memory");
+          check_r("libxpc may mark its port", (int)a.name, !r && a.h[5] == 3318 && !a.name); }
         r = kq_wait(10, set, 0x85, (u32)mode); check_r("empty set, add and enable", (int)r, r == 0xdead);
         r = trap(-22, kq_task, port[0], set, 0, 0); check_r("port into the set", (int)r, !r);
         r = (u32)kq_send(port[0], 0x11); check_r("send", (int)r, !r);

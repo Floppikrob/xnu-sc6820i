@@ -5509,6 +5509,30 @@
  }
   
  
+--- base4/osfmk/ipc/mach_port.c
++++ work/osfmk/ipc/mach_port.c
+@@ -1761,6 +1761,21 @@
+ 			return kr;
+ 		break;
+ 	}
++	case MACH_PORT_TEMPOWNER:
++		/*
++		 * There are no importance boosts here, so there is nothing to
++		 * remember. But the answer matters: libxpc of iOS 6 never sends
++		 * the first message of a connection when this fails.
++		 */
++		if (!MACH_PORT_VALID(name))
++			return KERN_INVALID_RIGHT;
++
++		kr = ipc_port_translate_receive(space, name, &port);
++		if (kr != KERN_SUCCESS)
++			return kr;
++		ip_unlock(port);
++		break;
++
+         default:
+ 		return KERN_INVALID_ARGUMENT;
+                 /*NOTREACHED*/
 --- base4/osfmk/kern/debug.c
 +++ work/osfmk/kern/debug.c
 @@ -326,6 +326,12 @@
@@ -5553,6 +5577,16 @@
  
  typedef uint32_t		vm_map_offset_t;
  typedef uint32_t		vm_map_address_t;
+--- base4/osfmk/mach/port.h
++++ work/osfmk/mach/port.h
+@@ -334,6 +334,7 @@
+ #define MACH_PORT_LIMITS_INFO		1	/* uses mach_port_status_t */
+ #define MACH_PORT_RECEIVE_STATUS	2	/* uses mach_port_limits_t */
+ #define MACH_PORT_DNREQUESTS_SIZE	3	/* info is int */
++#define MACH_PORT_TEMPOWNER		4	/* no info: messages may lend importance to the receiver */
+ 
+ #define MACH_PORT_LIMITS_INFO_COUNT	((natural_t) \
+ 	(sizeof(mach_port_limits_t)/sizeof(natural_t)))
 --- base4/osfmk/vm/vm_map.c
 +++ work/osfmk/vm/vm_map.c
 @@ -1360,8 +1360,8 @@
