@@ -6773,15 +6773,25 @@
  
  /**
   * arm_set_threadpid_user_readonly
-@@ -278,7 +278,7 @@
+@@ -278,13 +278,17 @@
   *
   * Saves current vfp context into thread state.
   */
 -static void save_vfp_context(thread_t thread)
 +void save_vfp_context(thread_t thread)
  {
++    /* An interrupt in the middle may switch threads and turn the unit off under our hands. */
++    boolean_t on = ml_set_interrupts_enabled(FALSE);
++
      if (thread->machine.vfp_enable && !thread->machine.vfp_dirty) {
          vfp_context_save(thread->machine.uvfp);
+         vfp_enable_exception(FALSE);
+         thread->machine.vfp_enable = FALSE;
+     }
++    ml_set_interrupts_enabled(on);
+ 
+     return;
+ }
 --- base4/osfmk/arm/pmap.c
 +++ work/osfmk/arm/pmap.c
 @@ -1179,9 +1179,15 @@
