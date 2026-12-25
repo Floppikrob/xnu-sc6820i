@@ -1,12 +1,13 @@
 --- base4/bsd/conf/files
 +++ work/bsd/conf/files
-@@ -151,6 +151,10 @@
+@@ -151,6 +151,11 @@
  bsd/dev/random/YarrowCoreLib/src/yarrowUtils.c		standard
  
  bsd/dev/memdev.c			standard
 +bsd/dev/sc6820i_disk.c		standard
 +bsd/dev/sc6820i_fb.c		standard
 +bsd/dev/sc6820i_mali.c		standard
++bsd/dev/sc6820i_wifi.c		standard
 +bsd/dev/sc6820i_touch.c		standard
  
  bsd/dev/unix_startup.c			standard
@@ -217,7 +218,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,826 @@
+@@ -0,0 +1,829 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. Only ios0 can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -727,6 +728,7 @@
 +extern void SC6820i_l2_test(void);
 +extern int SC6820i_mali_on(uint32_t step);
 +extern void SC6820i_mali_test(void);
++extern void SC6820i_wifi_look(void);
 +extern void SC6820i_watchdog_set(uint32_t pairs);
 +extern void SC6820i_mali_off(void);
 +extern void SC6820i_log_profile(void);
@@ -919,6 +921,8 @@
 +        SC6820i_log_stall();
 +        if (ticks % (disk_sim ? 8 : 80) == 0)      /* 750 KB each: seldom, or programs wait for the disk */
 +            log_picture(end >= PIC_COUNT ? ticks / (end / PIC_COUNT) : ticks / 120);
++        if (ticks == 240 && !disk_sim && end != 8)      /* a minute in, when iOS is up */
++            SC6820i_wifi_look();
 +        if (ticks % 80 == 0 && ticks < 600 * 4)
 +            SC6820i_log_profile();
 +        if (ticks % 4 == 0 && ticks < 600 * 4)
@@ -2477,7 +2481,7 @@
 +    REG(gpu + MMU(1) + 8) = 4;
 +    REG(gpu + MMU(2) + 8) = 4;
 +    target = frame;
-+    rest = 1;
++    rest = 0;                                   /* a sleep of a millisecond takes three or four */
 +    us = draw(0xFF000000, 2, AGAIN);
 +    if (!us) {
 +        SC6820i_log("mali: a picture did not get done, the processor does it from now on");
@@ -3373,6 +3377,246 @@
 +struct sc_touch_event { unsigned int ms; unsigned short kind, id, x, y, width, zero; };
 +
 +#endif
+--- base4/bsd/dev/sc6820i_wifi.c
++++ work/bsd/dev/sc6820i_wifi.c
+@@ -0,0 +1,237 @@
++/*
++ * The wireless chip of the Samsung GT-S7262, a BCM4330 on the second SDIO port. This much so far: power, clock,
++ * the first commands, and the number the chip gives for itself. Every step goes to the log.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <libkern/libkern.h>
++#include <machine/machine_routines.h>
++
++extern void SC6820i_log(const char *fmt, ...);
++extern uint64_t SC6820i_get_timebase(void);
++extern uint32_t SC6820i_ana(uint32_t off, uint32_t mask, uint32_t value);
++extern vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t bytes);
++extern void IOSleep(unsigned int ms);
++void SC6820i_wifi_look(void);
++
++#define REG(a)          (*(volatile uint32_t *) (a))
++#define PORT_PHYS       0x20600000
++#define AHB_PHYS        0x20900000      /* its registers begin 0x200 in */
++#define GREG_PHYS       0x4B000000
++#define PIN_PHYS        0x4C000000
++#define GPIO_PHYS       0x4A000000
++#define PORT_CLOCK      (1u << 19)
++#define PORT_RESET      (1u << 16)
++#define PCTRL           0x0C
++#define GEN1            0x18
++#define PLL_SCR         0x70
++#define GEN5            0x7C
++#define SHUTDOWN        189             /* low: the chip is off */
++#define LDO_SWITCH      0x614
++#define LDO_VOLTAGE     0x628
++
++/* The port, a standard one: 32 bit registers. */
++#define P_BLOCK         0x04
++#define P_ARG           0x08
++#define P_CMD           0x0C
++#define P_ANSWER        0x10
++#define P_STATE         0x24
++#define P_HOST          0x28
++#define P_CLOCK         0x2C
++#define P_INT           0x30
++#define P_INT_EN        0x34
++#define P_SIGNAL_EN     0x38
++#define P_CAPS          0x40
++#define P_VERSION       0xFC
++
++#define SHORT_CHECKED   0x1A
++#define SHORT_BUSY      0x1B
++#define SHORT_PLAIN     0x02
++
++static vm_offset_t port, ahb, greg, pin, gpio;
++
++static int until(uint32_t reg, uint32_t mask, uint32_t want, uint32_t us)
++{
++    uint32_t start = (uint32_t) SC6820i_get_timebase();
++
++    while ((REG(port + reg) & mask) != want)
++        if ((uint32_t) SC6820i_get_timebase() - start > us)
++            return 0;
++    return 1;
++}
++
++static void change(vm_offset_t reg, uint32_t clear, uint32_t set)
++{
++    boolean_t on = ml_set_interrupts_enabled(FALSE);
++
++    REG(reg) = (REG(reg) & ~clear) | set;
++    ml_set_interrupts_enabled(on);
++}
++
++/* 26 MHz divided by 2 n. */
++static int clock_set(uint32_t n)
++{
++    uint32_t v = 0x000E0000u | (n & 0xFF) << 8;
++
++    REG(port + P_CLOCK) = 0;
++    REG(port + P_CLOCK) = v | 1;
++    if (!until(P_CLOCK, 2, 2, 100000))
++        return 0;
++    REG(port + P_CLOCK) = v | 5;
++    IOSleep(1);
++    return 1;
++}
++
++/* One command without data. Returns 1 if the chip answered. */
++static int ask(uint32_t index, uint32_t arg, uint32_t flags, uint32_t *answer)
++{
++    uint32_t s, start;
++
++    if (!until(P_STATE, 1, 0, 100000))
++        return 0;
++    REG(port + P_INT) = ~0u;
++    REG(port + P_ARG) = arg;
++    REG(port + P_CMD) = flags << 16 | index << 24;
++    start = (uint32_t) SC6820i_get_timebase();
++    while (!((s = REG(port + P_INT)) & 0xFFFF8001u))
++        if ((uint32_t) SC6820i_get_timebase() - start > 200000)
++            break;
++    if ((s & 0xFFFF8000u) || !(s & 1)) {
++        *answer = s;
++        change(port + P_CLOCK, 0, 0x06000000u);         /* both lines afresh */
++        (void) until(P_CLOCK, 0x06000000u, 0, 100000);
++        return 0;
++    }
++    *answer = REG(port + P_ANSWER);
++    REG(port + P_INT) = ~0u;
++    return 1;
++}
++
++/* One byte of the chip's function f (CMD52). Returns -1 if it does not work. */
++static int byte_get(uint32_t f, uint32_t at)
++{
++    uint32_t a;
++
++    return ask(52, f << 28 | at << 9, SHORT_CHECKED, &a) && !(a & 0xCB00) ? (int) (a & 0xFF) : -1;
++}
++
++static int byte_put(uint32_t f, uint32_t at, uint32_t value)
++{
++    uint32_t a;
++
++    return ask(52, 1u << 31 | f << 28 | at << 9 | (value & 0xFF), SHORT_CHECKED, &a) && !(a & 0xCB00);
++}
++
++static int byte_wait(uint32_t f, uint32_t at, uint32_t bit)
++{
++    int i, v = -1;
++
++    for (i = 0; i < 100; i++) {
++        if ((v = byte_get(f, at)) >= 0 && (v & (int) bit))
++            break;
++        IOSleep(1);
++    }
++    return v;
++}
++
++static void power(int on)
++{
++    vm_offset_t g = gpio + SHUTDOWN / 16 * 0x80;
++    uint32_t bit = 1u << SHUTDOWN % 16;
++
++    change(g + 0x04, 0, bit);                           /* data mask */
++    change(g + 0x08, 0, bit);                           /* output */
++    change(g, on ? 0 : bit, on ? bit : 0);
++}
++
++void SC6820i_wifi_look(void)
++{
++    static const uint16_t pins[][2] = { { 0x1FC, 0x300 }, { 0x200, 0x180 }, { 0x204, 0x180 }, { 0x208, 0x180 }, { 0x20C, 0x180 }, { 0x210, 0x180 } };
++    uint32_t i, a = 0, ocr = 0, card;
++    int id[4];
++
++    port = ml_io_map(PORT_PHYS, PAGE_SIZE);
++    ahb = ml_io_map(AHB_PHYS, PAGE_SIZE);
++    greg = ml_io_map(GREG_PHYS, PAGE_SIZE);
++    pin = ml_io_map(PIN_PHYS, PAGE_SIZE);
++    gpio = ml_io_map(GPIO_PHYS, PAGE_SIZE);
++    if (!port || !ahb || !greg || !pin || !gpio)
++        return;
++    ahb += 0x200;
++    SC6820i_log("wifi: before: supply %x %x, clocks %x %x %x %x, pins %x %x %x, switch %x %x %x", SC6820i_ana(LDO_SWITCH, 0, 0),
++                SC6820i_ana(LDO_VOLTAGE, 0, 0), REG(ahb), REG(greg + GEN1), REG(greg + PLL_SCR), REG(greg + GEN5), REG(pin + 0x1FC),
++                REG(pin + 0x200), REG(pin + 0x204), REG(gpio + SHUTDOWN / 16 * 0x80), REG(gpio + SHUTDOWN / 16 * 0x80 + 4),
++                REG(gpio + SHUTDOWN / 16 * 0x80 + 8));
++    power(0);
++    (void) SC6820i_ana(LDO_VOLTAGE, 0x0F, 0x09);        /* 1.8 V, the highest it can give */
++    (void) SC6820i_ana(LDO_SWITCH, 0x08, 0x08);         /* on */
++    (void) SC6820i_ana(LDO_SWITCH, 0x04, 0);            /* and no longer off */
++    for (i = 0; i < sizeof(pins) / sizeof(pins[0]); i++)
++        REG(pin + pins[i][0]) = pins[i][1];
++    /* The slow clock, 32 kHz: the chip sleeps by it. */
++    change(greg + PCTRL, 0xFFu << 22, 0);
++    change(greg + PLL_SCR, 3u << 12, 2u << 12);
++    change(greg + GEN1, 0, 1u << 11);
++    /* The port runs on the 26 MHz of the crystal. */
++    change(greg + GEN5, 0, 3u << 19);
++    change(ahb, 0, PORT_CLOCK);
++    change(ahb + 0x10, 0, PORT_RESET);
++    IOSleep(1);
++    change(ahb + 0x10, PORT_RESET, 0);
++    IOSleep(10);
++    power(1);
++    IOSleep(200);
++    SC6820i_log("wifi: supply %x %x, port version %x can %x state %x", SC6820i_ana(LDO_SWITCH, 0, 0), SC6820i_ana(LDO_VOLTAGE, 0, 0),
++                REG(port + P_VERSION), REG(port + P_CAPS), REG(port + P_STATE));
++    REG(port + P_CLOCK) = 1u << 24;                     /* reset of the whole port */
++    if (!until(P_CLOCK, 1u << 24, 0, 100000)) {
++        SC6820i_log("wifi: the port does not reset: %x", REG(port + P_CLOCK));
++        goto off;
++    }
++    REG(port + P_SIGNAL_EN) = 0;
++    REG(port + P_INT_EN) = ~0u;
++    REG(port + P_HOST) = 0x0B00;                        /* 1.8 V, on, one line */
++    if (!clock_set(33)) {
++        SC6820i_log("wifi: the port has no clock: %x", REG(port + P_CLOCK));
++        goto off;
++    }
++    (void) ask(0, 0, 0, &a);
++    if (!ask(5, 0, SHORT_PLAIN, &ocr)) {
++        SC6820i_log("wifi: the chip does not answer: %x, state %x", ocr, REG(port + P_STATE));
++        goto off;
++    }
++    SC6820i_log("wifi: the chip answers: %x", ocr);
++    for (i = 0; i < 100 && !(a >> 31); i++) {
++        if (!ask(5, ocr & 0xFFFFFF, SHORT_PLAIN, &a))
++            a = 0;
++        IOSleep(5);
++    }
++    if (!(a >> 31) || !ask(3, 0, SHORT_CHECKED, &card)) {
++        SC6820i_log("wifi: the chip does not get ready: %x", a);
++        goto off;
++    }
++    if (!ask(7, card & 0xFFFF0000u, SHORT_BUSY, &a)) {
++        SC6820i_log("wifi: the chip cannot be chosen: %x, address %x", a, card);
++        goto off;
++    }
++    SC6820i_log("wifi: ready, address %x, revisions %x %x, speed %x", card >> 16, byte_get(0, 0), byte_get(0, 1), byte_get(0, 0x13));
++    (void) byte_put(0, 2, 2);                           /* function 1: the way into the chip */
++    i = (uint32_t) byte_wait(0, 3, 2);
++    (void) byte_put(1, 0x1000E, 0x28);                  /* asks for its slow working clock */
++    a = (uint32_t) byte_wait(1, 0x1000E, 0x40);
++    SC6820i_log("wifi: functions %x, clock %x", i, a);
++    (void) byte_put(1, 0x1000E, 0x21);
++    (void) byte_put(1, 0x1000A, 0);                     /* looks at 0x18000000, the chip's own description */
++    (void) byte_put(1, 0x1000B, 0);
++    (void) byte_put(1, 0x1000C, 0x18);
++    for (i = 0; i < 4; i++)
++        id[i] = byte_get(1, i);
++    SC6820i_log("wifi: chip number %x %x %x %x: BCM%x revision %x", id[0], id[1], id[2], id[3], (id[1] & 0xFF) << 8 | (id[0] & 0xFF), id[2] & 0xF);
++off:
++    power(0);                                           /* until there is more to do with it */
++    change(ahb, PORT_CLOCK, 0);
++}
++
++#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/kern/kern_exec.c
 +++ work/bsd/kern/kern_exec.c
 @@ -1454,6 +1454,10 @@
