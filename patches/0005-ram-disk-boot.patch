@@ -6106,7 +6106,7 @@
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
-@@ -267,6 +340,76 @@
+@@ -267,6 +340,77 @@
      return value & 0xFFFF;
  }
  
@@ -6145,7 +6145,8 @@
 +    __asm__ volatile("mrc p15, 0, %0, c0, c0, 5":"=r"(mpidr));
 +    __asm__ volatile("mrc p15, 0, %0, c0, c1, 7":"=r"(mmfr3));
 +    t[0] = (uint32_t) SC6820i_get_timebase();
-+    __asm__ volatile("mov %0, #1000000\n1: subs %0, %0, #1\n bne 1b":"=&r"(i)::"cc");
++    i = 1000000;
++    __asm__ volatile("1: subs %0, %0, #1\n bne 1b":"+r"(i)::"cc");
 +    t[1] = (uint32_t) SC6820i_get_timebase();
 +    for (n = 0; n < 64; n++)
 +        for (i = 0; i < 4096; i += 4)
@@ -6183,7 +6184,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +422,9 @@
+@@ -279,6 +423,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -6193,7 +6194,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +440,114 @@
+@@ -294,6 +441,114 @@
      return 0;
  }
  
