@@ -3379,7 +3379,7 @@
 +#endif
 --- base4/bsd/dev/sc6820i_wifi.c
 +++ work/bsd/dev/sc6820i_wifi.c
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,244 @@
 +/*
 + * The wireless chip of the Samsung GT-S7262, a BCM4330 on the second SDIO port. This much so far: power, clock,
 + * the first commands, and the number the chip gives for itself. Every step goes to the log.
@@ -3410,7 +3410,7 @@
 +#define GEN1            0x18
 +#define PLL_SCR         0x70
 +#define GEN5            0x7C
-+#define SHUTDOWN        189             /* low: the chip is off */
++#define SHUTDOWN        (189 - 16)      /* low: the chip is off. Samsung counts these lines from 16 */
 +#define LDO_SWITCH      0x614
 +#define LDO_VOLTAGE     0x628
 +
@@ -3525,6 +3525,7 @@
 +
 +    change(g + 0x04, 0, bit);                           /* data mask */
 +    change(g + 0x08, 0, bit);                           /* output */
++    change(g + 0x28, bit, 0);                           /* and not an input */
 +    change(g, on ? 0 : bit, on ? bit : 0);
 +}
 +
