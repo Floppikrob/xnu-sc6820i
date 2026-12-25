@@ -1565,7 +1565,7 @@
 +}
 --- base4/bsd/dev/sc6820i_fb.c
 +++ work/bsd/dev/sc6820i_fb.c
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,372 @@
 +/*
 + * /dev/fb0: the screen of the GT-S7262 for one program at a time.
 + *
@@ -1807,42 +1807,11 @@
 +    }
 +}
 +
-+/* Eight pixels at a time. The vector unit has to be on, see lines(). */
-+static void widen_fast(uint32_t *to, const uint32_t *p, const uint32_t *q)
-+{
-+    uint32_t n = IOS_WIDTH / 8;
-+
-+    if (q)
-+        __asm__ volatile("1: pld [%1, #192]\n pld [%2, #192]\n"
-+                         " vld2.32 {d16, d17, d18, d19}, [%1]!\n"
-+                         " vld2.32 {d24, d25, d26, d27}, [%2]!\n"
-+                         " vhadd.u8 q8, q8, q12\n"
-+                         " vhadd.u8 q10, q9, q13\n"
-+                         " vhadd.u8 q9, q8, q10\n"
-+                         " vst3.32 {d16, d18, d20}, [%0]!\n"
-+                         " vst3.32 {d17, d19, d21}, [%0]!\n"
-+                         " subs %3, %3, #1\n bne 1b\n"
-+                         : "+r"(to), "+r"(p), "+r"(q), "+r"(n) : : "cc", "memory");
-+    else
-+        __asm__ volatile("1: pld [%1, #192]\n"
-+                         " vld2.32 {d16, d17, d18, d19}, [%1]!\n"
-+                         " vmov q10, q9\n"
-+                         " vhadd.u8 q9, q8, q10\n"
-+                         " vst3.32 {d16, d18, d20}, [%0]!\n"
-+                         " vst3.32 {d17, d19, d21}, [%0]!\n"
-+                         " subs %2, %2, #1\n bne 1b\n"
-+                         : "+r"(to), "+r"(p), "+r"(n) : : "cc", "memory");
-+}
-+
-+/* One finished line goes from the cache to the picture in bursts of 64 bytes. */
-+static void put_line(volatile uint32_t *frame_row)
-+{
-+    const uint32_t *from = row;
-+    uint32_t n = sizeof(row) / 64;
-+
-+    __asm__ volatile("1: vldmia %0!, {d16-d23}\n vstmia %1!, {d16-d23}\n subs %2, %2, #1\n bne 1b\n"
-+                     : "+r"(from), "+r"(frame_row), "+r"(n) : : "cc", "memory");
-+}
++/* osfmk/arm/armv/sc6820i_lines.s. The vector unit has to be on, see lines(). */
++extern void SC6820i_widen(uint32_t *to, const uint32_t *p, const uint32_t *q, uint32_t eights);
++extern void SC6820i_put_line(volatile uint32_t *to, const uint32_t *from, uint32_t sixteens);
++#define widen_fast(to, p, q)    SC6820i_widen(to, p, q, IOS_WIDTH / 8)
++#define put_line(to)            SC6820i_put_line(to, row, FB_WIDTH / 16)
 +
 +/* Three lines of iOS become five. */
 +static void lines(volatile uint32_t *to, const uint32_t *p)
@@ -1971,7 +1940,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_mali.c
 +++ work/bsd/dev/sc6820i_mali.c
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,442 @@
 +/*
 + * The graphics processor of the SC6820i: a Mali-400 with one geometry core and two pixel cores.
 + * Switched on and tried at the start: its version numbers, its address translation, and a whole screen filled with
@@ -2009,16 +1978,35 @@
 +
 +/* Memory for both sides: above the ring of the sound, not cached. The Mali sees it at the same addresses. */
 +#define MEM             0x9F700000
-+#define MEM_BYTES       0x00200000
++#define MEM_BYTES       0x00400000
 +#define SEEN            0x9F400000      /* what the Mali may reach at all: 8 MB from here */
 +#define DIR             0x0000
 +#define TABLES          0x1000          /* 2 pages */
 +#define STATE           0x3000
 +#define PROGRAM         0x3040
 +#define EMPTY           0x3080
-+#define LIST(n)         (0x4000 + (n) * 0x4000)
-+#define STACK           0xC000
-+#define TARGET          0x10000
++#define COPY            0x3100          /* how to copy a picture: see copy_setup() */
++#define COPY_PLACES     0x3140
++#define COPY_FROM       0x3180
++#define COPY_PICTURE    0x31C0
++#define COPY_PICTURES   0x3200
++#define COPY_ORDER      0x3240
++#define COPY_PROGRAM    0x3280
++#define COPY_COMMANDS   0x3300
++#define LIST(n)         (0x4000 + (n) * 0x6000)
++#define LIST_BYTES      0x6000
++#define STACK           0x10000
++#define TARGET          0x12000
++#define SOURCE          0x190000
++#define SOURCE_WIDTH    320
++#define SOURCE_HEIGHT   480
++#define BIN_TABLE       0x230000        /* the geometry core sorts what is drawn into bins of 2x2 tiles */
++#define BINS            0x231000
++#define BIN_BYTES       512
++#define BINS_WIDE       (WIDTH / 32)
++#define BINS_HIGH       (HEIGHT / 32)
++#define HEAP            0x270000
++#define HEAP_BYTES      0x100000
 +#define WIDTH           480
 +#define HEIGHT          800
 +
@@ -2133,12 +2121,14 @@
 +    return 1;
 +}
 +
-+/* Fills the target, each pixel core half of the tiles. Returns microseconds, 0 if it did not end well. */
-+static uint32_t fill(uint32_t colour, int cores, int call)
++enum { BARE, NOTHING, COPIED };             /* a tile's list: none at all, an empty one, the one of the geometry core */
++
++/* Draws the target, each pixel core half of the tiles. Returns microseconds, 0 if it did not end well. */
++static uint32_t draw(uint32_t colour, int cores, int what)
 +{
 +    static const struct { uint16_t at; uint32_t value; } same[] = {
 +        { 0x04, MEM + STATE }, { 0x0C, 2 }, { 0x10, 0xFFFFFF }, { 0x14, 0 }, { 0x2C, HEIGHT - 1 }, { 0x28, WIDTH - 1 },
-+        { 0x34, 0 }, { 0x38, 0 }, { 0x3C, 0 }, { 0x40, 1 }, { 0x44, HEIGHT * 2 - 1 }, { 0x48, 0x77 }, { 0x4C, 1 }, { 0x50, 0 },
++        { 0x34, 0 }, { 0x38, 0 }, { 0x3C, 0 }, { 0x40, 1 }, { 0x44, HEIGHT * 2 - 1 }, { 0x48, 0x77 }, { 0x4C, 1 }, { 0x50, 1u << 28 | 1u << 16 | 1 },
 +        { 0x54, 0xE0C }, { 0x58, 0x8888 },
 +        { 0x100, 2 }, { 0x104, MEM + TARGET }, { 0x108, 3 }, { 0x10C, 0 }, { 0x110, 0 }, { 0x114, WIDTH * 4 / 8 }, { 0x118, 0 },
 +        { 0x11C, 0 }, { 0x120, 0 }, { 0x200, 0 }, { 0x300, 0 } };
@@ -2152,12 +2142,14 @@
 +            l = (volatile uint32_t *) (mem + LIST(k)) + at[k];
 +            l[0] = 0;
 +            l[1] = 0xB8000000 | x | y << 8;
-+            if (call) {
-+                l[2] = 0xE0000002 | (((MEM + EMPTY) >> 3) & ~0xE0000003u);
++            if (what != BARE) {
++                uint32_t bin = what == NOTHING ? MEM + EMPTY : MEM + BINS + ((y / 2) * BINS_WIDE + x / 2) * BIN_BYTES;
++
++                l[2] = 0xE0000002 | ((bin >> 3) & ~0xE0000003u);
 +                l[3] = 0xB0000000;
 +            }
-+            at[k] += call ? 4 : 2;
-+            if (at[k] * 4 + 16 > 0x4000)
++            at[k] += what != BARE ? 4 : 2;
++            if (at[k] * 4 + 32 > LIST_BYTES)
 +                return 0;
 +        }
 +    for (k = 0; k < 2; k++) {
@@ -2202,6 +2194,138 @@
 +    return good ? (took ? took : 1) : 0;
 +}
 +
++/* How the hardware wants a picture described. */
++struct picture {
++    uint32_t format:6, flag1:1, swap_r_b:1, u1:8, stride:15, u2:1;
++    uint32_t u3:7, unnorm_coords:1, u4:1, cube_map:1, sampler_dim:2, min_lod:8, max_lod:8, lod_bias:9, u5:3, has_stride:1,
++             min_mipfilter_2:2, min_nearest:1, mag_nearest:1, wrap_s:3, wrap_t:3, wrap_r:3, width:13, height:13, depth:13;
++    uint32_t border_red:16, border_green:16, border_blue:16, border_alpha:16, u6:3;
++    uint32_t u7:13, layout:2, u8:9, u9:6, address:26, more:8;
++} __attribute__((packed));
++
++static void copy_picture(uint32_t phys, int smooth)
++{
++    union { struct picture p; uint32_t w[16]; } d;
++    uint32_t i;
++
++    bzero(&d, sizeof(d));
++    d.p.format = 0x16;                          /* 8 bits each of blue, green, red, alpha */
++    d.p.stride = SOURCE_WIDTH * 4;
++    d.p.has_stride = 1;
++    d.p.unnorm_coords = 1;
++    d.p.sampler_dim = 1;
++    d.p.min_nearest = d.p.mag_nearest = !smooth;
++    d.p.wrap_s = d.p.wrap_t = d.p.wrap_r = 1;   /* up to the edge */
++    d.p.width = SOURCE_WIDTH;
++    d.p.height = SOURCE_HEIGHT;
++    d.p.depth = 1;
++    d.p.address = phys >> 6;
++    for (i = 0; i < 16; i++)
++        REG(mem + COPY_PICTURE + i * 4) = d.w[i];
++}
++
++/* Whole numbers of 0 to 4095 as the hardware's floating point numbers. */
++static uint32_t real(uint32_t n)
++{
++    uint32_t e = 31;
++
++    if (!n)
++        return 0;
++    while (!(n >> e))
++        e--;
++    return (e + 127) << 23 | ((n << (23 - e)) & 0x7FFFFF);
++}
++
++/*
++ * One triangle over the whole target that shows the source stretched. The geometry core sorts it into the bins
++ * once; after that each picture is work for the pixel cores only, as nothing but the source's address changes.
++ */
++static int copy_setup(void)
++{
++    static const uint32_t program[8] = { 0x000005E6, 0xF1003C20, 0, 0x39001000, 0x00000E4E, 0x000007CF, 0, 0 };
++    const uint32_t state[16] = { 0, 0, 0xF03B1AD2, 0x0E, 0xFFFF0000, 7, 7, 0, 0xF007, (MEM + COPY_PROGRAM) | (program[0] & 0x1F), 1, 0,
++                                 MEM + COPY_PICTURES, 0x4021, 0, MEM + COPY_FROM };
++    /* The triangle is twice as wide and high as the screen's corner points say: the hardware makes a rectangle of it. */
++    const uint32_t places[12] = { real(WIDTH), 0, 0, real(1), 0, 0, 0, real(1), 0, real(HEIGHT), 0, real(1) };
++    const uint32_t from[8] = { real(SOURCE_WIDTH), 0, 0, 0, 0, real(SOURCE_HEIGHT), 0, 0 };
++    const uint32_t commands[][2] = {
++        { 0x200, 0x1000010B }, { 1u << 28 | 1u << 16 | 1, 0x1000010C },
++        { (WIDTH / 16 - 1) << 24 | (HEIGHT / 16 - 1) << 8, 0x10000109 }, { BINS_WIDE, 0x30000000 },
++        { MEM + BIN_TABLE, 0x28000000 | (BINS_WIDE * BINS_HIGH - 1) | 1 },
++        { 0, 0x10000107 }, { real(WIDTH), 0x10000108 }, { 0, 0x10000105 }, { real(HEIGHT), 0x10000106 },
++        { MEM + COPY, 0x80000000 | (MEM + COPY_PLACES) >> 4 }, { 0x200, 0x1000010B }, { 0, 0x1000010A },
++        { MEM + COPY_ORDER, 0x10000101 }, { MEM + COPY_PLACES, 0x10000100 }, { 3u << 24, 0x00200000 | 0xF << 16 },
++        { 0, 0x50000000 } };
++    uint32_t i, start, took;
++
++    for (i = 0; i < 16; i++)
++        REG(mem + COPY + i * 4) = state[i];
++    for (i = 0; i < 12; i++)
++        REG(mem + COPY_PLACES + i * 4) = places[i];
++    for (i = 0; i < 8; i++) {
++        REG(mem + COPY_FROM + i * 4) = from[i];
++        REG(mem + COPY_PROGRAM + i * 4) = program[i];
++    }
++    REG(mem + COPY_PICTURES) = MEM + COPY_PICTURE;
++    REG(mem + COPY_ORDER) = 0x00020100;         /* corners 0, 1, 2 */
++    for (i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
++        REG(mem + COPY_COMMANDS + i * 8) = commands[i][0];
++        REG(mem + COPY_COMMANDS + i * 8 + 4) = commands[i][1];
++    }
++    for (i = 0; i < BINS_WIDE * BINS_HIGH; i++)
++        REG(mem + BIN_TABLE + i * 4) = MEM + BINS + i * BIN_BYTES;
++    copy_picture(MEM + SOURCE, 0);
++    REG(gpu + 0x2C) = 0;
++    REG(gpu + 0x28) = ~0u;
++    REG(gpu + 0x20) = 1u << 10;                 /* reset of the geometry core */
++    if (!until(gpu + 0x24, 1u << 19, 1u << 19, 10000)) {
++        SC6820i_log("mali: geometry core does not reset: %x", REG(gpu + 0x24));
++        return 0;
++    }
++    REG(gpu + 0x28) = ~0u;
++    REG(gpu) = REG(gpu + 4) = 0;
++    REG(gpu + 0x08) = MEM + COPY_COMMANDS;
++    REG(gpu + 0x0C) = MEM + COPY_COMMANDS + sizeof(commands);
++    REG(gpu + 0x10) = MEM + HEAP;
++    REG(gpu + 0x14) = MEM + HEAP + HEAP_BYTES;
++    __asm__ volatile("dsb");
++    REG(gpu + 0x20) = 1u << 4;
++    start = (uint32_t) SC6820i_get_timebase();
++    REG(gpu + 0x20) = 1u << 1;
++    i = (uint32_t) until(gpu + 0x24, 2, 2, 200000);
++    took = (uint32_t) SC6820i_get_timebase() - start;
++    SC6820i_log("mali: bins %s in %u us: events %x state %x, translation %x at %x, first bin %x %x %x %x", i ? "sorted" : "NOT sorted", took,
++                REG(gpu + 0x24), REG(gpu + 0x68), REG(gpu + MMU(0) + 4), REG(gpu + MMU(0) + 0x0C), REG(mem + BINS), REG(mem + BINS + 4),
++                REG(mem + BINS + 8), REG(mem + BINS + 12));
++    return (int) i;
++}
++
++/* Stretches a test picture over the whole target, first by the nearest pixel, which can be checked exactly, then smoothly. */
++static void copy_test(void)
++{
++    volatile uint32_t *from = (volatile uint32_t *) (mem + SOURCE), *t = (volatile uint32_t *) (mem + TARGET);
++    uint32_t x, y, us, bad = 0, first = 0, got = 0;
++
++    for (y = 0; y < SOURCE_HEIGHT; y++)
++        for (x = 0; x < SOURCE_WIDTH; x++)
++            from[y * SOURCE_WIDTH + x] = 0xFF000000 | (y & 0xFF) << 16 | (x & 0xFF) << 8 | (x >> 8 << 4 | y >> 8);
++    if (!mmu_on(0) || !copy_setup())
++        return;
++    us = draw(0xFF000000, 2, COPIED);
++    for (y = 0; y < HEIGHT; y++)
++        for (x = 0; x < WIDTH; x++)
++            if (((t[y * WIDTH + x] ^ from[(y * 2 + 1) * SOURCE_HEIGHT / (HEIGHT * 2) * SOURCE_WIDTH + (x * 2 + 1) * SOURCE_WIDTH / (WIDTH * 2)])
++                 & 0xFFFFFF) && !bad++) {
++                first = y << 16 | x;
++                got = t[y * WIDTH + x];
++            }
++    SC6820i_log("mali: picture stretched %s in %u us, %u pixels differ, first at %x: %x", us ? "whole" : "NOT finished", us, bad, first, got);
++    copy_picture(MEM + SOURCE, 1);
++    us = draw(0xFF000000, 2, COPIED);
++    SC6820i_log("mali: smoothly %s in %u us: %x %x %x, middle %x %x", us ? "whole" : "NOT finished", us, t[0], t[1], t[2],
++                t[400 * WIDTH + 240], t[400 * WIDTH + 241]);
++}
++
 +static uint32_t wrong(uint32_t colour, uint32_t *first)
 +{
 +    volatile uint32_t *t = (volatile uint32_t *) (mem + TARGET);
@@ -2216,7 +2340,7 @@
 +void SC6820i_mali_test(void)
 +{
 +    static const uint32_t clear[8] = { 0x00020425, 0x0000000C, 0x01E007CF, 0xB0000000, 0x000005F5, 0, 0, 0 };
-+    static const struct { uint32_t colour; int cores, call, divider; } t[] = {
++    static const struct { uint32_t colour; int cores, what, divider; } t[] = {
 +        { 0xFF204060, 1, 0, 2 }, { 0xFF604020, 1, 1, 2 }, { 0xFF306090, 2, 0, 2 }, { 0xFF906030, 2, 1, 2 }, { 0xFF80C040, 2, 0, 1 },
 +        { 0xFF40C080, 2, 1, 1 } };
 +    volatile uint32_t *w = (volatile uint32_t *) mem;
@@ -2246,15 +2370,16 @@
 +        uint32_t us, bad, first = 0;
 +
 +        clock_set((uint32_t) t[i].divider);
-+        us = fill(t[i].colour, t[i].cores, t[i].call);
++        us = draw(t[i].colour, t[i].cores, t[i].what);
 +        bad = wrong(t[i].colour, &first);
-+        SC6820i_log("mali: %d pixel cores, lists %d, %u MHz: %s in %u us, %u pixels wrong, first %x", t[i].cores, t[i].call,
++        SC6820i_log("mali: %d pixel cores, lists %d, %u MHz: %s in %u us, %u pixels wrong, first %x", t[i].cores, t[i].what,
 +                    352 / (uint32_t) t[i].divider, us ? "a full screen" : "NOT finished", us, bad, first);
 +        if (!us) {                              /* a stuck core or translation starts afresh */
 +            if (!mmu_on(1) || !mmu_on(2))
 +                return;
 +        }
 +    }
++    copy_test();
 +}
 +
 +#endif /* BOARD_CONFIG_SC6820I */
@@ -3674,7 +3799,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,662 @@
+@@ -0,0 +1,666 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -3724,7 +3849,9 @@
 +/* What iOS reads while it plays: when the ring last came to its start. It writes its own places behind that. */
 +struct status { uint64_t sample, host, seed, readHead, writeHead; };
 +
-+enum { kVolume = 1, kMute = 2, kSource = 3, kInVolume = 4, kInMute = 5, kInSource = 6, kControls = 7,
++enum { kVolume = 1, kMute = 2, kSource = 3, kInVolume = 4, kInMute = 5, kInSource = 6, kReceiver = 7, kControls = 8,
++       /* iOS knows each output by the number of its volume: without number 4 there is no loudspeaker for it. */
++       kReceiverElement = 3, kSpeakerElement = 4,
 +       kSteps = 70, kLowest = -58, kStream = 1, kInStream = 2 };
 +
 +/* CoreAudio looks for this name. */
@@ -4091,7 +4218,7 @@
 +    return d;
 +}
 +
-+static OSDictionary *controlled(uint32_t id, uint32_t kind, uint32_t base, uint32_t value, bool in = false)
++static OSDictionary *controlled(uint32_t id, uint32_t kind, uint32_t base, uint32_t value, bool in = false, uint32_t element = 0)
 +{
 +    OSDictionary *d = OSDictionary::withCapacity(12);
 +
@@ -4099,7 +4226,7 @@
 +    number(d, "class", kind);
 +    number(d, "base class", base);
 +    number(d, "scope", in ? 'inpt' : 'outp');
-+    number(d, "element", 0);
++    number(d, "element", element);
 +    number(d, "variant", 0);
 +    put(d, "read only", OSBoolean::withBoolean(false));
 +    number(d, "value", value);
@@ -4130,9 +4257,9 @@
 +    return list(stream);
 +}
 +
-+static OSDictionary *volume(uint32_t id, uint32_t value, bool in)
++static OSDictionary *volume(uint32_t id, uint32_t value, bool in, uint32_t element)
 +{
-+    OSDictionary *d = controlled(id, 'vlme', 'levl', value, in), *m = OSDictionary::withCapacity(4);
++    OSDictionary *d = controlled(id, 'vlme', 'levl', value, in, element), *m = OSDictionary::withCapacity(4);
 +
 +    number(d, "minimum value", 0);
 +    number(d, "maximum value", kSteps);
@@ -4201,10 +4328,11 @@
 +    setProperty("input streams", a);
 +    a->release();
 +
-+    a = list(volume(kVolume, level, false));
++    a = list(volume(kVolume, level, false, kSpeakerElement));
++    add(a, volume(kReceiver, other[kReceiver], false, kReceiverElement));
 +    add(a, controlled(kMute, 'mute', 'togl', 0));
 +    add(a, chooser(kSource, other[kSource], out, sizeof(out) / sizeof(out[0]), false));
-+    add(a, volume(kInVolume, other[kInVolume], true));
++    add(a, volume(kInVolume, other[kInVolume], true, 0));
 +    add(a, controlled(kInMute, 'mute', 'togl', 0, true));
 +    add(a, chooser(kInSource, other[kInSource], in, sizeof(in) / sizeof(in[0]), true));
 +    setProperty("controls", a);
@@ -4239,6 +4367,7 @@
 +    level = 50;
 +    other[kSource] = 'ispk';
 +    other[kInVolume] = 50;
++    other[kReceiver] = 50;
 +    other[kInSource] = 'imic';
 +    bzero(silence->getBytesNoCopy(), 0x10000);
 +    describe();
@@ -7021,6 +7150,62 @@
  	subne	r3, r3, r1		@ non-zero?, decrement set #
  	subeq	r3, r3, r2		@ zero?, decrement way # and restore set count
  	b	1b
+--- base4/osfmk/arm/armv/sc6820i_lines.s
++++ work/osfmk/arm/armv/sc6820i_lines.s
+@@ -0,0 +1,53 @@
++/*
++ * Lines of the screen with vector instructions: only registers d16 to d31 change.
++ */
++
++#include <arm/arch.h>
++#include <arm/asm_help.h>
++
++    .fpu    neon
++
++/**
++ * SC6820i_widen(to, p, q, eights)
++ *
++ * Two pixels become three, the middle one a mixture. With q each pixel is first mixed with the one there.
++ */
++EnterARM(SC6820i_widen)
++    cmp     r2, #0
++    beq     2f
++1:
++    pld     [r1, #192]
++    pld     [r2, #192]
++    vld2.32 {d16, d17, d18, d19}, [r1]!
++    vld2.32 {d24, d25, d26, d27}, [r2]!
++    vhadd.u8 q8, q8, q12
++    vhadd.u8 q10, q9, q13
++    vhadd.u8 q9, q8, q10
++    vst3.32 {d16, d18, d20}, [r0]!
++    vst3.32 {d17, d19, d21}, [r0]!
++    subs    r3, r3, #1
++    bne     1b
++    bx      lr
++2:
++    pld     [r1, #192]
++    vld2.32 {d16, d17, d18, d19}, [r1]!
++    vmov    q10, q9
++    vhadd.u8 q9, q8, q10
++    vst3.32 {d16, d18, d20}, [r0]!
++    vst3.32 {d17, d19, d21}, [r0]!
++    subs    r3, r3, #1
++    bne     2b
++    bx      lr
++
++/**
++ * SC6820i_put_line(to, from, sixteens)
++ *
++ * Writes bursts of 64 bytes.
++ */
++EnterARM(SC6820i_put_line)
++1:
++    vldmia  r1!, {d16-d23}
++    vstmia  r0!, {d16-d23}
++    subs    r2, r2, #1
++    bne     1b
++    bx      lr
 --- base4/osfmk/arm/bcopyinout.s
 +++ work/osfmk/arm/bcopyinout.s
 @@ -1038,7 +1038,7 @@
@@ -8209,6 +8394,16 @@
  
  bcopyinout.o_SFLAGS_ADD += -no-integrated-as
  
+--- base4/osfmk/conf/files.arm
++++ work/osfmk/conf/files.arm
+@@ -52,6 +52,7 @@
+ osfmk/arm/armv/cpufunc-v6.s	standard
+ osfmk/arm/armv/cpufunc-v7.s	standard
+ osfmk/arm/armv/vfp.s		standard
++osfmk/arm/armv/sc6820i_lines.s	standard
+ 
+ osfmk/arm/crt/divdi3.s		standard
+ osfmk/arm/crt/divsi3.s		standard
 --- base4/osfmk/console/arm/serial_console.c
 +++ work/osfmk/console/arm/serial_console.c
 @@ -190,9 +190,15 @@
