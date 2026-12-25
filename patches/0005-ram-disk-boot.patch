@@ -3895,7 +3895,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,680 @@
+@@ -0,0 +1,699 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -3949,6 +3949,7 @@
 +enum { kVolume = 1, kMute = 2, kSource = 3, kInVolume = 4, kInMute = 5, kInSource = 6, kReceiver = 7, kDeepMute = 8, kControls = 9,
 +       /* iOS knows each output by the number of its volume: without number 4 there is no loudspeaker for it. */
 +       kReceiverElement = 3, kSpeakerElement = 4,
++       kCreep = 8000,                                           /* nanoseconds in 20 ms */
 +       kSteps = 70, kLowest = -58, kStream = 1, kInStream = 2 };
 +
 +/* CoreAudio looks for this name. */
@@ -3966,6 +3967,7 @@
 +    volatile struct status *state;
 +    int users;
 +    bool powered;
++    int64_t begin, first;                                       /* nanoseconds: when frame 0 was played */
 +    uint32_t last, rounds, idle, level, muted, starts, other[kControls];
 +    void turn(void);
 +    void loudness(void);
@@ -4180,20 +4182,36 @@
 +{
 +    volatile uint32_t *to = (volatile uint32_t *) ring;
 +    uint32_t now, i;
-+    uint64_t host, past;
-+    AbsoluteTime span;
++    uint64_t host, frames, ns;
++    int64_t from;
++    bool round;
 +    boolean_t s = ml_set_interrupts_enabled(FALSE);
 +
 +    now = position();
 +    host = mach_absolute_time();
-+    if (now < last) {
-+        rounds++;
-+        clock_interval_to_absolutetime_interval((uint32_t) ((uint64_t) now * 1000000 / kRate), NSEC_PER_USEC, &span);
-+        past = AbsoluteTime_to_scalar(&span);
-+        state->sample = (uint64_t) rounds * kFrames;
-+        state->host = host - past;
-+    }
 +    ml_set_interrupts_enabled(s);
++    /*
++     * The mover's place jumps by a block, 3.6 ms, so a single look at it says too late a time. The earliest start
++     * that fits all looks is the right one; it may creep up slowly, as the two clocks need not agree exactly.
++     */
++    if ((round = now < last))
++        rounds++;
++    absolutetime_to_nanoseconds(host, &ns);
++    frames = (uint64_t) rounds * kFrames + now;
++    from = (int64_t) (ns - frames * 1000000000ULL / kRate);
++    if (!begin)
++        begin = first = from;
++    else if (from < begin)
++        begin = from;
++    else
++        begin += from - begin > kCreep ? kCreep : from - begin;
++    if (round) {
++        nanoseconds_to_absolutetime((uint64_t) begin + (uint64_t) rounds * kFrames * 1000000000ULL / kRate, &host);
++        state->sample = (uint64_t) rounds * kFrames;
++        state->host = host;
++        if (rounds == 30 || rounds == 300)
++            SC6820i_log("audio: after %u rounds the start moved by %d us", rounds, (int) ((begin - first) / 1000));
++    }
 +    for (i = last; i != now; i = i + 1 == kFrames ? 0 : i + 1)
 +        to[i] = 0;
 +    __asm__ volatile("dsb");
@@ -4233,6 +4251,7 @@
 +                to[i] = 0;
 +            __asm__ volatile("dsb");
 +            last = rounds = 0;
++            begin = 0;
 +            power(true);
 +            state->seed++;
 +            mover(true);
@@ -4414,7 +4433,7 @@
 +    setProperty("input latency", kBlock, 32);
 +    setProperty("output latency", kBlock, 32);
 +    setProperty("input safety offset", 2 * kBlock, 32);
-+    setProperty("output safety offset", 2 * kBlock, 32);
++    setProperty("output safety offset", 6 * kBlock, 32);       /* the mover reads a block ahead; the rest is for a busy processor */
 +    setProperty("io buffer frame size", kFrames, 32);
 +
 +    /* iOS refuses a device for calls and sounds that cannot listen. */
