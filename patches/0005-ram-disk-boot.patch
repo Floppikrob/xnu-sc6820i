@@ -5607,7 +5607,7 @@
          vfp_context_save(thread->machine.uvfp);
 --- base4/osfmk/arm/pmap.c
 +++ work/osfmk/arm/pmap.c
-@@ -1179,9 +1179,9 @@
+@@ -1179,9 +1179,15 @@
   * pmap_get_cache_attributes
   */
  unsigned int pmap_get_cache_attributes(ppnum_t pn) {
@@ -5616,10 +5616,16 @@
      if(!pmap_initialized)
 -        return (ARM_CACHEBIT_WT_NWA_BUFFERED << 2) | (ARM_L2_4KB_TEX(ARM_L2_TEX_100 | ARM_CACHEBIT_WT_NWA_BUFFERED));
 +        return (ARM_CACHEBIT_WB_WA_BUFFERED << 2) | (ARM_L2_4KB_TEX(ARM_L2_TEX_100 | ARM_CACHEBIT_WB_WA_BUFFERED));
++
++#ifdef BOARD_CONFIG_SC6820I
++    /* The two frames of the screen: not cached, but pixels may be written in bursts. */
++    if (pn >= (0x9F200000 >> PAGE_SHIFT) && pn < (0x9F600000 >> PAGE_SHIFT))
++        return ARM_L2_4KB_TEX(ARM_L2_TEX_001);
++#endif
  
      /* If it's out of memory, assume it's not cacheable at all. */
      if(!pmap_valid_page(pn))
-@@ -1198,8 +1198,7 @@
+@@ -1198,8 +1204,7 @@
          /* No cache, strongly ordered memory. */
          template |= 0;
      else
@@ -5629,7 +5635,7 @@
  
      return template;
  }
-@@ -1247,6 +1246,12 @@
+@@ -1247,6 +1252,12 @@
  }
  
  
@@ -5642,7 +5648,7 @@
  /**
   * pmap_flush_tlbs
   */
-@@ -1292,10 +1297,11 @@
+@@ -1292,10 +1303,11 @@
      if (flush_self) {
          if (pmap_asid_ncpus) {
              pmap_asid_validate_cpu(pmap, my_cpu);
@@ -5658,7 +5664,18 @@
          }
          else
              arm_tlb_flushID();
-@@ -1354,6 +1360,7 @@
+@@ -1312,6 +1324,10 @@
+  * is managed.
+  */
+ 
++#ifdef BOARD_CONFIG_SC6820I
++extern void SC6820i_l2_flush(uint32_t phys, uint32_t bytes);
++#endif
++
+ static uint32_t cacheability_mask = ~((ARM_L2_TEX_011 << 2) | ARM_L2_4KB_TEX(ARM_L2_TEX_111));
+ 
+ void
+@@ -1354,6 +1370,7 @@
              pt_entry_t* cpte = (pt_entry_t*)ptep;
              *cpte &= cacheability_mask;
              *cpte |= attributes;
@@ -5666,7 +5683,7 @@
              pmap_flush_tlbs(pmap, vaddr, vaddr + PAGE_SIZE);
  
              pvh_e = nexth;
-@@ -1379,10 +1386,10 @@
+@@ -1379,10 +1396,10 @@
          template &= cacheability_mask;
      } else {
          /*
@@ -5679,16 +5696,20 @@
          /*
           * Writecombine/copyback = writeback.
           */
-@@ -1400,6 +1407,8 @@
+@@ -1400,6 +1417,12 @@
  
      LOCK_PVH(pai);
      pmap_update_cache_attributes_locked(pn, template);
-+    if (pmap_valid_page(pn))
++    if (pmap_valid_page(pn)) {
 +        arm_dcache_wbinv_range(phys_to_virt(pn << PAGE_SHIFT), PAGE_SIZE);
++#ifdef BOARD_CONFIG_SC6820I
++        SC6820i_l2_flush(pn << PAGE_SHIFT, PAGE_SIZE);
++#endif
++    }
  
      if(cacheattr & VM_MEM_NOT_CACHEABLE)
          phys_attribute_set(pn, PMAP_OSPTE_TYPE_NOCACHE);
-@@ -1455,7 +1464,7 @@
+@@ -1455,7 +1478,7 @@
          pmap_ledger_credit(map, task_ledgers.wired_mem, PAGE_SIZE);
          OSAddAtomic(+1, &map->pm_stats.wired_count);
          phys_attribute_set(pa >> PAGE_SHIFT, PMAP_OSPTE_TYPE_WIRED);
@@ -5697,7 +5718,7 @@
          /*
           * Unwiring the mapping.
           */
-@@ -1505,7 +1514,7 @@
+@@ -1505,7 +1528,7 @@
       * This is because the TTBCR is set to 4kB, and all higher page table
       * address accesses will go to the kernel.
       */
@@ -5706,7 +5727,7 @@
          return 0;
  
      /*
-@@ -2349,9 +2358,9 @@
+@@ -2349,9 +2372,9 @@
      virt_begin = *__first_avail;
  
      /*
@@ -5718,7 +5739,7 @@
  
      /*
       * Set the available page amount. 
-@@ -2455,6 +2464,7 @@
+@@ -2455,6 +2478,7 @@
      assert((page->phys_page << PAGE_SHIFT) > gPhysBase);
      ctr = (page->phys_page) - (gPhysBase >> PAGE_SHIFT);
      bzero((void *)phys_to_virt(page->phys_page << PAGE_SHIFT), PAGE_SIZE);
@@ -5726,7 +5747,7 @@
      vm_page_insert(page, pmap->pm_obj, ctr);
  
      /*
-@@ -2725,6 +2735,7 @@
+@@ -2725,6 +2749,7 @@
               * Copy the old entries to the new area.
               */
              bcopy((void *) map->pm_l1_virt, (void *) phys_to_virt(pages->phys_page << PAGE_SHIFT), map->pm_l1_size);
@@ -5734,7 +5755,7 @@
  #if 1
              kprintf("pmap_expand_ttb: 0x%x => 0x%x\n", map->pm_l1_virt, phys_to_virt(pages->phys_page << PAGE_SHIFT));
  #endif
-@@ -2817,6 +2828,7 @@
+@@ -2817,6 +2842,7 @@
       * Overwrite the old L1 mapping in this region with a fresh L1 descriptor.
       */
      *tte = ((page->phys_page << PAGE_SHIFT) & L1_PTE_ADDR_MASK) | L1_TYPE_PTE;
@@ -5742,7 +5763,7 @@
  
      /*
       * Flush the TLBs since we updated the page tables.
-@@ -2852,7 +2864,7 @@
+@@ -2852,7 +2878,7 @@
      /*
       * Only low addresses are supported for user pmaps.
       */
@@ -5751,7 +5772,7 @@
          kprintf("pmap_enter_options: low address 0x%08X is invalid for pmap %p\n", va, pmap);
          return KERN_INVALID_ARGUMENT;
      }
-@@ -2919,14 +2931,14 @@
+@@ -2919,14 +2945,14 @@
                  OSAddAtomic(+1, &pmap->pm_stats.wired_count);
                  phys_attribute_set(pa, PMAP_OSPTE_TYPE_WIRED);
                  pmap_ledger_credit(pmap, task_ledgers.wired_mem, PAGE_SIZE);
@@ -5768,7 +5789,7 @@
  
          /*
           * The work here is done, the PTE will now have new permissions. Flush the TLBs for the
-@@ -2968,7 +2980,7 @@
+@@ -2968,7 +2994,7 @@
                  OSAddAtomic(-1, &pmap->pm_stats.resident_count);
              }
  
@@ -5777,7 +5798,7 @@
                  assert(pmap->pm_stats.wired_count >= 1);
                  OSAddAtomic(-1, &pmap->pm_stats.wired_count);
                  phys_attribute_clear(pa, PMAP_OSPTE_TYPE_WIRED);
-@@ -3103,6 +3115,7 @@
+@@ -3103,6 +3129,7 @@
      template_pte |= pmap_get_cache_attributes(pa);
  
      *(uint32_t *) pte = template_pte;
@@ -5785,7 +5806,7 @@
  
      /* 
       * Unlock the pv. (if it is managed by us)
-@@ -3113,6 +3126,14 @@
+@@ -3113,6 +3140,14 @@
  
   enter_options_done:
      /*
@@ -5800,7 +5821,7 @@
       * Done, now invalidate the TLB for a single page.
       */
      pmap_flush_tlbs(pmap, va, va + PAGE_SIZE);
-@@ -3246,8 +3267,10 @@
+@@ -3246,8 +3281,10 @@
           */
          for (kva = vm_kernel_stext; kva < vm_kernel_etext; kva += PAGE_SIZE) {
              ptep = (pt_entry_t *)pmap_pte(kernel_pmap, (vm_map_offset_t) kva);
@@ -5812,7 +5833,7 @@
          }
      }
  
-@@ -3297,6 +3320,7 @@
+@@ -3297,6 +3334,7 @@
              dpte |= L2_ACCESS_APX;
          }
          *pte = dpte;
@@ -5820,7 +5841,7 @@
      }
  
      /*
-@@ -3373,7 +3397,8 @@
+@@ -3373,7 +3411,8 @@
              continue;
  
          num_removed++;
@@ -5830,7 +5851,7 @@
              phys_attribute_clear(pai, PMAP_OSPTE_TYPE_WIRED);
              num_unwired++;
          }
-@@ -3382,6 +3407,7 @@
+@@ -3382,6 +3421,7 @@
           * Nuke the page table entry.
           */
          *cpte = 0;
@@ -5838,7 +5859,7 @@
  
          /*
           * Continue onwards if pmap isn't up yet.. (keep nuking pages!)
-@@ -3555,6 +3581,7 @@
+@@ -3555,6 +3595,7 @@
      our_pmap->pm_l1_phys = new_l1->phys_page << PAGE_SHIFT;
      our_pmap->pm_l1_virt = phys_to_virt(new_l1->phys_page << PAGE_SHIFT);
      bzero((void *)phys_to_virt(new_l1->phys_page << PAGE_SHIFT), PAGE_SIZE);
@@ -5846,7 +5867,7 @@
  
      /*
       * New pmaps have 4096 bytes of TTB area.
-@@ -3650,6 +3677,7 @@
+@@ -3650,6 +3691,7 @@
                   * Remove the mapping, collecting any modify bits.
                   */
                  *(pt_entry_t *) pte = 0;
@@ -5854,7 +5875,7 @@
                  pmap_flush_tlbs(pmap, vaddr, vaddr + PAGE_SIZE);
                  phys_attribute_clear(pn, PMAP_OSPTE_TYPE_REFERENCED | PMAP_OSPTE_TYPE_MODIFIED);
                  if (pmap->pm_stats.resident_count < 1)
-@@ -3684,6 +3712,7 @@
+@@ -3684,6 +3726,7 @@
                   * Write-protect.
                   */
                  *(pt_entry_t *) pte |= (L2_ACCESS_APX);
@@ -5862,7 +5883,7 @@
                  pmap_flush_tlbs(pmap, vaddr, vaddr + PAGE_SIZE);
              }
  
-@@ -3930,8 +3959,15 @@
+@@ -3930,8 +3973,15 @@
                       */
                      if (set_NX)
                          *spte |= L2_NX_BIT;
@@ -5879,7 +5900,7 @@
                      num_found++;
                  }
                  spte++;
-@@ -4041,6 +4077,7 @@
+@@ -4041,6 +4091,7 @@
           * Store the TTE.
           */
          *tte = target;
@@ -5887,7 +5908,7 @@
          vaddr += (_1MB);
      }
      PMAP_UNLOCK(grand);
-@@ -4091,6 +4128,7 @@
+@@ -4091,6 +4142,7 @@
          if (tte == 0)
              panic("pmap_unnest: no tte, grand %p vaddr 0x%llx\n", grand, vaddr);
          *tte = 0;
@@ -6815,7 +6836,7 @@
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
-@@ -267,6 +343,135 @@
+@@ -267,6 +343,160 @@
      return value & 0xFFFF;
  }
  
@@ -6897,6 +6918,8 @@
 + * moves its data by hand and the picture is written past the caches, so no
 + * upkeep is needed after this. The settings are the vendor's (mach-sc8825/arch_init.c).
 + */
++static vm_offset_t gL2;                     /* its registers, once it is on */
++
 +void SC6820i_l2_on(void)
 +{
 +    vm_offset_t l2;
@@ -6906,6 +6929,11 @@
 +        return;
 +    speed();
 +    l2 = ml_io_map(0x10800000, PAGE_SIZE);
++    cpsr = irq_off();
++    aux = adi_read(0x6AC);                  /* the processor's voltage: bits 0-2 choose 1.1 0.7 0.8 0.9 1.0 0.65 1.2 1.3 V */
++    before = adi_read(0x6B8);
++    irq_back(cpsr);
++    SC6820i_log("speed: voltage %x step %x", aux, before);
 +    before = REG(l2 + 0x100);
 +    aux = REG(l2 + 0x104);
 +    SC6820i_log("L2: id %x type %x control %x settings %x delays %x %x", REG(l2), REG(l2 + 4), before, aux, REG(l2 + 0x108),
@@ -6923,13 +6951,31 @@
 +        barrier();
 +    REG(l2 + 0x730) = 0;
 +    __asm__ volatile("dsb");
-+    if (spin)
++    if (spin) {
 +        REG(l2 + 0x100) = 1;
++        gL2 = l2;
++    }
 +    __asm__ volatile("dsb");
 +    __asm__ volatile("isb");
 +    irq_back(cpsr);
 +    SC6820i_log("L2: control %x settings %x left %x", REG(l2 + 0x100), REG(l2 + 0x104), spin);
 +    speed();
++}
++
++/* For memory that is about to be used past the caches: writes it back and forgets it. */
++void SC6820i_l2_flush(uint32_t phys, uint32_t bytes)
++{
++    uint32_t at, cpsr;
++
++    if (!gL2)
++        return;
++    cpsr = irq_off();
++    __asm__ volatile("dsb");
++    for (at = phys & ~31u; at < phys + bytes; at += 32)
++        REG(gL2 + 0x7F0) = at;
++    REG(gL2 + 0x730) = 0;
++    __asm__ volatile("dsb");
++    irq_back(cpsr);
 +}
 +
 +/* For the log: what the cells hold, and whether they can be changed. */
@@ -6951,7 +6997,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +484,9 @@
+@@ -279,6 +509,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -6961,7 +7007,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +502,114 @@
+@@ -294,6 +527,114 @@
      return 0;
  }
  
