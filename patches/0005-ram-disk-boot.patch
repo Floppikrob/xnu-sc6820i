@@ -43,7 +43,7 @@
       * Call the trampoline.
 --- base4/bsd/dev/arm/unix_syscalls.c
 +++ work/bsd/dev/arm/unix_syscalls.c
-@@ -91,6 +91,71 @@
+@@ -91,6 +91,80 @@
  /* dynamically generated at build time based on syscalls.master */
  extern const char *syscallnames[];
  
@@ -59,6 +59,15 @@
 +        return NULL;
 +    *pid = p->p_pid;
 +    return p->p_comm;
++}
++/* Whose messages are logged: everybody's in the simulator, on the phone two programs that wait for each other. */
++extern int SC6820i_simulated(void);
++int SC6820i_traced_messages(const char *name);
++int SC6820i_traced_messages(const char *name)
++{
++    static int lines;
++
++    return SC6820i_simulated() || ((!strcmp(name, "installd") || !strcmp(name, "lsd")) && lines < 1500 && ++lines);
 +}
 +/* On the phone every line costs time: there only the files that these programs use are logged. */
 +extern int SC6820i_simulated(void);
@@ -115,7 +124,7 @@
  /*
   * Function:	unix_syscall
   *
-@@ -161,23 +226,21 @@
+@@ -161,23 +235,21 @@
          shift_args = TRUE;
      }
  
@@ -154,7 +163,7 @@
      }
  
      /*
-@@ -187,10 +250,24 @@
+@@ -187,10 +259,24 @@
      uthread->uu_rval[0] = 0;
      uthread->uu_rval[1] = 0;
  
@@ -180,7 +189,7 @@
  #if 0
      kprintf("SYSCALL: %s (%d, routine %p), args %p, return %x (%x, %x) pc 0x%08x\n", syscallnames[code >= NUM_SYSENT ? 63 : code], code, callp->sy_call, (void *) uthread->uu_arg, error, uthread->uu_rval[0], uthread->uu_rval[1], state->pc);
  #endif
-@@ -203,7 +280,9 @@
+@@ -203,7 +289,9 @@
          state->cpsr |= (1 << 29);  /* C-bit IIRC, turn this into a Define */
  
      if (error == ERESTART) {
@@ -191,7 +200,7 @@
      } else if(error != EJUSTRETURN) {
          if(error) {
              state->r[0] = error;
-@@ -283,9 +362,12 @@
+@@ -283,9 +371,12 @@
      AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
  
      if (error == ERESTART) {
@@ -4783,8 +4792,8 @@
 +    const char *name;
 +
 +    /* messages are logged where they are sent and received */
-+    extern int SC6820i_simulated(void);
-+    if (SC6820i_simulated() && (n < 26 || n > 32) && n != 59 && n != 60 && n != 61 && (name = SC6820i_traced(&pid)))
++    extern int SC6820i_traced_messages(const char *name);
++    if ((n < 26 || n > 32) && (n < 10 || n > 14 || n == 13) && n != 59 && n != 60 && n != 61 && n != 3 && (name = SC6820i_traced(&pid)) && SC6820i_traced_messages(name))
 +        SC6820i_log("%d %s trap %d (, %x, %x, %x) = %x", pid, name, n, state->r[1], state->r[2], state->r[3], state->r[0]);
 +#endif
  
@@ -5386,7 +5395,7 @@
  void cnputc_unbuffered(char c) {
 --- base4/osfmk/ipc/mach_msg.c
 +++ work/osfmk/ipc/mach_msg.c
-@@ -110,6 +110,33 @@
+@@ -110,6 +110,34 @@
  
  #include <sys/kdebug.h>
  
@@ -5394,6 +5403,7 @@
 +extern void SC6820i_log(const char *fmt, ...);
 +extern const char *SC6820i_traced(int *pid);
 +extern int SC6820i_simulated(void);
++extern int SC6820i_traced_messages(const char *name);
 +
 +/* Messages of programs for syslogd carry their text out of line: it goes into our log as well. */
 +static void
@@ -5420,7 +5430,7 @@
  
  #ifndef offsetof
  #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
-@@ -329,11 +356,31 @@
+@@ -329,11 +357,31 @@
  		}
  		goto out;
  	}
@@ -5430,7 +5440,7 @@
 +		const char *name = SC6820i_traced(&pid);
 +		uint32_t *m = (uint32_t *) kmsg->ikm_header;
 +
-+		if (name && SC6820i_simulated())
++		if (name && SC6820i_traced_messages(name))
 +			SC6820i_log("%d %s received %d from %x on %x size %d: %x %x %x", pid, name, m[5], m[2], m[3], m[1],
 +				m[1] >= 28 ? m[6] : 0, m[1] >= 32 ? m[7] : 0, m[1] >= 36 ? m[8] : 0);
 +	}
@@ -5445,14 +5455,14 @@
 +		int pid;
 +		const char *name = SC6820i_traced(&pid);
 +
-+		if (name && SC6820i_simulated())
++		if (name && SC6820i_traced_messages(name))
 +			SC6820i_log("%d %s receive failed %x", pid, name, mr);
 +	}
 +#endif
  	return mr;
  }
  
-@@ -418,8 +465,25 @@
+@@ -418,8 +466,25 @@
  		if (mr != MACH_MSG_SUCCESS)
  			return mr;
  
@@ -5462,7 +5472,7 @@
 +			const char *name = SC6820i_traced(&pid);
 +			uint32_t *m = (uint32_t *) kmsg->ikm_header;
 +
-+			if (name && SC6820i_simulated())
++			if (name && m[5] != 118 && SC6820i_traced_messages(name))
 +				SC6820i_log("%d %s sends %d to %x reply %x size %d options %x bits %x", pid, name,
 +					m[5], m[2], m[3], send_size, option, m[0]);
 +			if (name)
@@ -5478,7 +5488,7 @@
  			ipc_kmsg_free(kmsg);
  			return mr;
  		}
-@@ -487,11 +551,16 @@
+@@ -487,11 +552,16 @@
  mach_msg_trap(
  	struct mach_msg_overwrite_trap_args *args)
  {
