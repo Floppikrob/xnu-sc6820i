@@ -216,7 +216,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,696 @@
+@@ -0,0 +1,704 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. Only ios0 can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -704,7 +704,8 @@
 +extern void SC6820i_recovery_next(void);
 +extern int SC6820i_test_start;
 +extern int SC6820i_in_use(void);
-+extern void SC6820i_l2_on(void);
++extern void SC6820i_l2_on(int careful);
++extern void SC6820i_rest_test(void);
 +extern void SC6820i_l2_test(void);
 +extern void SC6820i_log_profile(void);
 +extern void SC6820i_pulse(void);
@@ -805,10 +806,17 @@
 +    SC6820i_test_start = end > 8;
 +    while (log_flush(seq) == 1)
 +        continue;
-+    SC6820i_l2_on();
++    if (seq <= 2 || first_done)             /* never again after two starts that broke off */
++        SC6820i_l2_on(seq == 2 && !first_done);
 +    while (log_flush(seq) == 1)             /* so that the log shows how far it came */
 +        continue;
 +    SC6820i_l2_test();
++    printf("L2: now the processor rests\n");
++    while (log_flush(seq) == 1)
++        continue;
++    SC6820i_rest_test();
++    while (log_flush(seq) == 1)
++        continue;
 +    for (;;) {
 +        while ((r = log_flush(seq)) == 1)
 +            continue;
@@ -5846,7 +5854,17 @@
  }
 --- base4/osfmk/arm/machine_routines_asm.s
 +++ work/osfmk/arm/machine_routines_asm.s
-@@ -199,15 +199,18 @@
+@@ -70,6 +70,9 @@
+     /* Disable all interrupts and go into wfi mode. */
+ .Lmachine_idle_wfi:
+     cpsid   if
++#if __ARM_ARCH == 7
++    dsb     sy                  /* everything written must have arrived before the clocks stop */
++#endif
+     wfi
+     cpsie   if
+ 
+@@ -199,15 +202,18 @@
      strne   r2, [r12, MACHINE_THREAD_PREEMPT_COUNT]
      bxne    lr
  
@@ -5869,7 +5887,7 @@
      /* Get CPU data and add an AST. */
      ldr     r1, [r12, MACHINE_THREAD_CPU_DATA]
      ldr     r0, [r1, CPU_PENDING_AST]
-@@ -226,6 +229,7 @@
+@@ -226,6 +232,7 @@
      mov     r0, #7
      mov     r1, #1
      blx     _ast_taken
@@ -7148,7 +7166,7 @@
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
-@@ -267,6 +343,216 @@
+@@ -267,6 +343,239 @@
      return value & 0xFFFF;
  }
  
@@ -7258,7 +7276,8 @@
 +static int gTryL2 = 1;
 +static vm_offset_t gL2;                     /* its registers, once it is on */
 +
-+void SC6820i_l2_on(void)
++#define ARM_AUTO_GATE (1u << 11)        /* the processor clock stops while it rests */
++void SC6820i_l2_on(int careful)
 +{
 +    vm_offset_t l2;
 +    uint32_t cpsr, spin = 0x1000000, before, aux;
@@ -7281,7 +7300,13 @@
 +        return;
 +    IOSleep(600);                           /* lets the log reach the flash first */
 +    cpsr = irq_off();
-+    REG(l2 + 0xF80) = 3;                    /* sleeps when idle */
++    /*
++     * The processor's rest (WFI) with this cache on stopped the phone; the vendor's own source
++     * knows that too. The careful way leaves the clocks of cache and processor on all the time.
++     */
++    if (careful)
++        REG(gAhbBase + 0x204) &= ~ARM_AUTO_GATE;
++    REG(l2 + 0xF80) = careful ? 0 : 3;      /* sleeps when idle */
 +    REG(l2 + 0xF60) = 0x74800000;           /* reads ahead */
 +    /*
 +     * Which addresses use the second bus port: the memory. The phone's own system has it so (read
@@ -7306,6 +7331,22 @@
 +    SC6820i_log("L2: control %x settings %x left %x ahead %x ports %x %x", REG(l2 + 0x100), REG(l2 + 0x104), spin,
 +                REG(l2 + 0xF60), REG(l2 + 0xC00), REG(l2 + 0xC04));
 +    speed();
++}
++
++/* Lets the processor rest a hundred times, each until the next clock tick. */
++void SC6820i_rest_test(void)
++{
++    uint32_t i, cpsr;
++
++    if (!gL2)
++        return;
++    for (i = 0; i < 100; i++) {
++        cpsr = irq_off();
++        __asm__ volatile("dsb");
++        __asm__ volatile("wfi");
++        irq_back(cpsr);
++    }
++    SC6820i_log("L2: rested %u times, gates %x power %x", i, REG(gAhbBase + 0x204), REG(gL2 + 0xF80));
 +}
 +
 +/* Fills four times the size of the cache with changing numbers and reads them back, for about a second. */
@@ -7365,7 +7406,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +565,9 @@
+@@ -279,6 +588,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -7375,7 +7416,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +583,114 @@
+@@ -294,6 +606,114 @@
      return 0;
  }
  
