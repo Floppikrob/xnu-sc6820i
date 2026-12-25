@@ -216,7 +216,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,692 @@
+@@ -0,0 +1,696 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. Only ios0 can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -705,6 +705,7 @@
 +extern int SC6820i_test_start;
 +extern int SC6820i_in_use(void);
 +extern void SC6820i_l2_on(void);
++extern void SC6820i_l2_test(void);
 +extern void SC6820i_log_profile(void);
 +extern void SC6820i_pulse(void);
 +extern void SC6820i_boot_cells(int set);
@@ -805,6 +806,9 @@
 +    while (log_flush(seq) == 1)
 +        continue;
 +    SC6820i_l2_on();
++    while (log_flush(seq) == 1)             /* so that the log shows how far it came */
++        continue;
++    SC6820i_l2_test();
 +    for (;;) {
 +        while ((r = log_flush(seq)) == 1)
 +            continue;
@@ -6888,7 +6892,7 @@
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
-@@ -267,6 +343,167 @@
+@@ -267,6 +343,199 @@
      return value & 0xFFFF;
  }
  
@@ -6976,7 +6980,9 @@
 + * moves its data by hand and the picture is written past the caches, so no
 + * upkeep is needed after this. The settings are the vendor's (mach-sc8825/arch_init.c).
 + */
-+static int gTryL2;
++extern void *IOMalloc(vm_size_t size);
++extern void IOFree(void *address, vm_size_t size);
++static int gTryL2 = 1;
 +static vm_offset_t gL2;                     /* its registers, once it is on */
 +
 +void SC6820i_l2_on(void)
@@ -6997,12 +7003,19 @@
 +    aux = REG(l2 + 0x104);
 +    SC6820i_log("L2: id %x type %x control %x settings %x delays %x %x", REG(l2), REG(l2 + 4), before, aux, REG(l2 + 0x108),
 +                REG(l2 + 0x10C));
-+    if ((before & 1) || !gTryL2)            /* on, the phone stops 15 s later: the reason is not known yet */
++    SC6820i_log("L2: ahead %x power %x ports %x %x", REG(l2 + 0xF60), REG(l2 + 0xF80), REG(l2 + 0xC00), REG(l2 + 0xC04));
++    if ((before & 1) || !gTryL2)
 +        return;
 +    IOSleep(600);                           /* lets the log reach the flash first */
 +    cpsr = irq_off();
 +    REG(l2 + 0xF80) = 3;                    /* sleeps when idle */
-+    REG(l2 + 0xF60) = 7u << 28 | 1u << 23;  /* reads ahead */
++    REG(l2 + 0xF60) = 0x74800000;           /* reads ahead */
++    /*
++     * Which addresses use the second bus port: the memory. The phone's own system has it so (read
++     * there from the registers); without this the phone stopped 15 s after the cache came on.
++     */
++    REG(l2 + 0xC04) = 0xFFF00000;
++    REG(l2 + 0xC00) = 0x80000001;
 +    REG(l2 + 0x104) = 0x32440000;           /* 8 ways of 32 KB */
 +    REG(l2 + 0x77C) = 0xFF;               /* forget whatever it holds: all of it is old */
 +    __asm__ volatile("dsb");
@@ -7017,8 +7030,31 @@
 +    __asm__ volatile("dsb");
 +    __asm__ volatile("isb");
 +    irq_back(cpsr);
-+    SC6820i_log("L2: control %x settings %x left %x", REG(l2 + 0x100), REG(l2 + 0x104), spin);
++    SC6820i_log("L2: control %x settings %x left %x ahead %x ports %x %x", REG(l2 + 0x100), REG(l2 + 0x104), spin,
++                REG(l2 + 0xF60), REG(l2 + 0xC00), REG(l2 + 0xC04));
 +    speed();
++}
++
++/* Fills four times the size of the cache with changing numbers and reads them back, for about a second. */
++void SC6820i_l2_test(void)
++{
++    enum { WORDS = 1 << 18 };
++    volatile uint32_t *p;
++    uint32_t i, round, bad = 0, first = 0, got = 0, start = (uint32_t) SC6820i_get_timebase();
++
++    if (!gL2 || !(p = (volatile uint32_t *) IOMalloc(WORDS * 4)))
++        return;
++    for (round = 1; (uint32_t) SC6820i_get_timebase() - start < 1000000; round++) {
++        for (i = 0; i < WORDS; i++)
++            p[i] = (i * 2654435761u) ^ (0u - (round & 1)) ^ round;
++        for (i = 0; i < WORDS; i++)
++            if (p[i] != ((i * 2654435761u) ^ (0u - (round & 1)) ^ round) && !bad++) {
++                first = i;
++                got = p[i];
++            }
++    }
++    SC6820i_log("L2: test of %u rounds, %u wrong, first at %x: %x", round - 1, bad, first, got);
++    IOFree((void *) (uintptr_t) p, WORDS * 4);
 +}
 +
 +/* For memory that is about to be used past the caches: writes it back and forgets it. */
@@ -7056,7 +7092,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +516,9 @@
+@@ -279,6 +548,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -7066,7 +7102,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +534,114 @@
+@@ -294,6 +566,114 @@
      return 0;
  }
  
