@@ -2330,6 +2330,48 @@
  	/*
  	 * If a thread in this task has already
  	 * called exit(), then halt any others
+--- base4/bsd/kern/kern_proc.c
++++ work/bsd/kern/kern_proc.c
+@@ -1732,6 +1732,39 @@
+ 		uap->usersize, uap->uaudittoken));
+ }
+ 
++#ifdef BOARD_CONFIG_SC6820I
++extern void *IOMalloc(vm_size_t size);
++int SC6820i_entitlements(int pid, const uint32_t *version, char **text, uint32_t *room);
++
++/* The entitlements from a program's signature, copied out of it with a zero behind them. */
++int
++SC6820i_entitlements(int pid, const uint32_t *version, char **text, uint32_t *room)
++{
++	proc_t p = proc_find(pid);
++	void *start = NULL;
++	size_t length = 0;
++	int error;
++
++	*text = NULL;
++	if (p == PROC_NULL)
++		return(ESRCH);
++	if (version && *version != (uint32_t)p->p_idversion)
++		error = ESRCH;
++	else
++		error = cs_entitlements_blob_get(p, &start, &length);
++	if (!error && start && length > 8 && length < 0x10000) {
++		*room = (uint32_t)length - 7;
++		if ((*text = IOMalloc(*room))) {
++			bcopy((char *)start + 8, *text, *room - 1);
++			(*text)[*room - 1] = 0;
++		} else
++			error = ENOMEM;
++	}
++	proc_rele(p);
++	return(error);
++}
++#endif
++
+ static int
+ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user_addr_t uaudittoken)
+ {
 --- base4/bsd/kern/kern_sig.c
 +++ work/bsd/kern/kern_sig.c
 @@ -1128,7 +1128,7 @@
@@ -3700,6 +3742,128 @@
 +}
 +
 +#endif
+--- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iEntitlements.cpp
++++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iEntitlements.cpp
+@@ -0,0 +1,119 @@
++/*
++ * Tells iOS services what another program is entitled to. The Security library
++ * asks a driver called AppleMobileFileIntegrity: command 0 names the program by
++ * its process number, command 1 by its audit token. The answer is the property
++ * list from the program's signature, which the kernel loaded with the program.
++ * Unlike Apple's driver this one does not check who signed it.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <libkern/c++/OSUnserialize.h>
++#include <libkern/c++/OSSerialize.h>
++
++extern "C" {
++void SC6820i_log(const char *fmt, ...);
++/* The text of the entitlements, to be freed with IOFree(text, *room). NULL without an error: there are none. */
++int SC6820i_entitlements(int pid, const uint32_t *version, char **text, uint32_t *room);
++}
++
++class AppleMobileFileIntegrity : public IOService {
++    OSDeclareDefaultStructors(AppleMobileFileIntegrity);
++ public:
++    virtual bool start(IOService *provider);
++};
++
++class AppleMobileFileIntegrityUserClient : public IOUserClient {
++    OSDeclareDefaultStructors(AppleMobileFileIntegrityUserClient);
++ public:
++    virtual IOReturn clientClose(void);
++    virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++                                    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference);
++};
++
++#define super IOService
++OSDefineMetaClassAndStructors(AppleMobileFileIntegrity, IOService);
++
++bool AppleMobileFileIntegrity::start(IOService *provider)
++{
++    if (!super::start(provider))
++        return false;
++    setProperty("IOUserClientClass", "AppleMobileFileIntegrityUserClient");
++    registerService();
++    return true;
++}
++
++#undef super
++#define super IOUserClient
++OSDefineMetaClassAndStructors(AppleMobileFileIntegrityUserClient, IOUserClient);
++
++IOReturn AppleMobileFileIntegrityUserClient::clientClose(void)
++{
++    terminate();
++    return kIOReturnSuccess;
++}
++
++static IOReturn entitlements(uint32_t selector, IOExternalMethodArguments *a, int *pid)
++{
++    const uint32_t *token = (const uint32_t *) a->structureInput;
++    uint32_t room = 0;
++    char *text = NULL;
++    OSObject *list;
++    OSSerialize *out;
++    IOReturn r = kIOReturnNoMemory;
++    int error;
++
++    if (selector == 0 && a->scalarInputCount == 1)
++        *pid = (int) a->scalarInput[0];
++    else if (selector == 1 && token && a->structureInputSize == 32)
++        *pid = (int) token[5];
++    else
++        return selector > 1 ? kIOReturnUnsupported : kIOReturnBadArgument;
++    if (!a->structureOutput)
++        return kIOReturnBadArgument;
++    if ((error = SC6820i_entitlements(*pid, selector ? &token[7] : NULL, &text, &room)))
++        return kIOReturnNotFound;
++    if (!text) {
++        a->structureOutputSize = 0;
++        return kIOReturnSuccess;
++    }
++    /* Written anew: without white space it is shorter, and damaged text goes no further. */
++    list = OSUnserializeXML(text, (OSString **) NULL);
++    IOFree(text, room);
++    if (!OSDynamicCast(OSDictionary, list)) {
++        if (list)
++            list->release();
++        return kIOReturnBadArgument;
++    }
++    if ((out = OSSerialize::withCapacity(4096))) {
++        if (list->serialize(out)) {
++            r = kIOReturnNoSpace;
++            if (out->getLength() <= a->structureOutputSize) {
++                bcopy(out->text(), a->structureOutput, out->getLength());
++                a->structureOutputSize = out->getLength();
++                r = kIOReturnSuccess;
++            }
++        }
++        out->release();
++    }
++    list->release();
++    return r;
++}
++
++IOReturn AppleMobileFileIntegrityUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++                                                            IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
++{
++    static int lines;
++    int pid = -1;
++    IOReturn r = entitlements(selector, a, &pid);
++
++    if (r || lines < 40) {
++        lines++;
++        SC6820i_log("entitlements: command %d, process %d, %d bytes: %x", selector, pid, r ? 0 : a->structureOutputSize, r);
++    }
++    return r;
++}
++
++#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iKeyStore.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iKeyStore.cpp
 @@ -0,0 +1,206 @@
@@ -4034,9 +4198,20 @@
  /* The RTC sits behind the ADI bus and is not driven yet: time starts at 1970. */
  long SC6820iPE::getGMTTimeOfDay(void)
  {
+--- base4/iokit/Kernel/IOStartIOKit.cpp
++++ work/iokit/Kernel/IOStartIOKit.cpp
+@@ -167,7 +167,7 @@
+ 
+         rootNub->registerService();
+ 
+-#if !NO_KEXTD
++#if !NO_KEXTD && !defined(BOARD_CONFIG_SC6820I)      /* iOS has no kextd */
+        /* Add a busy count to keep the registry busy until kextd has
+         * completely finished launching. This is decremented when kextd
+         * messages the kernel after the in-kernel linker has been
 --- base4/iokit/KernelConfigTables.cpp
 +++ work/iokit/KernelConfigTables.cpp
-@@ -47,6 +47,23 @@
+@@ -47,6 +47,29 @@
  "     'IOProviderClass' = IOPlatformExpertDevice;"
  "     'IOProbeScore'    = 1000:32;"
  "   },"
@@ -4045,6 +4220,12 @@
 +"     'IOProviderClass' = IOResources;"
 +"     'IOResourceMatch' = IOKit;"
 +"     'IOMatchCategory' = AppleKeyStore;"
++"   },"
++"   {"
++"     'IOClass'         = AppleMobileFileIntegrity;"
++"     'IOProviderClass' = IOResources;"
++"     'IOResourceMatch' = IOKit;"
++"     'IOMatchCategory' = AppleMobileFileIntegrity;"
 +"   },"
 +"   {"
 +"     'IOClass'         = IOCoreSurfaceRoot;"
@@ -4100,11 +4281,12 @@
  //
 --- base4/iokit/conf/files.arm
 +++ work/iokit/conf/files.arm
-@@ -16,6 +16,8 @@
+@@ -16,6 +16,9 @@
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMNMI.cpp        optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMCHRPNVRAM.cpp  optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp         optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iKeyStore.cpp   optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iEntitlements.cpp   optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp    optional iokitcpp
  
  # libIOKit

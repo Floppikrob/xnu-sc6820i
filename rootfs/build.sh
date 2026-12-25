@@ -30,6 +30,8 @@ E
 "$CLANG" $F -L"$T" -lSystem -o "$Q/test/dyn" "$K/dyn.c"
 # Signed the way iOS 6 programs are, so that the kernel's signature code runs too.
 for f in "$Q/usr/lib/dyld" "$Q/test/dyn"; do codesign -f -s - --digest-algorithm=sha1 "$f" && codesign -dv "$f" 2>&1 | grep -E 'CodeDirectory|Signature'; done
+printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>starplus.test</key>\n\t<true/>\n</dict>\n</plist>\n' > "$T/ent.plist"
+codesign -f -s - --digest-algorithm=sha1 --entitlements "$T/ent.plist" "$Q/test/launch"
 for f in "$Q/test/basic" "$Q/usr/lib/dyld" "$Q/test/dyn"; do file "$f"; otool -l "$f" | grep -E 'cmd LC|entryoff|  pc|r15'; done
 cp "$R/sbin/launchd" "$Q/sbin/launchd"
 echo "Hello from the test volume" > "$Q/etc/motd"

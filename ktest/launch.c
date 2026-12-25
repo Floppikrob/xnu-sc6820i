@@ -234,12 +234,24 @@ static void screen(void)
     for (x = 0; x < 3; x++) r = io_call(conn, 1, &id, 1, 0, 0, 0, 0, c, 0);
     y = io_call(conn, 1, &id, 1, 0, 0, 0, 0, c, 0); check_r("surface released", (int)r, r == 0 && y != 0);
 }
+/* What a program is entitled to: this one is signed with a list of its own, process 1 has none. */
+static void entitled(void)
+{
+    static char text[4096]; u32 service, conn, pid = (u32)S0(20), one = 1, r, i, found = 0;
+    service = io_service("<dict><key>IOProviderClass</key><string>AppleMobileFileIntegrity</string></dict>");
+    conn = service ? io_open(service, 0) : 0; check_r("entitlement service", (int)service, service && conn);
+    r = io_call(conn, 0, &pid, 1, 0, 0, 0, 0, text, sizeof text);
+    for (i = 0; i + 16 < sizeof text; i++) if (same((u8 *)text + i, (const u8 *)"starplus.test", 13)) found = 1;
+    check_r("own entitlements", (int)r, r == 0 && found);
+    memset(text, 0, sizeof text); r = io_call(conn, 0, &one, 1, 0, 0, 0, 0, text, sizeof text); check_r("no entitlements", (int)r, r == 0 && !text[0]);
+    pid = 9999; r = io_call(conn, 0, &pid, 1, 0, 0, 0, 0, text, sizeof text); check_r("no such process", (int)r, r != 0);
+}
 __attribute__((used)) void start_c(void)
 {
     int kq, r, id[2] = { 0, 0 };
     puts_("launchd checks\n");
     kq = S0(362); check_r("kqueue", kq, kq >= 0);
-    ports(kq); children(kq); sessions(); sockets(kq); memory(); sandbox(); guarded(); syslog_text(); screen();
+    ports(kq); children(kq); sessions(); sockets(kq); memory(); sandbox(); guarded(); syslog_text(); screen(); entitled();
     r = S1(50, "root"); check_r("setlogin", r, r == 0 || r == -1); (void)id;
     puts_(bad ? "SOME LAUNCHD CHECKS FAILED\n" : "ALL LAUNCHD CHECKS PASSED\n");
     exit_(bad);
