@@ -4136,7 +4136,7 @@
      int uu_rval[2];
 --- base4/bsd/uxkern/ux_exception.c
 +++ work/bsd/uxkern/ux_exception.c
-@@ -333,6 +333,30 @@
+@@ -333,6 +333,36 @@
  			ut->uu_exception = exception;
  			//ut->uu_code = code[0]; // filled in by threadsignal
  			ut->uu_subcode = code[1];			
@@ -4153,6 +4153,12 @@
 +
 +					/* the chain of callers, read from the failed program: this runs in the handler's own thread */
 +					extern kern_return_t vm_map_read_user(vm_map_t, vm_map_address_t, void *, vm_size_t);
++					uint32_t near[8];
++					/* a jump into nothing: what is at the last address called, and just before the end? */
++					if (r[0] > 0x1000 && vm_map_read_user(get_task_map(p->task), r[0] & ~3, near, sizeof(near)) == KERN_SUCCESS)
++						SC6820i_log("  at r0: %x %x %x %x %x %x %x %x", near[0], near[1], near[2], near[3], near[4], near[5], near[6], near[7]);
++					if (vm_map_read_user(get_task_map(p->task), (r[15] & ~3) - sizeof(near), near, sizeof(near)) == KERN_SUCCESS)
++						SC6820i_log("  before pc: %x %x %x %x %x %x %x %x", near[0], near[1], near[2], near[3], near[4], near[5], near[6], near[7]);
 +					for (k = 0; k < 24 && fp && !(fp & 3); k++) {
 +						if (vm_map_read_user(get_task_map(p->task), fp, frame, sizeof(frame)) != KERN_SUCCESS)
 +							break;
@@ -6770,6 +6776,42 @@
 +}
 +
 +#endif
+--- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iIdentity.cpp
++++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iIdentity.cpp
+@@ -0,0 +1,33 @@
++/*
++ * iOS looks for the factory data of the device (serial number, colour, region) in a
++ * service of this name, and every program that asks waits five seconds for it
++ * when it is not there. This phone has no such data: the service exists and the
++ * table in it is valid and empty, so the answer "nothing known" comes at once.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++
++class AppleDiagnosticDataAccessReadOnly : public IOService {
++    OSDeclareDefaultStructors(AppleDiagnosticDataAccessReadOnly);
++ public:
++    virtual bool start(IOService *provider);
++};
++
++#define super IOService
++OSDefineMetaClassAndStructors(AppleDiagnosticDataAccessReadOnly, IOService);
++
++bool AppleDiagnosticDataAccessReadOnly::start(IOService *provider)
++{
++    /* the mark, bytes used, bytes there, version, byte order, number of entries */
++    static const uint32_t table[6] = { 0x53436667, sizeof(table), sizeof(table), 0x00020001, 0, 0 };
++
++    if (!super::start(provider))
++        return false;
++    setProperty("AppleDiagnosticDataSysCfg", (void *) table, sizeof(table));
++    registerService();
++    return true;
++}
++
++#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iKeyStore.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iKeyStore.cpp
 @@ -0,0 +1,206 @@
@@ -7217,7 +7259,7 @@
          * messages the kernel after the in-kernel linker has been
 --- base4/iokit/KernelConfigTables.cpp
 +++ work/iokit/KernelConfigTables.cpp
-@@ -47,6 +47,85 @@
+@@ -47,6 +47,91 @@
  "     'IOProviderClass' = IOPlatformExpertDevice;"
  "     'IOProbeScore'    = 1000:32;"
  "   },"
@@ -7238,6 +7280,12 @@
 +"     'IOProviderClass' = IOResources;"
 +"     'IOResourceMatch' = IOKit;"
 +"     'IOMatchCategory' = SC6820iBattery;"
++"   },"
++"   {"
++"     'IOClass'         = AppleDiagnosticDataAccessReadOnly;"
++"     'IOProviderClass' = IOResources;"
++"     'IOResourceMatch' = IOKit;"
++"     'IOMatchCategory' = AppleDiagnosticDataAccessReadOnly;"
 +"   },"
 +"   {"
 +"     'IOClass'         = SC6820iAudio;"
@@ -7343,7 +7391,7 @@
  //
 --- base4/iokit/conf/files.arm
 +++ work/iokit/conf/files.arm
-@@ -16,6 +16,13 @@
+@@ -16,6 +16,14 @@
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMNMI.cpp        optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMCHRPNVRAM.cpp  optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp         optional iokitcpp
@@ -7354,6 +7402,7 @@
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBattery.cpp    optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp      optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iNetworkStack.cpp optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iIdentity.cpp   optional iokitcpp
  
  # libIOKit
  iokit/Kernel/IOSyncer.cpp                             optional iokitcpp
