@@ -3416,16 +3416,20 @@
 +#endif
 --- base4/bsd/dev/sc6820i_wifi.c
 +++ work/bsd/dev/sc6820i_wifi.c
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,539 @@
 +/*
 + * The wireless chip of the Samsung GT-S7262, a BCM4330 on the second SDIO port. This much so far: power, clock,
-+ * the first commands, and the number the chip gives for itself. Every step goes to the log.
++ * the first commands, the chip's number, its program, and the first questions to that. Every step goes to the log.
 + */
 +#ifdef BOARD_CONFIG_SC6820I
 +
 +#include <sys/param.h>
 +#include <sys/systm.h>
++#include <sys/vnode.h>
++#include <sys/fcntl.h>
++#include <sys/kauth.h>
 +#include <libkern/libkern.h>
++#include <kern/kalloc.h>
 +#include <machine/machine_routines.h>
 +
 +extern void SC6820i_log(const char *fmt, ...);
@@ -3456,6 +3460,7 @@
 +#define P_ARG           0x08
 +#define P_CMD           0x0C
 +#define P_ANSWER        0x10
++#define P_DATA          0x20
 +#define P_STATE         0x24
 +#define P_HOST          0x28
 +#define P_CLOCK         0x2C
@@ -3553,6 +3558,286 @@
 +        IOSleep(1);
 +    }
 +    return v;
++}
++
++/*
++ * Data (CMD53): n pieces of size bytes, both ways, one word after the other. Pieces of 64 bytes and more than one
++ * go in block mode; size must be a multiple of 4.
++ */
++static int move(uint32_t f, uint32_t at, uint32_t *data, uint32_t size, uint32_t n, int write)
++{
++    uint32_t arg = (uint32_t) write << 31 | f << 28 | 1u << 26 | at << 9 | (n > 1 ? 1u << 27 | n : size & 511);
++    uint32_t mode = (write ? 0 : 1u << 4) | (n > 1 ? 1u << 5 | 1u << 1 : 0), i, s, start, a;
++
++    if (!until(P_STATE, 3, 0, 100000))
++        return 0;
++    REG(port + P_INT) = ~0u;
++    REG(port + P_BLOCK) = size | n << 16;
++    REG(port + P_ARG) = arg;
++    REG(port + P_CMD) = mode | (SHORT_CHECKED | 0x20) << 16 | 53u << 24;
++    start = (uint32_t) SC6820i_get_timebase();
++    while (!((s = REG(port + P_INT)) & 0xFFFF8001u))
++        if ((uint32_t) SC6820i_get_timebase() - start > 200000)
++            goto failed;
++    if (s & 0xFFFF8000u)
++        goto failed;
++    a = REG(port + P_ANSWER);
++    REG(port + P_INT) = 1;
++    if (a & 0xCB00)
++        goto failed;
++    for (; n; n--) {
++        while (!(REG(port + P_STATE) & (write ? 1u << 10 : 1u << 11)))
++            if ((REG(port + P_INT) & 0xFFFF8000u) || (uint32_t) SC6820i_get_timebase() - start > 1000000)
++                goto failed;
++        for (i = 0; i < size; i += 4)
++            if (write)
++                REG(port + P_DATA) = *data++;
++            else
++                *data++ = REG(port + P_DATA);
++    }
++    while (!((s = REG(port + P_INT)) & 0xFFFF8002u))
++        if ((uint32_t) SC6820i_get_timebase() - start > 1000000)
++            goto failed;
++    if (s & 0xFFFF8000u)
++        goto failed;
++    REG(port + P_INT) = ~0u;
++    return 1;
++failed:
++    SC6820i_log("wifi: moving data failed: function %x at %x, state %x %x", f, at, REG(port + P_INT), REG(port + P_STATE));
++    change(port + P_CLOCK, 0, 0x06000000u);
++    (void) until(P_CLOCK, 0x06000000u, 0, 100000);
++    return 0;
++}
++
++/* The chip's own addresses, through a window of 32 KB. */
++static uint32_t window = ~0u;
++static int look_at(uint32_t at)
++{
++    if ((at & ~0x7FFFu) == window)
++        return 1;
++    window = ~0u;
++    if (!byte_put(1, 0x1000A, at >> 8 & 0x80) || !byte_put(1, 0x1000B, at >> 16) || !byte_put(1, 0x1000C, at >> 24))
++        return 0;
++    window = at & ~0x7FFFu;
++    return 1;
++}
++
++static uint32_t chip_get(uint32_t at)
++{
++    uint32_t v = ~0u;
++
++    return look_at(at) && move(1, (at & 0x7FFF) | 0x8000, &v, 4, 1, 0) ? v : ~0u;
++}
++
++static int chip_put(uint32_t at, uint32_t v)
++{
++    return look_at(at) && move(1, (at & 0x7FFF) | 0x8000, &v, 4, 1, 1);
++}
++
++static int chip_memory(uint32_t at, uint32_t *data, uint32_t bytes, int write)
++{
++    uint32_t n;
++
++    for (; bytes; bytes -= n, at += n, data += n / 4) {
++        n = 0x8000 - (at & 0x7FFF);
++        if (n > bytes)
++            n = bytes;
++        if (n >= 128)
++            n = n > 0x4000 ? 0x4000 : n & ~63u;
++        else if (n > 64)
++            n = 64;
++        if (!look_at(at) || !move(1, (at & 0x7FFF) | 0x8000, data, n >= 128 ? 64 : n, n >= 128 ? n / 64 : 1, write))
++            return 0;
++    }
++    return 1;
++}
++
++/* The parts of the chip and the switches of each, 0x100000 further on. */
++#define PART_SDIO       0x18002000
++#define PART_ARM        0x18003000
++#define PART_MEMORY     0x18004000
++#define PART_RADIO      0x18001000
++#define SWITCHES        0x100000
++#define MEMORY_BYTES    0x48000
++
++static void part_stop(uint32_t part, uint32_t flags)
++{
++    if (!(chip_get(part + SWITCHES + 0x800) & 1)) {
++        (void) chip_put(part + SWITCHES + 0x408, flags | 3);
++        (void) chip_get(part + SWITCHES + 0x408);
++        (void) chip_put(part + SWITCHES + 0x800, 1);
++        IOSleep(1);
++    }
++    (void) chip_put(part + SWITCHES + 0x408, flags | 3);
++    (void) chip_get(part + SWITCHES + 0x408);
++}
++
++static void part_start(uint32_t part, uint32_t flags, uint32_t after)
++{
++    part_stop(part, flags);
++    (void) chip_put(part + SWITCHES + 0x800, 0);
++    IOSleep(1);
++    (void) chip_put(part + SWITCHES + 0x408, after | 1);
++    (void) chip_get(part + SWITCHES + 0x408);
++}
++
++/* A file from the iOS volume; *size gives the room and becomes the length. */
++static int file_get(const char *path, void *to, uint32_t *size)
++{
++    vfs_context_t ctx = vfs_context_kernel();
++    struct vnode *vp = NULL;
++    int error, left = 0;
++
++    if ((error = vnode_open(path, FREAD, 0, 0, &vp, ctx)))
++        return error;
++    error = vn_rdwr(UIO_READ, vp, (caddr_t) to, (int) *size, 0, UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), &left, vfs_context_proc(ctx));
++    (void) vnode_close(vp, FREAD, ctx);
++    *size -= (uint32_t) left;
++    return error;
++}
++
++/* One question to the firmware, by name; the answer goes to out. */
++static uint32_t frame[128], asked;
++static int question(const char *name, uint8_t *out, uint32_t max)
++{
++    uint32_t len = (uint32_t) strlen(name) + 1, body = max > len ? max : len, all, i, tries;
++    uint8_t *f = (uint8_t *) frame;
++
++    body = (body + 3) & ~3u;
++    all = 12 + 16 + body;
++    if (all > 508)
++        return -1;
++    bzero(frame, sizeof(frame));
++    frame[0] = all | ~all << 16;
++    f[4] = (uint8_t) asked;                             /* running number; channel 0: questions */
++    f[7] = 12;
++    frame[3] = 262;                                     /* a named value, please */
++    frame[4] = body;
++    frame[5] = ++asked << 16;
++    bcopy(name, f + 28, len);
++    if (!look_at(PART_SDIO) || !move(2, 0xA000, frame, all, 1, 1))
++        return -2;
++    for (tries = 0; tries < 200; tries++) {
++        uint32_t n, off;
++
++        IOSleep(5);
++        if (!(byte_get(0, 5) & 4))                      /* nothing to fetch */
++            continue;
++        (void) chip_put(PART_SDIO + 0x20, chip_get(PART_SDIO + 0x20) & 0x200000F0);
++        for (;;) {
++            bzero(frame, sizeof(frame));
++            if (!move(2, 0xA000, frame, 64, 1, 0))
++                return -3;
++            n = frame[0] & 0xFFFF;
++            if (!n || (n ^ (frame[0] >> 16)) != 0xFFFF)
++                break;
++            for (i = 64; i < n; i += 64)                /* the rest of the frame, as far as there is room */
++                if (!move(2, 0xA000, i + 64 <= sizeof(frame) ? frame + i / 4 : frame + sizeof(frame) / 4 - 16, 64, 1, 0))
++                    return -3;
++            off = f[7];
++            SC6820i_log("wifi: a frame of %d bytes, channel %d", n, f[5] & 15);
++            if ((f[5] & 15) || off + 16 > sizeof(frame) || *(uint32_t *) (f + (off & ~3u) + 8) >> 16 != asked)
++                continue;
++            if ((*(uint32_t *) (f + (off & ~3u) + 8)) & 1)
++                return -4;
++            bcopy(f + off + 16, out, max < sizeof(frame) - off - 16 ? max : sizeof(frame) - off - 16);
++            return 0;
++        }
++    }
++    return -5;
++}
++
++/* Gives the chip its program and its settings and starts it. */
++static void program(void)
++{
++    static const char dir[] = "/usr/local/share/firmware/";
++    uint32_t room = MEMORY_BYTES, size = room, set = 4096, i, n, bad, v;
++    uint8_t *mem = (uint8_t *) kalloc(room), *text = (uint8_t *) kalloc(4096), *back = (uint8_t *) kalloc(0x4000), mac[8];
++    static char ver[256], path[96];
++    int e;
++
++    if (!mem || !text || !back)
++        goto out;
++    bzero(mem, room);
++    snprintf(path, sizeof(path), "%sbcm4330.bin", dir);
++    if ((e = file_get(path, mem, &size))) {
++        SC6820i_log("wifi: %s cannot be read: %d", path, e);
++        goto out;
++    }
++    snprintf(path, sizeof(path), "%sbcm4330.txt", dir);
++    if ((e = file_get(path, text, &set))) {
++        SC6820i_log("wifi: %s cannot be read: %d", path, e);
++        goto out;
++    }
++    /* The settings go to the end of the memory: name=value, each closed by a zero, without remarks. */
++    for (i = n = 0; i < set; ) {
++        int line = text[i] != '#' && text[i] != '\n' && text[i] != '\r';
++
++        for (; i < set && text[i] != '\n'; i++)
++            if (line && text[i] != '\r')
++                text[n++] = text[i];
++        if (line)
++            text[n++] = 0;
++        i++;
++    }
++    text[n++] = 0;
++    while (n & 3)
++        text[n++] = 0;
++    if (size + n + 4 > room)
++        goto out;
++    bcopy(text, mem + room - 4 - n, n);
++    *(uint32_t *) (mem + room - 4) = (n / 4 & 0xFFFF) | ~(n / 4) << 16;
++
++    part_stop(PART_ARM, 0);
++    part_start(PART_RADIO, 0xC, 4);                     /* off and on again, with the rest of it kept quiet */
++    part_start(PART_MEMORY, 0, 0);
++    v = (uint32_t) SC6820i_get_timebase();
++    if (!chip_memory(0, (uint32_t *) mem, (size + 63) & ~63u, 1) || !chip_memory((room - 4 - n) & ~63u, (uint32_t *) (mem + ((room - 4 - n) & ~63u)), room - ((room - 4 - n) & ~63u), 1))
++        goto out;
++    v = (uint32_t) SC6820i_get_timebase() - v;
++    for (i = bad = 0; i < size; i += 0x4000) {
++        n = size - i < 0x4000 ? (size - i + 63) & ~63u : 0x4000;
++        if (!chip_memory(i, (uint32_t *) back, n, 0))
++            goto out;
++        bad += bcmp(back, mem + i, n) != 0;
++    }
++    SC6820i_log("wifi: program of %d bytes in %d us, %d pieces wrong", size, v, bad);
++    if (bad)
++        goto out;
++    (void) chip_put(PART_SDIO + 0x20, ~0u);
++    part_start(PART_ARM, 0, 0);
++    (void) byte_put(1, 0x1000E, 0x10);                  /* asks for the fast clock: only the running program gives it */
++    for (i = 0; i < 200 && !((v = (uint32_t) byte_get(1, 0x1000E)) & 0x80); i++)
++        IOSleep(10);
++    SC6820i_log("wifi: the program %s after %d ms, clock %x", i < 200 ? "runs" : "does not run", i * 10, v);
++    if (i == 200)
++        goto out;
++    (void) byte_put(1, 0x1000E, v | 2);                 /* and keeps it */
++    (void) chip_put(PART_SDIO + 0x48, 4 << 16);         /* the version of the way of speaking */
++    (void) byte_put(0, 0x210, 0);                       /* function 2, for frames: pieces of 512 */
++    (void) byte_put(0, 0x211, 2);
++    (void) byte_put(0, 2, 6);
++    v = (uint32_t) byte_wait(0, 3, 4);
++    (void) chip_put(PART_SDIO + 0x24, 0x200000F0);
++    (void) byte_put(1, 0x10008, 8);
++    (void) byte_put(0, 4, 7);
++    SC6820i_log("wifi: functions %x, state %x", v, chip_get(PART_SDIO + 0x20));
++    IOSleep(50);
++    e = question("ver", (uint8_t *) ver, sizeof(ver) - 1);
++    for (i = 0; ver[i]; i++)
++        if (ver[i] < ' ')
++            ver[i] = ' ';
++    SC6820i_log("wifi: version, %d: %s", e, ver);
++    bzero(mac, sizeof(mac));
++    e = question("cur_etheraddr", mac, 6);
++    SC6820i_log("wifi: address, %d: made by %x:%x:%x", e, mac[0], mac[1], mac[2]);
++out:
++    if (mem)
++        kfree(mem, room);
++    if (text)
++        kfree(text, 4096);
++    if (back)
++        kfree(back, 0x4000);
 +}
 +
 +static void power(int on)
@@ -3655,6 +3940,16 @@
 +    for (i = 0; i < 4; i++)
 +        id[i] = byte_get(1, i);
 +    SC6820i_log("wifi: chip number %x %x %x %x: BCM%x revision %x", id[0], id[1], id[2], id[3], (id[1] & 0xFF) << 8 | (id[0] & 0xFF), id[2] & 0xF);
++    if (id[0] != 0x30 || id[1] != 0x43)
++        goto off;
++    /* Four lines and 13 MHz from here on. */
++    (void) byte_put(0, 7, 2);
++    REG(port + P_HOST) |= 2;
++    (void) clock_set(1);
++    (void) byte_put(0, 0x110, 64);
++    (void) byte_put(0, 0x111, 0);
++    SC6820i_log("wifi: with four lines: number %x, memory part %x", chip_get(0x18000000), chip_get(PART_MEMORY));
++    program();
 +off:
 +    power(0);                                           /* until there is more to do with it */
 +    change(ahb, PORT_CLOCK, 0);
@@ -7735,6 +8030,15 @@
  END(arm_dcache_inv_all)
  
  /* * LINTSTUB: void arm_dcache_wbinv_all(void); */
+@@ -389,7 +301,7 @@
+ 	mrc	p15, 1, r0, c0, c0, 1	@ read CLIDR
+ 	ands	r3, r0, #0x07000000
+ 	beq	.Ldone_wbinv
+-	lsr	r3, r3, #23		@ left align loc (low 4 bits)
++	mov	r3, #0			@ begin with the first level: r3 is the level from here on
+ 
+ 	mov	r1, #0
+ .Lstart_wbinv:
 @@ -425,8 +337,7 @@
  1:	mcr	p15, 0, r3, c7, c14, 2	@ writeback and invalidate line
  	cmp	r3, #15			@ are we done with this level (way/set == 0) 
