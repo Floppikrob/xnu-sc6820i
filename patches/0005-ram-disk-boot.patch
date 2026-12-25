@@ -216,7 +216,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,704 @@
+@@ -0,0 +1,717 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. Only ios0 can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -882,6 +882,19 @@
 +                   emmc.last_status, emmc_rd(SDHCI_STATE));
 +            return;
 +        }
++        {
++            uint32_t slow, fast, lines;
++
++            slow = (uint32_t) emmc_us();
++            (void) emmc_read(0, EMMC_MAX_BLOCKS, bounce);
++            slow = (uint32_t) emmc_us() - slow;
++            emmc_fast(bounce);
++            lines = emmc.lines;
++            fast = (uint32_t) emmc_us();
++            (void) emmc_read(0, EMMC_MAX_BLOCKS, bounce);
++            fast = (uint32_t) emmc_us() - fast;
++            printf("emmc0: %u lines at %u MHz, 64 KB in %u us, before %u us\n", lines, emmc.mhz, fast, slow);
++        }
 +    }
 +    disk_bmajor = bdevsw_add(-1, &disk_bdevsw);
 +    if (disk_bmajor < 0 || (disk_cmajor = cdevsw_add_with_bdev(-1, &disk_cdevsw, disk_bmajor)) < 0) {
@@ -923,7 +936,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_emmc_core.h
 +++ work/bsd/dev/sc6820i_emmc_core.h
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,381 @@
 +/*
 + * eMMC on an SDHCI controller: polled, 1 bit wide.
 + *
@@ -970,7 +983,7 @@
 +#define EMMC_MAX_BLOCKS 128
 +
 +static struct {
-+    uint32_t ready, sectors, sector_addressed, last_status, last_cmd, writing;
++    uint32_t ready, sectors, sector_addressed, last_status, last_cmd, writing, switching, lines, mhz;
 +    uint32_t csd[4];
 +} emmc;
 +
@@ -1023,7 +1036,7 @@
 +
 +static int emmc_cmd(uint32_t index, uint32_t arg, uint32_t flags, uint32_t mode)
 +{
-+    if (index > 31 || !((EMMC_ALLOWED | (emmc.writing ? EMMC_WRITES : 0)) & (1u << index)))
++    if (index > 31 || !((EMMC_ALLOWED | (emmc.writing ? EMMC_WRITES : 0) | (emmc.switching ? 1u << 6 : 0)) & (1u << index)))
 +        return -1;
 +    emmc.last_cmd = index;
 +    if (emmc_wait(SDHCI_STATE, (flags & F_DATA) || (flags & 3) == 3 ? 3 : 1, 0, 100000)) {
@@ -1069,6 +1082,8 @@
 +    return 0;
 +}
 +
++static int emmc_clock(uint32_t n);
++
 +static int emmc_read(uint32_t sector, uint32_t blocks, uint32_t *to)
 +{
 +    int try;
@@ -1083,6 +1098,10 @@
 +        emmc_reset_lines();
 +        (void) emmc_cmd(12, 0, R_1B, 0);                /* out of the data state, if it is there */
 +        emmc_reset_lines();
++        if (try && emmc.mhz > 24) {                     /* twice in a row: slower from now on */
++            (void) emmc_clock(8);
++            emmc.mhz = 24;
++        }
 +    }
 +    return -1;
 +}
@@ -1222,7 +1241,82 @@
 +    if (!emmc.sectors)
 +        return 10;
 +    emmc.ready = 1;
++    emmc.lines = 1;
++    emmc.mhz = 24;
 +    return 0;
++}
++
++#define EXT_BUS_WIDTH   183
++#define EXT_HS_TIMING   185
++
++/*
++ * CMD6 changes one byte of the card's settings. Only the two that say how the wires are used may
++ * be changed: the card forgets both at every reset. Everything else there can be permanent.
++ */
++static int emmc_switch(uint32_t byte, uint32_t value)
++{
++    int r;
++
++    if (!emmc.ready || !((byte == EXT_BUS_WIDTH && (value == 0 || value == 2)) || (byte == EXT_HS_TIMING && value <= 1)))
++        return -1;
++    emmc.switching = 1;
++    r = emmc_cmd(6, 3u << 24 | byte << 16 | value << 8, R_1B, 0);
++    emmc.switching = 0;
++    return r ? r : emmc_settled();
++}
++
++/* The first 64 KB of the disk and the card's settings as one number; 0 when they cannot be read. */
++static uint32_t emmc_sample(uint32_t *buffer)
++{
++    uint32_t h = 2166136261u, i, round;
++
++    if (emmc_read_cmd(8, 0, 1, buffer)) {
++        emmc_reset_lines();
++        return 0;
++    }
++    for (i = 0; i < 128; i++)
++        if (i != EXT_BUS_WIDTH / 4 && i != EXT_HS_TIMING / 4)
++            h = (h ^ buffer[i]) * 16777619u;
++    for (round = 0; round < 4; round++) {
++        if (emmc_read_cmd(18, 0, EMMC_MAX_BLOCKS, buffer)) {
++            emmc_reset_lines();
++            (void) emmc_cmd(12, 0, R_1B, 0);
++            emmc_reset_lines();
++            return 0;
++        }
++        for (i = 0; i < EMMC_MAX_BLOCKS * 128; i++)
++            h = (h ^ buffer[i]) * 16777619u;
++    }
++    return h ? h : 1;
++}
++
++/* From 1 line at 24 MHz to 8 lines at 48 MHz. Each step stays only if the same data comes back. */
++static void emmc_fast(uint32_t *buffer)
++{
++    uint32_t type, want;
++
++    if (!emmc.ready || !(want = emmc_sample(buffer)) || emmc_read_cmd(8, 0, 1, buffer))
++        return;
++    type = buffer[49] & 0xFF;                           /* byte 196: what the card can do */
++    if (emmc_switch(EXT_BUS_WIDTH, 2))
++        return;
++    emmc_wr(SDHCI_HOST, emmc_rd(SDHCI_HOST) | 0x20);
++    if (emmc_sample(buffer) != want) {
++        (void) emmc_switch(EXT_BUS_WIDTH, 0);
++        emmc_wr(SDHCI_HOST, emmc_rd(SDHCI_HOST) & ~0x20u);
++        return;
++    }
++    emmc.lines = 8;
++    if (!(type & 2) || emmc_switch(EXT_HS_TIMING, 1))   /* 52 MHz */
++        return;
++    emmc_wr(SDHCI_HOST, emmc_rd(SDHCI_HOST) | 4);
++    if (!emmc_clock(4) && emmc_sample(buffer) == want) {
++        emmc.mhz = 48;
++        return;
++    }
++    (void) emmc_clock(8);
++    emmc_wr(SDHCI_HOST, emmc_rd(SDHCI_HOST) & ~4u);
++    (void) emmc_switch(EXT_HS_TIMING, 0);
 +}
 --- base4/bsd/dev/sc6820i_ext4.h
 +++ work/bsd/dev/sc6820i_ext4.h
@@ -1417,7 +1511,7 @@
 +}
 --- base4/bsd/dev/sc6820i_fb.c
 +++ work/bsd/dev/sc6820i_fb.c
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,308 @@
 +/*
 + * /dev/fb0: the screen of the GT-S7262 for one program at a time.
 + *
@@ -1617,7 +1711,7 @@
 +
 +/*
 + * The screen for the iOS display driver: a picture of 320x480, as on an
-+ * iPhone 3GS, shown half as large again (480x720) between two dark bars.
++ * iPhone 3GS, on the whole panel: 2 pixels become 3 and 3 lines become 5.
 + */
 +static const uint32_t *ios_canvas;
 +static uint32_t ios_shown;
@@ -1668,17 +1762,18 @@
 +    lck_mtx_lock(fb_lock);
 +    fb_wait();                              /* until the panel has let go of the frame drawn on now */
 +    ios_canvas = canvas;
-+    to = frame[hidden] + (FB_HEIGHT - IOS_HEIGHT * 3 / 2) / 2 * FB_WIDTH;
-+    for (y = 0; y < IOS_HEIGHT; y += 2, canvas += 2 * IOS_WIDTH, to += 3 * FB_WIDTH) {
++    to = frame[hidden];
++    for (y = 0; y < IOS_HEIGHT; y += 3, canvas += 3 * IOS_WIDTH, to += 5 * FB_WIDTH) {
 +        widen(to, canvas, NULL);
 +        widen(to + FB_WIDTH, canvas, canvas + IOS_WIDTH);
 +        widen(to + 2 * FB_WIDTH, canvas + IOS_WIDTH, NULL);
++        widen(to + 3 * FB_WIDTH, canvas + IOS_WIDTH, canvas + 2 * IOS_WIDTH);
++        widen(to + 4 * FB_WIDTH, canvas + 2 * IOS_WIDTH, NULL);
 +    }
 +    __asm__ volatile("dsb");
 +    SC6820i_display(FB_FRAME(hidden));
 +    hidden ^= 1;
-+    if (!ios_shown++ && (fb_wait(), 1))
-+        fb_clear(hidden);               /* the bars above and below in the other frame */
++    ios_shown++;
 +    lck_mtx_unlock(fb_lock);
 +}
 +
@@ -1727,7 +1822,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,475 @@
 +/*
 + * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
 + * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
@@ -1774,9 +1869,7 @@
 +extern void IOSleep(unsigned int ms);
 +void SC6820i_touch_init(void);
 +
-+/* iOS: the input services in SC6820iHID.cpp. Its picture fills 480x720 in the middle of the panel. */
-+#define IOS_TOP         40
-+#define IOS_LINES       720
++/* iOS: the input services in SC6820iHID.cpp. Its picture fills the whole panel. */
 +struct hid_finger { int down, changed; uint32_t x, y; };        /* x and y: 0 to 1 in 1/65536 */
 +extern int SC6820i_power_key(int start);
 +int SC6820i_in_use(void);
@@ -1938,12 +2031,11 @@
 +    }
 +    for (i = 0; i < ZT_FINGERS; i++) {
 +        const struct zt_finger *a = &told.finger[i], *b = &is->finger[i], *p = b->down ? b : a;
-+        int y = p->y < IOS_TOP ? 0 : p->y >= IOS_TOP + IOS_LINES ? IOS_LINES - 1 : p->y - IOS_TOP;
 +
 +        f[i].down = b->down != 0;
 +        f[i].changed = !a->down != !b->down;
 +        f[i].x = ((uint32_t) p->x << 16) / WIDTH;
-+        f[i].y = ((uint32_t) y << 16) / IOS_LINES;
++        f[i].y = ((uint32_t) p->y << 16) / HEIGHT;
 +        changed |= f[i].changed;
 +        moved |= b->down && (a->x != b->x || a->y != b->y);
 +    }

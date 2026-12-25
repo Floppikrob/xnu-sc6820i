@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-static uint32_t r[64]; static uint64_t now; static int state, fail_at = -1, reads, written, cmds[64], tries;
+static uint32_t r[64]; static uint64_t now; static int state, fail_at = -1, reads, written, cmds[64], tries, width = 1, timing, narrow, slowonly, type = 7;
 static uint32_t dat[128 * 256], dn, dp, wbuf[128 * 256], wn, wp, wat, wfail, busy; static int wdone;
 static int emmc_may_write(uint32_t s, uint32_t n) { return s >= 9000 && s < 9500 && n <= 9500 - s; } enum { IDLE, READY, IDENT, STBY, TRAN };
 static uint32_t pat(uint32_t s, uint32_t i) { return s * 2654435761u ^ i * 40503u; }
@@ -24,6 +24,9 @@ static void command(uint32_t v) {
     case 7: if (state != STBY) goto bad; state = TRAN; r[12] |= 2; break;
     case 12: r[12] |= 2; break;
     case 13: if (busy) { busy--; r[4] = 0xE00; } break;
+    case 6: if (state != TRAN || a >> 24 != 3) goto bad;
+        if ((a >> 16 & 255) == 183) width = (a >> 8 & 255) == 2 ? 8 : 1; else if ((a >> 16 & 255) == 185) timing = a >> 8 & 255; else goto bad;
+        r[12] |= 2; busy = 2; break;
     case 24: case 25:
         if (state != TRAN || (r[1] & 0xFFF) != 0x200 || busy) goto bad;
         if (c == 25 && (v & 0xFFFF) != 0x26) goto bad;
@@ -37,7 +40,8 @@ static void command(uint32_t v) {
         if (++reads == fail_at) { r[12] = 0x00208000u; return; }
         dn = n * 128; dp = 0;
         for (i = 0; i < dn; i++) dat[i] = pat(a + i / 128, i % 128);
-        if (c == 8) { memset(dat, 0, 512); dat[53] = 7634944; }
+        if (c == 8) { memset(dat, 0, 512); dat[53] = 7634944; dat[49] = type; dat[46] = timing << 8; }
+        if (width != (r[10] & 0x20 ? 8 : 1) || (width == 8 && narrow) || ((r[11] >> 8 & 0xFF) < 8 && (!timing || slowonly))) dat[7] ^= 0x100;
         r[12] |= 0x20; break;
     default: written = 1;
     }
@@ -72,6 +76,11 @@ int main(void) {
     wfail = 1; CHECK(emmc_write(9100, 4, b) == 0 && wat == 9100 && wp == 512 && wdone == 3);
     wfail = 3; CHECK(emmc_write(9100, 4, b) == -1 && wdone == 3); CHECK(emmc_read(5000, 2, b) == 0 && ok(5000, 2));
     CHECK(emmc_cmd(24, 9000, R_1, 0) == -1 && emmc_cmd(25, 9000, R_1, 0) == -1);
-    CHECK(!written); int wr[] = {6, 26, 27, 28, 35, 36, 38, 42}; for (int i = 0; i < 8; i++) CHECK(!cmds[wr[i]]);
+    CHECK(cmds[6] == 0 && emmc_switch(177, 1) == -1 && emmc_switch(183, 1) == -1 && emmc_switch(185, 2) == -1 && emmc_cmd(6, 3u << 24, R_1B, 0) == -1 && cmds[6] == 0);
+    narrow = 1; emmc_fast(b); CHECK(emmc.lines == 1 && width == 1 && emmc.mhz == 24 && emmc_read(5000, 2, b) == 0 && ok(5000, 2));
+    narrow = 0; slowonly = 1; emmc_fast(b); CHECK(emmc.lines == 8 && width == 8 && emmc.mhz == 24 && !timing && emmc_read(5000, 2, b) == 0 && ok(5000, 2));
+    emmc_switch(183, 0); r[10] &= ~0x20u; emmc.lines = 1; slowonly = 0; emmc_fast(b);
+    CHECK(emmc.lines == 8 && emmc.mhz == 48 && timing == 1 && (r[11] >> 8 & 0xFF) == 4 && emmc_read(5000, 128, b) == 0 && ok(5000, 128));
+    CHECK(!written); int wr[] = {26, 27, 28, 35, 36, 38, 42}; for (int i = 0; i < 7; i++) CHECK(!cmds[wr[i]]);
     printf(bad ? "%d checks FAILED\n" : "all checks passed\n", bad); return bad != 0;
 }
