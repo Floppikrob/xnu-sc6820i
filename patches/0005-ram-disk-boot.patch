@@ -3379,7 +3379,7 @@
 +#endif
 --- base4/bsd/dev/sc6820i_wifi.c
 +++ work/bsd/dev/sc6820i_wifi.c
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,243 @@
 +/*
 + * The wireless chip of the Samsung GT-S7262, a BCM4330 on the second SDIO port. This much so far: power, clock,
 + * the first commands, and the number the chip gives for itself. Every step goes to the log.
@@ -3530,7 +3530,9 @@
 +
 +void SC6820i_wifi_look(void)
 +{
-+    static const uint16_t pins[][2] = { { 0x1FC, 0x300 }, { 0x200, 0x180 }, { 0x204, 0x180 }, { 0x208, 0x180 }, { 0x20C, 0x180 }, { 0x210, 0x180 } };
++    static const uint16_t pins[][2] = { { 0x1FC, 0x300 }, { 0x200, 0x180 }, { 0x204, 0x180 }, { 0x208, 0x180 }, { 0x20C, 0x180 }, { 0x210, 0x180 },
++        /* The trace pins carry the chip's switches as ordinary lines, but the boot loader leaves them as they were at power-on. */
++        { 0x2FC, 0x132 }, { 0x300, 0x130 }, { 0x304, 0x1B8 }, { 0x308, 0x131 }, { 0x30C, 0x132 }, { 0x310, 0x130 }, { 0x318, 0x131 } };
 +    uint32_t i, a = 0, ocr = 0, card;
 +    int id[4];
 +
@@ -3546,6 +3548,8 @@
 +                SC6820i_ana(LDO_VOLTAGE, 0, 0), REG(ahb), REG(greg + GEN1), REG(greg + PLL_SCR), REG(greg + GEN5), REG(pin + 0x1FC),
 +                REG(pin + 0x200), REG(pin + 0x204), REG(gpio + SHUTDOWN / 16 * 0x80), REG(gpio + SHUTDOWN / 16 * 0x80 + 4),
 +                REG(gpio + SHUTDOWN / 16 * 0x80 + 8));
++    SC6820i_log("wifi: switch pins %x %x %x %x %x %x %x %x", REG(pin + 0x2FC), REG(pin + 0x300), REG(pin + 0x304), REG(pin + 0x308),
++                REG(pin + 0x30C), REG(pin + 0x310), REG(pin + 0x314), REG(pin + 0x318));
 +    power(0);
 +    (void) SC6820i_ana(LDO_VOLTAGE, 0x0F, 0x09);        /* 1.8 V, the highest it can give */
 +    (void) SC6820i_ana(LDO_SWITCH, 0x08, 0x08);         /* on */
@@ -3580,7 +3584,9 @@
 +        goto off;
 +    }
 +    (void) ask(0, 0, 0, &a);
-+    if (!ask(5, 0, SHORT_PLAIN, &ocr)) {
++    for (i = 0; i < 10 && !ask(5, 0, SHORT_PLAIN, &ocr); i++)
++        IOSleep(20);
++    if (i == 10) {
 +        SC6820i_log("wifi: the chip does not answer: %x, state %x", ocr, REG(port + P_STATE));
 +        goto off;
 +    }
