@@ -2654,21 +2654,22 @@
  		ts->sp = (int)((vm_offset_t)(th_stack-C_32_STK_ALIGN));
  
  		ts->r[0] = (uint32_t)th_pthread;
-@@ -518,6 +522,25 @@
+@@ -518,6 +522,26 @@
  
  static uint32_t wq_init_constrained_limit = 1;
  
 +#ifdef BOARD_CONFIG_SC6820I
 +extern void SC6820i_log(const char *fmt, ...);
 +extern int SC6820i_simulated(void);
-+/* In the simulator only: how worker threads are counted and started. */
++/* How worker threads are counted and started: all in the simulator, two programs on the phone. */
 +static void
 +wq_say(const char *what, struct workqueue *wq, int a, int b)
 +{
 +	static int lines;
++	const char *name = wq->wq_proc->p_comm;
 +
-+	if (SC6820i_simulated() && lines++ < 150)
-+		SC6820i_log("WQ %s %d %d: requests %d idle %d threads %d constrained %d flags %x active %d %d %d scheduled %d %d", what, a, b,
++	if ((SC6820i_simulated() ? lines < 150 : lines < 600 && (!strcmp(name, "installd") || !strcmp(name, "lsd"))) && lines++ >= 0)
++		SC6820i_log("WQ %s %s %d %d: requests %d idle %d threads %d constrained %d flags %x active %d %d %d scheduled %d %d", name, what, a, b,
 +		    wq->wq_reqcount, wq->wq_thidlecount, wq->wq_nthreads, wq->wq_constrained_threads_scheduled, wq->wq_flags,
 +		    wq->wq_thactive_count[0][0], wq->wq_thactive_count[1][0], wq->wq_thactive_count[2][0],
 +		    wq->wq_thscheduled_count[0][0], wq->wq_thscheduled_count[1][0]);
@@ -2680,7 +2681,7 @@
  
  void
  workqueue_init_lock(proc_t p)
-@@ -561,6 +584,7 @@
+@@ -561,6 +585,7 @@
  			wq->wq_timer_interval = wq_max_timer_interval_usecs;
  	}
  	clock_interval_to_deadline(wq->wq_timer_interval, 1000, &deadline);
@@ -2688,7 +2689,7 @@
  
  	thread_call_enter_delayed(wq->wq_atimer_call, deadline);
  
-@@ -633,6 +657,7 @@
+@@ -633,6 +658,7 @@
          KERNEL_DEBUG(0xefffd108 | DBG_FUNC_START, wq, wq->wq_flags, wq->wq_nthreads, wq->wq_thidlecount, 0);
  
  	p = wq->wq_proc;
@@ -2696,7 +2697,7 @@
  
  	workqueue_lock_spin(p);
  
-@@ -1048,6 +1073,7 @@
+@@ -1048,6 +1074,7 @@
  	p = wq->wq_proc;
  	workqueue_unlock(p);
  
@@ -2704,7 +2705,7 @@
  	kret = thread_create_workq(wq->wq_task, (thread_continue_t)wq_unsuspend_continue, &th);
  
   	if (kret != KERN_SUCCESS)
-@@ -1059,7 +1085,7 @@
+@@ -1059,7 +1086,7 @@
  #if defined(__i386__) || defined(__x86_64__)
  	stackaddr = 0xB0000000;
  #elif defined(__arm__)
@@ -2713,7 +2714,7 @@
  #else
  #error Need to define a stack address hint for this architecture
  #endif
-@@ -1073,6 +1099,7 @@
+@@ -1073,6 +1100,7 @@
      			VM_INHERIT_DEFAULT);
  
  	if (kret != KERN_SUCCESS) {
@@ -2721,7 +2722,7 @@
  	        kret = mach_vm_allocate(wq->wq_map,
      					&stackaddr, tl->th_allocsize,
      					VM_MAKE_TAG(VM_MEMORY_STACK) | VM_FLAGS_ANYWHERE);
-@@ -1273,6 +1300,9 @@
+@@ -1273,6 +1301,9 @@
  			int priority	     = uap->prio;
  			int reqcount	     = uap->affinity;
  
@@ -2731,7 +2732,7 @@
  			if (priority & WORKQUEUE_OVERCOMMIT) {
  				priority &= ~WORKQUEUE_OVERCOMMIT;
  				overcommit = TRUE;
-@@ -1968,6 +1998,7 @@
+@@ -1968,6 +1999,7 @@
  	 */
  no_thread_to_run:
  	workqueue_unlock(p);
@@ -2739,7 +2740,7 @@
  
  	if (start_timer)
  		workqueue_interval_timer_start(wq);
-@@ -2281,7 +2312,21 @@
+@@ -2281,7 +2313,21 @@
       * Set up ARM registers and call.
       */
      {
