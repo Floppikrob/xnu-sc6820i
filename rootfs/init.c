@@ -322,6 +322,46 @@ static void run_line(char *s)
     }
     puts_("]\n");
 }
+/* Changes on a volume that is already in use: services that were left out at first, and the time zone. */
+#define SYS_unlink   10
+#define SYS_symlink  57
+#define SYS_readlink 58
+#define SYS_rename   128
+#define JOBS "/System/Library/LaunchDaemons"
+static void set_up(void)
+{
+    static const char *const job[] = { "mediaserverd", "assetsd", "calaccessd", "mediaremoted", "vibrationmanagerd" };
+    static const char zone[] = "/private/var/db/timezone/localtime", old[] = "/usr/share/zoneinfo/US/Pacific";
+    char from[96], to[96];
+    const char *s;
+    int i, n, k;
+
+    for (i = 0; i < (int)(sizeof job / sizeof job[0]); i++) {
+        const char *part[4] = { JOBS, ".apple/com.apple.", job[i], ".plist" }, *into[4] = { JOBS, "/com.apple.", job[i], ".plist" };
+
+        for (n = k = 0; k < 4; k++)
+            for (s = part[k]; *s; s++)
+                from[n++] = *s;
+        from[n] = 0;
+        for (n = k = 0; k < 4; k++)
+            for (s = into[k]; *s; s++)
+                to[n++] = *s;
+        to[n] = 0;
+        n = sys(SYS_rename, (u32)from, (u32)to, 0, 0, 0, 0);
+        if (n >= 0) {
+            puts_("now started: "); puts_(job[i]); puts_("\n");
+        }
+    }
+    n = sys(SYS_readlink, (u32)zone, (u32)to, sizeof to, 0, 0, 0);
+    if (n != (int)sizeof old - 1)
+        return;
+    for (i = 0; i < n; i++)
+        if (to[i] != old[i])
+            return;
+    sys(SYS_unlink, (u32)zone, 0, 0, 0, 0, 0);
+    sys(SYS_symlink, (u32)"/usr/share/zoneinfo/Europe/Kiev", (u32)zone, 0, 0, 0, 0);
+}
+
 /* Another program takes this one's place, with the volume writable. The loader's watchdog can be kept away
    for ten minutes only, so a child does that and then restarts the phone in the proper way. */
 static void hand_over(char *path)
@@ -338,6 +378,7 @@ static void hand_over(char *path)
     if (r < 0) {
         puts_("the volume stays read-only: error "); num(-r); puts_("\n");
     }
+    set_up();
     if (!fork_()) {
         for (i = 3; i < 32; i++)
             if (i != alive)

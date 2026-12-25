@@ -3257,7 +3257,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,631 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -3270,6 +3270,9 @@
 +
 +#include <IOKit/IOLib.h>
 +#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <kern/clock.h>
 +
 +extern "C" {
 +void SC6820i_log(const char *fmt, ...);
@@ -3301,23 +3304,60 @@
 +
 +struct node { uint32_t config, length, from, to, next, step, fromBlock, toBlock; };
 +
-+class SC6820iAudio : public IOService {
++/* What iOS reads while it plays: when the ring last came to its start. It writes its own places behind that. */
++struct status { uint64_t sample, host, seed, readHead, writeHead; };
++
++enum { kVolume = 1, kMute = 2, kSource = 3, kSteps = 70, kLowest = -58, kStream = 1 };
++
++/* CoreAudio looks for this name. */
++class IOAudio2Device : public IOService {
++    OSDeclareDefaultStructors(IOAudio2Device);
++};
++
++class SC6820iAudio : public IOAudio2Device {
 +    OSDeclareDefaultStructors(SC6820iAudio);
 +    vm_offset_t global, ahb, dma, vbc, digital, ring, nodes;
++    IOLock *lock;
++    IOBufferMemoryDescriptor *page;
++    IOMemoryDescriptor *samples;
++    volatile struct status *state;
++    int users;
++    bool powered;
++    uint32_t last, rounds, idle, level, muted, source, starts;
++    void turn(void);
++    void loudness(void);
++    void describe(void);
 +    static void thread(void *me, wait_result_t);
 +    void power(bool on);
 +    void mover(bool on);
 +    void channelOff(uint32_t n);
-+    void tone(void);
 +    uint32_t position(void);
 +    void report(const char *when);
-+    void test(void);
 + public:
 +    virtual bool start(IOService *provider);
++    IOReturn play(bool on);
++    IOReturn control(uint32_t id, uint32_t value, uint32_t *now);
++    IOMemoryDescriptor *memory(uint32_t type);
 +};
 +
-+#define super IOService
-+OSDefineMetaClassAndStructors(SC6820iAudio, IOService);
++class SC6820iAudioUserClient : public IOUserClient {
++    OSDeclareDefaultStructors(SC6820iAudioUserClient);
++    SC6820iAudio *owner;
++    mach_port_t port;
++    bool playing;
++ public:
++    virtual bool start(IOService *provider);
++    virtual void free(void);
++    virtual IOReturn clientClose(void);
++    virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon);
++    virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory);
++    virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++                                    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference);
++};
++
++OSDefineMetaClassAndStructors(IOAudio2Device, IOService);
++#define super IOAudio2Device
++OSDefineMetaClassAndStructors(SC6820iAudio, IOAudio2Device);
 +
 +static void bits(vm_offset_t reg, uint32_t mask, uint32_t value)
 +{
@@ -3390,7 +3430,7 @@
 +    SC6820i_ana(kDrive1, BIT(4), ~0u);
 +    SC6820i_ana(kPmu2, BIT(7), ~0u);
 +    SC6820i_ana(kSpeakerMix, 0x0F, ~0u);                        /* left and right: there is one loudspeaker */
-+    SC6820i_ana(kGain3, 0xF0, 10 << 4);
++    loudness();
 +
 +    SC6820i_ana(kPmu6, 7 << 5, 5 << 5);                         /* the amplifier as the phone's settings have it */
 +    SC6820i_ana(kDrive2, BIT(7), 0);
@@ -3399,7 +3439,7 @@
 +    SC6820i_ana(kPmu2, BIT(6), 0);
 +    SC6820i_ana(kDrive2, 3 << 5, 3 << 5);
 +    SC6820i_ana(kPmu2, BIT(5), ~0u);
-+    bits(digital + kDacControl, BIT(14), 0);
++    loudness();
 +}
 +
 +void SC6820iAudio::channelOff(uint32_t n)
@@ -3469,29 +3509,6 @@
 +    return at < kFrames * 4 ? at / 4 : 0;
 +}
 +
-+/* 1 kHz for a fifth of a second, swelling and fading, then silence to the end of the ring. */
-+void SC6820iAudio::tone(void)
-+{
-+    volatile uint32_t *to = (volatile uint32_t *) ring;
-+    int32_t before = -854, now = 0, next, level, v;             /* 6000 * sin(2 pi / 44) */
-+    uint32_t i;
-+
-+    for (i = 0; i < kFrames; i++) {
-+        level = i < 1100 ? i : i < 7700 ? 1100 : i < 8800 ? 8800 - i : 0;
-+        v = now * level / 1100;
-+        to[i] = (uint32_t) (v & 0xFFFF) << 16 | (v & 0xFFFF);
-+        if (i % 44 == 43) {                                     /* no rounding errors pile up */
-+            before = -854;
-+            now = 0;
-+            continue;
-+        }
-+        next = (32434 * now) / 16384 - before;
-+        before = now;
-+        now = next;
-+    }
-+    __asm__ volatile("dsb");
-+}
-+
 +void SC6820iAudio::report(const char *when)
 +{
 +    SC6820i_log("audio: %s: clocks %x %x %x, supplies %x %x, converter %x %x %x, drive %x %x %x mix %x gain %x", when,
@@ -3503,36 +3520,251 @@
 +                REG(vbc + kOutControl), REG(dma + 4), REG(dma + kDmaState), REG(dma + kDmaUser + 4), position());
 +}
 +
-+/* Three short tones: is the way to the loudspeaker right, and does the ring run at the right speed? */
-+void SC6820iAudio::test(void)
++/* The amplifier has steps of about 3 dB; the vendor's setting for this loudspeaker is the loudest. */
++void SC6820iAudio::loudness(void)
 +{
-+    uint32_t last, now, frames = 0, start, us, i;
++    int below = (int) kSteps - (int) level, gain = 10 - below / 4;
++    bool silent = muted || level == 0;
 +
-+    tone();
-+    power(true);
-+    report("ready");
-+    mover(true);
-+    start = (uint32_t) SC6820i_get_timebase();
-+    last = position();
-+    for (i = 0; i < 108; i++) {
-+        IOSleep(10);
-+        now = position();
-+        frames += (now + kFrames - last) % kFrames;
-+        last = now;
-+        if (i == 10)
-+            report("playing");
++    if (gain < 1)
++        gain = 1;
++    SC6820i_ana(kGain3, 0xF0, (uint32_t) gain << 4);
++    bits(digital + kDacControl, BIT(14), silent ? BIT(14) : 0);
++}
++
++/* Fifty times a second: notes when the ring came round, and clears what was played, so that nothing sounds twice. */
++void SC6820iAudio::turn(void)
++{
++    volatile uint32_t *to = (volatile uint32_t *) ring;
++    uint32_t now, i;
++    uint64_t host, past;
++    AbsoluteTime span;
++    boolean_t s = ml_set_interrupts_enabled(FALSE);
++
++    now = position();
++    host = mach_absolute_time();
++    if (now < last) {
++        rounds++;
++        clock_interval_to_absolutetime_interval((uint32_t) ((uint64_t) now * 1000000 / kRate), NSEC_PER_USEC, &span);
++        past = AbsoluteTime_to_scalar(&span);
++        state->sample = (uint64_t) rounds * kFrames;
++        state->host = host - past;
 +    }
-+    us = (uint32_t) SC6820i_get_timebase() - start;
-+    power(false);
-+    SC6820i_log("audio: %u frames in %u ms, %u per second", frames, us / 1000, frames * 100 / (us / 10000));
++    ml_set_interrupts_enabled(s);
++    for (i = last; i != now; i = i + 1 == kFrames ? 0 : i + 1)
++        to[i] = 0;
++    __asm__ volatile("dsb");
++    last = now;
 +}
 +
 +void SC6820iAudio::thread(void *me, wait_result_t)
 +{
 +    SC6820iAudio *a = (SC6820iAudio *) me;
 +
-+    IOSleep(3000);
-+    a->test();
++    for (;;) {
++        IOLockLock(a->lock);
++        while (!a->powered)
++            IOLockSleep(a->lock, &a->powered, THREAD_UNINT);
++        a->turn();
++        a->idle = a->users ? 0 : a->idle + 1;
++        if (a->idle > 150) {                                    /* silent for three seconds */
++            a->power(false);
++            a->powered = false;
++        }
++        IOLockUnlock(a->lock);
++        IOSleep(20);
++    }
++}
++
++IOReturn SC6820iAudio::play(bool on)
++{
++    volatile uint32_t *to = (volatile uint32_t *) ring;
++    uint32_t i;
++
++    IOLockLock(lock);
++    if (on) {
++        users++;
++        idle = 0;
++        if (!powered) {
++            for (i = 0; i < kFrames; i++)
++                to[i] = 0;
++            __asm__ volatile("dsb");
++            last = rounds = 0;
++            power(true);
++            state->seed++;
++            mover(true);
++            state->sample = 0;
++            state->host = mach_absolute_time();
++            powered = true;
++            IOLockWakeup(lock, &powered, false);
++        }
++        if (starts++ < 5)
++            report("playing");
++    } else if (users > 0)
++        users--;
++    IOLockUnlock(lock);
++    return kIOReturnSuccess;
++}
++
++IOReturn SC6820iAudio::control(uint32_t id, uint32_t value, uint32_t *now)
++{
++    static uint32_t lines;
++
++    IOLockLock(lock);
++    if (id == kVolume)
++        level = value > kSteps ? kSteps : value;
++    else if (id == kMute)
++        muted = value != 0;
++    else if (id == kSource)
++        source = value;
++    *now = id == kVolume ? level : id == kMute ? muted : source;
++    if (powered)
++        loudness();
++    IOLockUnlock(lock);
++    if (lines++ < 60)
++        SC6820i_log("audio: control %u set to %x", id, value);
++    return id >= kVolume && id <= kSource ? kIOReturnSuccess : kIOReturnBadArgument;
++}
++
++IOMemoryDescriptor *SC6820iAudio::memory(uint32_t type)
++{
++    return type == 0 ? (IOMemoryDescriptor *) page : type == 0x10000000 + kStream ? samples : NULL;
++}
++
++/* ---- the description: property lists with CoreAudio's names ---- */
++
++static void put(OSDictionary *d, const char *name, OSObject *value)
++{
++    if (value) {
++        d->setObject(name, value);
++        value->release();
++    }
++}
++
++static void number(OSDictionary *d, const char *name, uint64_t value, uint32_t size = 32)
++{
++    put(d, name, OSNumber::withNumber(value, size));
++}
++
++/* Rates and decibels are fixed point numbers with 32 bits behind the point. */
++static uint64_t fixed(int value)
++{
++    return (uint64_t) (int64_t) value << 32;
++}
++
++static OSDictionary *format(bool range)
++{
++    OSDictionary *d = OSDictionary::withCapacity(10);
++
++    if (range) {
++        number(d, "min sample rate", fixed(kRate), 64);
++        number(d, "max sample rate", fixed(kRate), 64);
++    }
++    number(d, "sample rate", fixed(kRate), 64);
++    number(d, "format ID", 'lpcm');
++    number(d, "format flags", 0x4 | 0x8);                       /* whole numbers with a sign, packed */
++    number(d, "bytes per packet", 4);
++    number(d, "frames per packet", 1);
++    number(d, "bytes per frame", 4);
++    number(d, "channels per frame", 2);
++    number(d, "bits per channel", 16);
++    return d;
++}
++
++static OSDictionary *controlled(uint32_t id, uint32_t kind, uint32_t base, uint32_t value)
++{
++    OSDictionary *d = OSDictionary::withCapacity(12);
++
++    number(d, "control ID", id);
++    number(d, "class", kind);
++    number(d, "base class", base);
++    number(d, "scope", 'outp');
++    number(d, "element", 0);
++    number(d, "variant", 0);
++    put(d, "read only", OSBoolean::withBoolean(false));
++    number(d, "value", value);
++    return d;
++}
++
++static OSArray *list(OSObject *one)
++{
++    OSArray *a = OSArray::withCapacity(4);
++
++    if (one) {
++        a->setObject(one);
++        one->release();
++    }
++    return a;
++}
++
++void SC6820iAudio::describe(void)
++{
++    static const struct { uint32_t value; const char *name; } where[] = {
++        { 'ispk', "Speaker" }, { 'ircv', "Receiver" }, { 'hdpn', "Headphones" }, { 'spkr', "External" } };
++    OSDictionary *stream = OSDictionary::withCapacity(8), *d;
++    OSArray *controls, *items;
++    uint32_t i;
++
++    setProperty("device UID", "Codec");
++    setProperty("device name", "Codec");
++    setProperty("device manufacturer", "Samsung");
++    setProperty("transport type", 'bltn', 32);
++    setProperty("clock domain", 0ULL, 32);
++    setProperty("is private", kOSBooleanFalse);
++    setProperty("is running", kOSBooleanFalse);
++    setProperty("sample rate", fixed(kRate), 64);
++    setProperty("input latency", 0ULL, 32);
++    setProperty("output latency", kBlock, 32);
++    setProperty("input safety offset", 0ULL, 32);
++    setProperty("output safety offset", 2 * kBlock, 32);
++    setProperty("io buffer frame size", kFrames, 32);
++
++    number(stream, "stream ID", kStream);
++    number(stream, "starting channel", 1);
++    number(stream, "terminal type", 'spkr');
++    number(stream, "buffer mapping options", kIOMapAnywhere);
++    put(stream, "current format", format(false));
++    put(stream, "available formats", list(format(true)));
++    items = list(stream);
++    setProperty("output streams", items);
++    items->release();
++    items = OSArray::withCapacity(1);
++    setProperty("input streams", items);
++    items->release();
++
++    d = controlled(kVolume, 'vlme', 'levl', level);
++    number(d, "minimum value", 0);
++    number(d, "maximum value", kSteps);
++    {
++        OSDictionary *m = OSDictionary::withCapacity(4);
++
++        number(m, "start int value", 0);
++        number(m, "start db value", fixed(kLowest), 64);
++        number(m, "integer steps", kSteps);
++        number(m, "db per step", fixed(1), 64);
++        put(d, "range map", list(m));
++    }
++    controls = list(d);
++    d = controlled(kMute, 'mute', 'togl', 0);
++    controls->setObject(d);
++    d->release();
++    d = controlled(kSource, 'dsrc', 'slct', source);
++    put(d, "multi-selector", OSBoolean::withBoolean(false));
++    items = OSArray::withCapacity(4);
++    for (i = 0; i < sizeof(where) / sizeof(where[0]); i++) {
++        OSDictionary *w = OSDictionary::withCapacity(3);
++
++        number(w, "value", where[i].value);
++        put(w, "name", OSString::withCString(where[i].name));
++        number(w, "kind", 0);
++        items->setObject(w);
++        w->release();
++    }
++    put(d, "selectors", items);
++    controls->setObject(d);
++    d->release();
++    setProperty("controls", controls);
++    controls->release();
 +}
 +
 +bool SC6820iAudio::start(IOService *provider)
@@ -3552,12 +3784,108 @@
 +    digital = ml_io_map(kDigital, PAGE_SIZE);
 +    ring = ml_io_map(kRing, 0x10000);
 +    nodes = ml_io_map(kNodes, PAGE_SIZE);
-+    if (!global || !ahb || !dma || !vbc || !digital || !ring || !nodes)
++    lock = IOLockAlloc();
++    page = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionOutIn | kIOMemoryKernelUserShared, PAGE_SIZE, PAGE_SIZE);
++    samples = IOMemoryDescriptor::withPhysicalAddress(kRing, 0x10000, kIODirectionOutIn);
++    if (!global || !ahb || !dma || !vbc || !digital || !ring || !nodes || !lock || !page || !samples)
 +        return false;
++    state = (volatile struct status *) page->getBytesNoCopy();
++    bzero((void *) state, PAGE_SIZE);
++    level = 50;
++    source = 'ispk';
++    describe();
++    setProperty("IOUserClientClass", "SC6820iAudioUserClient");
 +    if (kernel_thread_start(&SC6820iAudio::thread, this, &t) != KERN_SUCCESS)
 +        return false;
 +    thread_deallocate(t);
++    registerService();
 +    return true;
++}
++
++#undef super
++#define super IOUserClient
++OSDefineMetaClassAndStructors(SC6820iAudioUserClient, IOUserClient);
++
++bool SC6820iAudioUserClient::start(IOService *provider)
++{
++    owner = OSDynamicCast(SC6820iAudio, provider);
++    if (!owner || !super::start(provider))
++        return false;
++    SC6820i_log("audio: a program opened the loudspeaker");
++    return true;
++}
++
++IOReturn SC6820iAudioUserClient::clientClose(void)
++{
++    if (playing) {
++        playing = false;
++        owner->play(false);
++    }
++    terminate();
++    return kIOReturnSuccess;
++}
++
++void SC6820iAudioUserClient::free(void)
++{
++    if (port)
++        releaseNotificationPort(port);
++    super::free();
++}
++
++/* Nothing changes on its own, so there is nothing to send yet. */
++IOReturn SC6820iAudioUserClient::registerNotificationPort(mach_port_t newPort, UInt32 type, UInt32 refCon)
++{
++    if (port)
++        releaseNotificationPort(port);
++    port = newPort;
++    return kIOReturnSuccess;
++}
++
++IOReturn SC6820iAudioUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++    IOMemoryDescriptor *m = owner->memory(type);
++
++    SC6820i_log("audio: memory %x: %s", type, m ? "given" : "unknown");
++    if (!m)
++        return kIOReturnBadArgument;
++    m->retain();
++    *memory = m;
++    return kIOReturnSuccess;
++}
++
++IOReturn SC6820iAudioUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++                                                IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
++{
++    const uint64_t *in = a->scalarInput;
++    uint32_t now = 0;
++    IOReturn r = kIOReturnUnsupported;
++
++    if (!owner || isInactive())
++        return kIOReturnNotAttached;
++    switch (selector) {
++    case 0:
++    case 1:
++        r = kIOReturnSuccess;
++        if (playing != (selector == 0)) {
++            playing = selector == 0;
++            r = owner->play(playing);
++        }
++        break;
++    case 2:
++        if (a->scalarInputCount < 2)
++            return kIOReturnBadArgument;
++        r = owner->control((uint32_t) in[0], (uint32_t) in[1], &now);
++        if (a->scalarOutputCount)
++            a->scalarOutput[0] = now;
++        break;
++    case 3:                                     /* there is one format only */
++    case 6:                                     /* and one stream */
++        r = kIOReturnSuccess;
++        break;
++    }
++    if (r)
++        SC6820i_log("audio: command %u with %u numbers: %x", selector, a->scalarInputCount, r);
++    return r;
 +}
 +
 +#endif
@@ -5625,12 +5953,13 @@
  #include <kern/debug.h>
  
  class SC6820iPE : public IODTPlatformExpert {
-@@ -19,12 +20,64 @@
+@@ -19,12 +20,65 @@
      virtual const char *deleteList(void);
      virtual const char *excludeList(void);
      virtual bool getMachineName(char *name, int maxLength);
 +    virtual bool getModelName(char *name, int maxLength);
      virtual long getGMTTimeOfDay(void);
++    virtual void setGMTTimeOfDay(long secs);
  };
  
  #define super IODTPlatformExpert
@@ -5690,7 +6019,7 @@
  bool SC6820iPE::start(IOService * provider)
  {
      char name[64];
-@@ -38,9 +91,12 @@
+@@ -38,9 +92,12 @@
      if (getMachineName(name, sizeof(name)))
          populate_model_name(name);
  
@@ -5703,7 +6032,7 @@
      registerService();
      IOLog("SC6820iPE: platform started\n");
      return true;
-@@ -56,13 +112,34 @@
+@@ -56,17 +113,47 @@
      return "('chosen', 'memory', 'options', 'aliases', 'cpus')";
  }
  
@@ -5713,15 +6042,16 @@
 -    if (!super::getMachineName(name, maxLength))
 -        strlcpy(name, "GT-S7262", maxLength);
 +    strlcpy(name, "iPhone2,1", maxLength);
-     return true;
- }
- 
-+bool SC6820iPE::getModelName(char *name, int maxLength)
-+{
-+    strlcpy(name, "N88AP", maxLength);
 +    return true;
 +}
 +
++bool SC6820iPE::getModelName(char *name, int maxLength)
++{
++    strlcpy(name, "N88AP", maxLength);
+     return true;
+ }
+ 
+-/* The RTC sits behind the ADI bus and is not driven yet: time starts at 1970. */
 +static void present_as_iphone(IOService *root)
 +{
 +    static const char names[] = "N88AP\0iPhone2,1\0AppleARM";
@@ -5737,9 +6067,23 @@
 +        compatible->release();
 +}
 +
- /* The RTC sits behind the ADI bus and is not driven yet: time starts at 1970. */
++extern "C" uint32_t SC6820i_clock_get(void);
++
++/* 0 when the clock was never set: then time starts at 1970. */
  long SC6820iPE::getGMTTimeOfDay(void)
  {
+-    return 0;
++    return (long) SC6820i_clock_get();
++}
++
++extern "C" void SC6820i_clock_set(uint32_t s);
++
++void SC6820iPE::setGMTTimeOfDay(long secs)
++{
++    SC6820i_clock_set((uint32_t) secs);
+ }
+ 
+ #endif                          /* BOARD_CONFIG_SC6820I */
 --- base4/iokit/Kernel/IOPMrootDomain.cpp
 +++ work/iokit/Kernel/IOPMrootDomain.cpp
 @@ -5428,6 +5428,11 @@
@@ -6451,8 +6795,8 @@
 +        return (ARM_CACHEBIT_WB_WA_BUFFERED << 2) | (ARM_L2_4KB_TEX(ARM_L2_TEX_100 | ARM_CACHEBIT_WB_WA_BUFFERED));
 +
 +#ifdef BOARD_CONFIG_SC6820I
-+    /* The two frames of the screen: not cached, but pixels may be written in bursts. */
-+    if (pn >= (0x9F200000 >> PAGE_SHIFT) && pn < (0x9F600000 >> PAGE_SHIFT))
++    /* The two frames of the screen and the ring of the sound: not cached, but written in bursts. */
++    if (pn >= (0x9F200000 >> PAGE_SHIFT) && pn < (0x9F610000 >> PAGE_SHIFT))
 +        return ARM_L2_4KB_TEX(ARM_L2_TEX_001);
 +#endif
  
@@ -7751,7 +8095,7 @@
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
-@@ -248,25 +324,274 @@
+@@ -248,25 +324,313 @@
  static void adi_write(uint32_t off, uint32_t value)
  {
      int spin = 0x100000;
@@ -7788,6 +8132,45 @@
 +    value = adi_read(off);
 +    ml_set_interrupts_enabled(on);
 +    return value;
++}
++
++/*
++ * The clock in the power chip keeps running on the battery: seconds, minutes, hours and days since the first of
++ * January of a year that depends on how the vendor's kernel was built. The one that gives a sensible date is right.
++ */
++uint32_t SC6820i_clock_get(void)
++{
++    static const uint32_t start[] = { 1325376000, 915148800 };          /* 2012, 1999 */
++    uint32_t s, last = 0, i, day = 0;
++
++    if (gQemu || !gAdiBase)
++        return 0;
++    adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 2);
++    for (i = 0; i < 10; i++) {
++        s = adi_read(0x80) & 0x3F;
++        s += (adi_read(0x84) & 0x3F) * 60 + (adi_read(0x88) & 0x1F) * 3600 + (day = adi_read(0x8C)) * 86400;
++        if (i && s == last)
++            break;
++        last = s;
++    }
++    for (i = 0; i < 2; i++)
++        if (s < 0xFFFFFFFFu - start[i] && s + start[i] > 1780000000u && s + start[i] < 2100000000u)
++            break;
++    SC6820i_log("clock: %u days and %u seconds, %s", day, s % 86400, i == 0 ? "from 2012" : i == 1 ? "from 1999" : "not set");
++    return i < 2 ? s + start[i] : 0;
++}
++
++/* A date set by the user is kept: the same four counters, counted from 2012 as the vendor's kernel for this phone does. */
++void SC6820i_clock_set(uint32_t s)
++{
++    if (gQemu || !gAdiBase || s < 1780000000u || s > 2100000000u)
++        return;
++    s -= 1325376000;
++    adi_write(0xB8, 0xF00);                     /* old answers away */
++    adi_write(0x90, s % 60);
++    adi_write(0x94, s / 60 % 60);
++    adi_write(0x98, s / 3600 % 24);
++    adi_write(0x9C, s / 86400);
 +}
 +
 +/* The power button hangs on the power chip: input 3 of its block at 0x100, high while pressed. */
@@ -8026,7 +8409,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +604,9 @@
+@@ -279,6 +643,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -8036,7 +8419,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +622,128 @@
+@@ -294,6 +661,128 @@
      return 0;
  }
  
@@ -8197,7 +8580,7 @@
  #define SOURCE_MHZ              26      /* value the vendor kernel assumes for gptimer2 */
 --- base4/security/mac_base.c
 +++ work/security/mac_base.c
-@@ -2155,6 +2155,33 @@
+@@ -2155,6 +2155,51 @@
  	}
  
  done:
@@ -8222,7 +8605,25 @@
 +			if (error == 0)
 +				error = copyout(&no, (user_addr_t) ask, sizeof(no));
 +			break;
-+		default:			/* containers and extensions */
++		case 5: {			/* a pass to a file or service, as text; nothing needs one here */
++			char pass[] = "starplus";
++
++			error = copyin(uap->arg + 32, &ask, sizeof(ask));
++			if (error == 0)
++				error = copyout(pass, (user_addr_t) ask, sizeof(pass));
++			break;
++		}
++		case 6:				/* such a pass is shown; the third field tells where its number goes */
++			no = 1;
++			error = copyin(uap->arg + 16, &ask, sizeof(ask));
++			if (error == 0)
++				error = copyout(&no, (user_addr_t) ask, sizeof(no));
++			break;
++		case 7:				/* and given back */
++		case 8:
++			error = 0;
++			break;
++		default:			/* containers */
 +			SC6820i_log("sandbox: call %d is not there", uap->call);
 +			break;
 +		}
