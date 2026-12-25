@@ -560,11 +560,11 @@ static void copy_tree(int a, int b)
 
 static void data_volume(void)
 {
-    static const char old[] = "/private/var", new[] = "/private/newvar", mark[] = "/private/newvar/.starplus";
+    static const char old[] = "/private/var", new[] = "/private/newvar", mark[] = "/private/newvar/.starplus", done[] = "/private/var/.starplus";
     static char fsck[] = "/sbin/fsck_hfs -y /dev/rios1";
     static u32 hfs[16];
     u32 from = millis();
-    int r, i, fd = sys(SYS_open, (u32)"/dev/rios1", 0, 0, 0, 0, 0);
+    int r, i, fresh = 0, fd = sys(SYS_open, (u32)"/dev/rios1", 0, 0, 0, 0, 0);
 
     if (fd < 0)
         return;
@@ -582,24 +582,26 @@ static void data_volume(void)
         for (i = 0; (copy_to[i] = new[i]); i++) ;
         copy_tree(sizeof old - 1, sizeof new - 1);
         puts_("data: "); num(copied); puts_(" things copied, "); num(copy_bad); puts_(" bad, "); num((int)(millis() - from)); puts_(" ms\n");
-        if (!copy_bad) {
-            sys(SYS_sync, 0, 0, 0, 0, 0, 0);
-            fd = sys(SYS_open, (u32)mark, 0x601, 0644, 0, 0, 0);
-        }
-    }
-    if (fd >= 0)
+        fresh = !copy_bad;
+    } else
         sys(SYS_close, (u32)fd, 0, 0, 0, 0, 0);
     if ((r = sys(SYS_unmount, (u32)new, 0, 0, 0, 0, 0)) < 0) {
         puts_("data: cannot be unmounted: error "); num(-r); puts_("\n");
         return;
     }
-    if (fd < 0) {
+    if (fd < 0 && !fresh) {
         puts_("DATA VOLUME NOT USED\n");
         return;
     }
     if ((r = sys(SYS_mount, (u32)"hfs", (u32)old, 0, (u32)hfs, 0, 0)) < 0) {
         puts_("data: not mounted: error "); num(-r); puts_("\n");
         return;
+    }
+    if (fresh) {                                    /* only now: everything written has reached the disk without an error */
+        fd = sys(SYS_open, (u32)done, 0x601, 0644, 0, 0, 0);
+        if (fd >= 0)
+            sys(SYS_close, (u32)fd, 0, 0, 0, 0, 0);
+        sys(SYS_sync, 0, 0, 0, 0, 0, 0);
     }
     puts_("DATA VOLUME IN USE after "); num((int)(millis() - from)); puts_(" ms\n");
 }

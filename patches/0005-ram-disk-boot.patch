@@ -372,7 +372,7 @@
 +
 +    if (disk_sim) {
 +        if (blocks > EMMC_MAX_BLOCKS || !emmc_may_write(sector, blocks) || sector < 8192
-+            || sector + blocks > 8192 + SIM_DISK_BYTES / 512)
++            || sector + blocks > 8192 + (SIM_DISK_BYTES + SIM_DATA_BYTES) / 512)
 +            return -1;
 +        for (i = 0; i < blocks * 128; i++)
 +            ((volatile uint32_t *)(sim_disk + (sector - 8192) * 512))[i] = bounce[i];
