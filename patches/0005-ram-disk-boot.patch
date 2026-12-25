@@ -704,7 +704,7 @@
 +extern void SC6820i_recovery_next(void);
 +extern int SC6820i_test_start;
 +extern int SC6820i_in_use(void);
-+extern void SC6820i_l2_on(int careful);
++extern void SC6820i_l2_on(void);
 +extern void SC6820i_rest_test(void);
 +extern void SC6820i_l2_test(void);
 +extern void SC6820i_log_profile(void);
@@ -806,8 +806,8 @@
 +    SC6820i_test_start = end > 8;
 +    while (log_flush(seq) == 1)
 +        continue;
-+    if (seq <= 2 || first_done)             /* never again after two starts that broke off */
-+        SC6820i_l2_on(seq == 2 && !first_done);
++    if (seq == 1 || first_done)             /* not again after a first start that broke off */
++        SC6820i_l2_on();
 +    while (log_flush(seq) == 1)             /* so that the log shows how far it came */
 +        continue;
 +    SC6820i_l2_test();
@@ -7277,7 +7277,7 @@
 +static vm_offset_t gL2;                     /* its registers, once it is on */
 +
 +#define ARM_AUTO_GATE (1u << 11)        /* the processor clock stops while it rests */
-+void SC6820i_l2_on(int careful)
++void SC6820i_l2_on(void)
 +{
 +    vm_offset_t l2;
 +    uint32_t cpsr, spin = 0x1000000, before, aux;
@@ -7301,16 +7301,16 @@
 +    IOSleep(600);                           /* lets the log reach the flash first */
 +    cpsr = irq_off();
 +    /*
-+     * The processor's rest (WFI) with this cache on stopped the phone; the vendor's own source
-+     * knows that too. The careful way leaves the clocks of cache and processor on all the time.
++     * The clocks of processor and cache stay on while the processor rests (WFI). With them
++     * switched off by themselves the phone stopped at the first rest with this cache on: tested
++     * on the phone, both ways, and the vendor's own source knows of it too.
 +     */
-+    if (careful)
-+        REG(gAhbBase + 0x204) &= ~ARM_AUTO_GATE;
-+    REG(l2 + 0xF80) = careful ? 0 : 3;      /* sleeps when idle */
++    REG(gAhbBase + 0x204) &= ~ARM_AUTO_GATE;
++    REG(l2 + 0xF80) = 0;
 +    REG(l2 + 0xF60) = 0x74800000;           /* reads ahead */
 +    /*
 +     * Which addresses use the second bus port: the memory. The phone's own system has it so (read
-+     * there from the registers); without this the phone stopped 15 s after the cache came on.
++     * there from the registers).
 +     */
 +    REG(l2 + 0xC04) = 0xFFF00000;
 +    REG(l2 + 0xC00) = 0x80000001;
