@@ -3416,7 +3416,7 @@
 +#endif
 --- base4/bsd/dev/sc6820i_wifi.c
 +++ work/bsd/dev/sc6820i_wifi.c
-@@ -0,0 +1,562 @@
+@@ -0,0 +1,628 @@
 +/*
 + * The wireless chip of the Samsung GT-S7262, a BCM4330 on the second SDIO port. This much so far: power, clock,
 + * the first commands, the chip's number, its program, and the first questions to that. Every step goes to the log.
@@ -3696,25 +3696,38 @@
 +    return error;
 +}
 +
-+/* One question to the firmware, by name; the answer goes to out. */
-+static uint32_t frame[128], asked;
-+static int question(const char *name, uint8_t *out, uint32_t max)
++/*
++ * One command to the firmware: set, or ask and get up to max bytes of an answer in out. A name, if there is one, goes
++ * before the data.
++ */
++#define DO_UP           2
++#define DO_INFRA        20
++#define DO_SCAN         50
++#define DO_RESULTS      51
++#define DO_GET_NAMED    262
++#define DO_SET_NAMED    263
++static uint32_t frame[2112], asked;                     /* 8 KB and the headers */
++static int command(uint32_t what, int set, const char *name, const void *data, uint32_t size, uint8_t *out, uint32_t max)
 +{
-+    uint32_t len = (uint32_t) strlen(name) + 1, body = max > len ? max : len, all, i, tries;
++    uint32_t len = name ? (uint32_t) strlen(name) + 1 : 0, body = max > len + size ? max : len + size, all, send, i, tries;
 +    uint8_t *f = (uint8_t *) frame;
 +
 +    body = (body + 3) & ~3u;
-+    all = 12 + 16 + body;
-+    if (all > 508)
++    send = 12 + 16 + ((len + size + 3) & ~3u);          /* the room for the answer need not travel */
++    all = send;
++    if (send > 508 || body + 28 > sizeof(frame))
 +        return -1;
 +    bzero(frame, sizeof(frame));
 +    frame[0] = all | ~all << 16;
 +    f[4] = (uint8_t) asked;                             /* running number; channel 0: questions */
 +    f[7] = 12;
-+    frame[3] = 262;                                     /* a named value, please */
++    frame[3] = what;
 +    frame[4] = body;
-+    frame[5] = ++asked << 16;
-+    bcopy(name, f + 28, len);
++    frame[5] = ++asked << 16 | (set ? 2 : 0);
++    if (len)
++        bcopy(name, f + 28, len);
++    if (size)
++        bcopy(data, f + 28 + len, size);
 +    if (!look_at(PART_SDIO) || !move(2, 0xA000, frame, all, 1, 1))
 +        return -2;
 +    for (tries = 0; tries < 200; tries++) {
@@ -3744,13 +3757,64 @@
 +            SC6820i_log("wifi: a frame of %d bytes, channel %d", n, f[5] & 15);
 +            if ((f[5] & 15) || off + 16 > sizeof(frame) || *(uint32_t *) (f + (off & ~3u) + 8) >> 16 != asked)
 +                continue;
-+            if ((*(uint32_t *) (f + (off & ~3u) + 8)) & 1)
++            if ((*(uint32_t *) (f + (off & ~3u) + 8)) & 1) {
++                SC6820i_log("wifi: command %d refused: %d", what, *(int *) (f + (off & ~3u) + 12));
 +                return -4;
-+            bcopy(f + off + 16, out, max < sizeof(frame) - off - 16 ? max : sizeof(frame) - off - 16);
++            }
++            if (max)
++                bcopy(f + off + 16, out, max < sizeof(frame) - off - 16 ? max : sizeof(frame) - off - 16);
 +            return 0;
 +        }
 +    }
 +    return -5;
++}
++
++static int question(const char *name, uint8_t *out, uint32_t max)
++{
++    return command(DO_GET_NAMED, 0, name, NULL, 0, out, max);
++}
++
++/* Looks for networks and lists them. */
++static void scan(void)
++{
++    uint32_t one = 1, size = 8000, n, i, at, k;
++    uint8_t want[64], *all = (uint8_t *) kalloc(size);
++    int e, tries;
++
++    if (!all)
++        return;
++    e = command(DO_UP, 1, NULL, NULL, 0, NULL, 0);
++    SC6820i_log("wifi: up: %d, ordinary networks: %d", e, command(DO_INFRA, 1, NULL, &one, 4, NULL, 0));
++    bzero(want, sizeof(want));                          /* any name */
++    for (i = 36; i < 42; i++)
++        want[i] = 0xFF;                                 /* any station */
++    want[42] = 2;                                       /* any kind; want[43]: ask, not only listen */
++    for (i = 44; i < 60; i++)
++        want[i] = 0xFF;                                 /* times as usual; and all channels */
++    e = command(DO_SCAN, 1, NULL, want, sizeof(want), NULL, 0);
++    SC6820i_log("wifi: search: %d", e);
++    for (tries = 0; tries < 10; tries++) {
++        IOSleep(1000);
++        bzero(all, size);
++        e = command(DO_RESULTS, 0, NULL, &size, 4, all, size);
++        if (!e)
++            break;
++    }
++    n = *(uint32_t *) (all + 8);
++    SC6820i_log("wifi: results: %d after %d s, %d networks in %d bytes, kind %d", e, tries + 1, n, *(uint32_t *) all, *(uint32_t *) (all + 4));
++    for (i = 0, at = 12; !e && i < n && at + 128 <= size; i++) {
++        uint8_t *b = all + at, name[33];
++
++        k = b[18] < 32 ? b[18] : 32;
++        bcopy(b + 19, name, k);
++        name[k] = 0;
++        SC6820i_log("wifi: network '%s', channel %d, strength %d, capability %x", name, b[72], *(int16_t *) (b + 78), *(uint16_t *) (b + 16));
++        k = *(uint32_t *) (b + 4);
++        if (k < 128 || k > size - at)
++            break;
++        at += k;
++    }
++    kfree(all, 8000);
 +}
 +
 +/* Gives the chip its program and its settings and starts it. */
@@ -3837,6 +3901,8 @@
 +    bzero(mac, sizeof(mac));
 +    e = question("cur_etheraddr", mac, 6);
 +    SC6820i_log("wifi: address, %d: made by %x:%x:%x", e, mac[0], mac[1], mac[2]);
++    if (!e)
++        scan();
 +out:
 +    if (mem)
 +        kfree(mem, room);
@@ -3876,7 +3942,7 @@
 +{
 +    static const uint16_t pins[][2] = { { 0x1FC, 0x300 }, { 0x200, 0x180 }, { 0x204, 0x180 }, { 0x208, 0x180 }, { 0x20C, 0x180 }, { 0x210, 0x180 },
 +        /* The trace pins carry the chip's switches as ordinary lines, but the boot loader leaves them as they were at power-on. */
-+        { 0x2FC, 0x132 }, { 0x300, 0x130 }, { 0x304, 0x1B8 }, { 0x308, 0x131 }, { 0x30C, 0x132 }, { 0x310, 0x130 }, { 0x318, 0x131 } };
++        { 0x2FC, 0x132 }, { 0x300, 0x130 }, { 0x304, 0x1B8 }, { 0x308, 0x131 }, { 0x30C, 0x132 }, { 0x310, 0x130 }, { 0x314, 0x114 } /* the slow clock */, { 0x318, 0x131 } };
 +    uint32_t i, a = 0, ocr = 0, card;
 +    int id[4];
 +
