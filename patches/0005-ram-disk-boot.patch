@@ -2443,6 +2443,130 @@
  int 
  proc_info_internal(int callnum, int pid, int flavor, uint64_t arg, user_addr_t buffer, uint32_t  buffersize, int32_t * retval)
  {
+--- base4/bsd/kern/pthread_support.c
++++ work/bsd/kern/pthread_support.c
+@@ -580,6 +580,39 @@
+ 	lck_mtx_unlock(&kwq->kw_lock);
+ }
+ 
++#ifdef BOARD_CONFIG_SC6820I
++extern void SC6820i_log(const char *fmt, ...);
++void SC6820i_log_cv(struct uthread *uth);
++
++/* Every lock and condition call of the home screen program, in the order in which they happen. */
++static void
++psynch_say(const char *what, uint32_t addr, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
++{
++	static int lines;
++	proc_t p = current_proc();
++
++	if (p && !strcmp(p->p_comm, "SpringBoard") && lines < 1500) {
++		lines++;
++		SC6820i_log("PS %x %s %x: %x %x %x %x", (uint32_t)current_thread(), what, addr, a, b, c, d);
++	}
++}
++
++/* What a thread that waits for a condition waits for. */
++void
++SC6820i_log_cv(struct uthread *uth)
++{
++	ksyn_waitq_element_t kwe = &uth->uu_kwe;
++	ksyn_wait_queue_t q = kwe->kwe_kwqqueue;
++
++	SC6820i_log("  cv: flags %x seq %x ret %x uthread flags %x", kwe->kwe_flags, kwe->kwe_lockseq, kwe->kwe_psynchretval, uth->uu_flag);
++	if (q)
++		SC6820i_log("  cv: %x lus %x %x %x inqueue %d fake %d users %d type %x flags %x", (uint32_t)q->kw_addr, q->kw_lword, q->kw_uword,
++		    q->kw_sword, q->kw_inqueue, q->kw_fakecount, q->kw_iocount, q->kw_type, q->kw_flags);
++}
++#else
++#define psynch_say(w, m, a, b, c, d)
++#endif
++
+ 
+ /* routine to drop the mutex unlocks , used both for mutexunlock system call and drop during cond wait */
+ uint32_t
+@@ -774,6 +807,7 @@
+ #endif /* _PSYNCH_TRACE_ */
+ 
+ 	uth = current_uthread();
++	psynch_say("mutexwait", (uint32_t)mutex, mgen, ugen, (uint32_t)tid, flags);
+ 
+ 	kwe = &uth->uu_kwe;
+ 	kwe->kwe_lockseq = uap->mgen;
+@@ -875,6 +909,7 @@
+ 	panic("psynch_mtxcontinue returned from unix_syscall_return");
+ 
+ out:
++	psynch_say("mutexwait at once", (uint32_t)mutex, updatebits, error, 0, 0);
+ 	ksyn_wqrelease(kwq, NULL, 1, (KSYN_WQTYPE_INWAIT|KSYN_WQTYPE_MTX)); 
+ #if _PSYNCH_TRACE_
+ 	__PTHREAD_TRACE_DEBUG(_PSYNCH_TRACE_MLWAIT | DBG_FUNC_END, (uint32_t)mutex, 0xeeeeeeed, updatebits, error, 0);
+@@ -923,6 +958,7 @@
+ 		if (updatebits == 0)
+ 			__FAILEDUSERTEST__("psynch_mutexwait: returning 0 lseq  in mutexwait with no EBIT \n");
+ 	}
++	psynch_say("mutexwait gives", (uint32_t)kwq->kw_addr, updatebits, error, 0, 0);
+ 	ksyn_wqrelease(kwq, NULL, 1, (KSYN_WQTYPE_INWAIT|KSYN_WQTYPE_MTX)); 
+ #if _PSYNCH_TRACE_
+ 	__PTHREAD_TRACE_DEBUG(_PSYNCH_TRACE_MLWAIT | DBG_FUNC_END, (uint32_t)kwq->kw_addr, 0xeeeeeeed, updatebits, error, 0);
+@@ -946,6 +982,8 @@
+ 	uint32_t updateval;	
+ 	int error=0;
+ 
++	psynch_say("mutexdrop", (uint32_t)mutex, mgen, ugen, (uint32_t)tid, flags);
++
+ 	error = ksyn_wqfind(mutex, mgen, ugen, 0, tid, flags, (KSYN_WQTYPE_INDROP | KSYN_WQTYPE_MTX), &kwq);
+ 	if (error != 0) {
+ 		return(error);
+@@ -978,6 +1016,7 @@
+ 	struct ksyn_queue  kfreeq;
+ 
+ 	csgen = (uint32_t)((cvlsgen >> 32) & 0xffffffff);
++	psynch_say("cvbroad", (uint32_t)cond, (uint32_t)cvlsgen, csgen, (uint32_t)uap->cvudgen, flags);
+ 	cgen = ((uint32_t)(cvlsgen & 0xffffffff));
+ 	cugen = (uint32_t)((cvudgen >> 32) & 0xffffffff);
+ 	diffgen = ((uint32_t)(cvudgen & 0xffffffff));
+@@ -1073,6 +1112,7 @@
+ 
+ 	csgen = (uint32_t)((cvlsgen >> 32) & 0xffffffff);
+ 	cgen = ((uint32_t)(cvlsgen & 0xffffffff));
++	psynch_say("cvsignal", (uint32_t)cond, cgen, cugen, csgen, flags);
+ 
+ #if _PSYNCH_TRACE_
+ 	__PTHREAD_TRACE_DEBUG(_PSYNCH_TRACE_CVSIGNAL | DBG_FUNC_START, (uint32_t)cond, cgen, cugen, threadport, 0);
+@@ -1212,6 +1252,7 @@
+ 	ksyn_wqrelease(ckwq, NULL, 1, (KSYN_WQTYPE_INDROP | KSYN_WQTYPE_CVAR));
+ 
+ out:
++	psynch_say("cvsignal gives", (uint32_t)cond, updatebits, error, 0, 0);
+ 	if (th != NULL)
+ 		thread_deallocate(th);
+ 	if (error == 0)
+@@ -1254,6 +1295,8 @@
+ 	cgen = ((uint32_t)(cvlsgen & 0xffffffff));
+ 	ugen = (uint32_t)((mugen >> 32) & 0xffffffff);
+ 	mgen = ((uint32_t)(mugen & 0xffffffff));
++	psynch_say("cvwait", (uint32_t)cond, cgen, cugen, csgen, flags);
++	psynch_say("  drops", (uint32_t)mutex, mgen, ugen, (uint32_t)uap->sec, uap->nsec);
+ 
+ #if _PSYNCH_TRACE_
+ 	__PTHREAD_TRACE_DEBUG(_PSYNCH_TRACE_CVWAIT | DBG_FUNC_START, (uint32_t)cond, cgen, cugen, csgen, 0);
+@@ -1409,6 +1452,7 @@
+ 	panic("psynch_cvcontinue returned from unix_syscall_return");
+ 
+ out:
++	psynch_say("cvwait at once", (uint32_t)cond, updatebits, error, 0, 0);
+ #if _PSYNCH_TRACE_
+ 	__PTHREAD_TRACE_DEBUG(_PSYNCH_TRACE_CVWAIT | DBG_FUNC_END, (uint32_t)cond, 0xeeeeeeed, (uint32_t)*retval, local_error, 0);
+ #endif /* _PSYNCH_TRACE_ */
+@@ -1497,6 +1541,7 @@
+ 		local_error = 0;
+ 	}
+ out:
++	psynch_say("cvwait gives", (uint32_t)ckwq->kw_addr, uth->uu_rval[0], local_error, result, 0);
+ #if _PSYNCH_TRACE_
+ 	__PTHREAD_TRACE_DEBUG(_PSYNCH_TRACE_CVWAIT | DBG_FUNC_END, (uint32_t)ckwq->kw_addr, 0xeeeeeeed, uth->uu_rval[0], local_error, 0);
+ #endif /* _PSYNCH_TRACE_ */
 --- base4/bsd/kern/pthread_synch.c
 +++ work/bsd/kern/pthread_synch.c
 @@ -224,7 +224,7 @@
@@ -4725,7 +4849,7 @@
  #include <kern/kalloc.h>
  #include <stdarg.h>
  #include <vm/vm_kern.h>
-@@ -161,6 +163,236 @@
+@@ -161,6 +163,246 @@
   * Handle prefetch and data aborts. (EXC_BAD_ACCESS IS NOT HERE YET)
   */
  static int __abort_count = 0;
@@ -4892,6 +5016,9 @@
 +extern char *proc_name_address(void *p);
 +extern void *find_user_regs(thread_t thread);
 +extern kern_return_t vm_map_read_user(vm_map_t map, vm_map_address_t from, void *to, vm_size_t size);
++struct uthread;
++extern void SC6820i_log_cv(struct uthread *);
++
 +void SC6820i_log_threads(void)
 +{
 +    extern queue_head_t threads;
@@ -4924,6 +5051,13 @@
 +            if (frame[0] <= fp)
 +                break;
 +            fp = frame[0];
++        }
++        if (r->r[12] == 305 && (t->state & TH_WAIT) && t->uthread) {
++            uint32_t w[8];
++
++            SC6820i_log_cv(t->uthread);
++            if (t->active && t->task->map && vm_map_read_user(t->task->map, r->r[0], w, sizeof(w)) == KERN_SUCCESS)
++                SC6820i_log("  cv in memory: %x %x %x %x %x %x %x", w[0], w[1], w[2], w[3], w[4], w[5], w[6]);
 +        }
 +        thread_deallocate(t);
 +    }
@@ -4962,7 +5096,7 @@
  void sleh_abort(void *context, int reason)
  {
      uint32_t dfsr = 0, dfar = 0, ifsr = 0, ifar = 0, cpsr, exception_type =
-@@ -185,6 +417,10 @@
+@@ -185,6 +427,10 @@
          sleh_fatal_exception(arm_ctx, "sleh_abort: weird abort");
      }
  
@@ -4973,7 +5107,7 @@
      /*
       * We do not want anything entering sleh_abort recursively.
       */
-@@ -412,7 +648,7 @@
+@@ -412,7 +658,7 @@
                             arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
                             arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
                      printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -4982,7 +5116,7 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -471,7 +707,7 @@
+@@ -471,7 +717,7 @@
                             arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
                             arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
                      printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -4991,7 +5125,7 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -589,50 +825,20 @@
+@@ -589,50 +835,20 @@
                        arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                        arm_ctx->pc, arm_ctx->cpsr);
      } else if (cpsr == 0x10) {
@@ -5001,10 +5135,13 @@
 -         * Get the current thread map. 
 -         */
 -        map = thread->map;
--
--        /*
++        vm_map_t map = thread->map;
+ 
+         /*
 -         * Get the current instruction. Do not let the pmaps change.
--         */
++         * VFP and NEON are off until a thread uses them. Turn them on and run
++         * the instruction again; if they were already on, it is really undefined.
+          */
 -        spl_t spl = splhigh();
 -        thumb_offset = (arm_ctx->cpsr & (1 << 5)) ? 1 : 0;
 -        copyin((uint8_t *) (arm_ctx->pc + thumb_offset), &instruction,
@@ -5012,17 +5149,14 @@
 -        splx(spl);
 -
 -        /* i should really fix this crap properly........ */
-+        vm_map_t map = thread->map;
- 
-         /*
--         * Check the instruction encoding to see if it's a coprocessor instruction.
-+         * VFP and NEON are off until a thread uses them. Turn them on and run
-+         * the instruction again; if they were already on, it is really undefined.
-          */
--        instruction = OSSwapInt32(instruction);
 +        if (!thread->machine.vfp_enable) {
 +            spl_t spl = splhigh();
  
+-        /*
+-         * Check the instruction encoding to see if it's a coprocessor instruction.
+-         */
+-        instruction = OSSwapInt32(instruction);
+-
 -        /*
 -         * dyld's faulting one. I really just need to redo all of the VFP detection
 -         * code, which will happen one day... I just hate myself for this.
@@ -5051,7 +5185,7 @@
              return;
          }
  
-@@ -651,7 +857,7 @@
+@@ -651,7 +867,7 @@
                 arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                 arm_ctx->pc, arm_ctx->cpsr);
          printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
