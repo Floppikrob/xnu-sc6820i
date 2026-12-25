@@ -217,7 +217,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,773 @@
+@@ -0,0 +1,776 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. Only ios0 can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -726,6 +726,7 @@
 +extern void SC6820i_l2_test(void);
 +extern int SC6820i_mali_on(uint32_t step);
 +extern void SC6820i_mali_test(void);
++extern void SC6820i_watchdog_set(uint32_t pairs);
 +extern void SC6820i_mali_off(void);
 +extern void SC6820i_log_profile(void);
 +extern void SC6820i_log_stall(void);
@@ -844,7 +845,8 @@
 +    while (log_flush(seq) == 1)
 +        continue;
 +    if (mali && seq == 1 && !disk_sim) {
-+        /* The log is written after each step: it shows how far this came. */
++        /* The log is written after each step: it shows how far this came. If it stops, not for long. */
++        SC6820i_watchdog_set(5);
 +        for (i = 0; (r = SC6820i_mali_on(i)) == 1; i++)
 +            while (log_flush(seq) == 1)
 +                continue;
@@ -853,6 +855,7 @@
 +        if (r == 2)
 +            SC6820i_mali_test();
 +        SC6820i_mali_off();
++        SC6820i_watchdog_set(10);
 +        end = 8;                            /* and back to RECOVERY */
 +    }
 +    for (;;) {
@@ -1943,7 +1946,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_mali.c
 +++ work/bsd/dev/sc6820i_mali.c
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,468 @@
 +/*
 + * The graphics processor of the SC6820i: a Mali-400 with one geometry core and two pixel cores.
 + * Switched on and tried at the start: its version numbers, its address translation, and a whole screen filled with
@@ -1966,6 +1969,7 @@
 +#define MALI_BYTES      0x10000
 +#define GREG_PHYS       0x4B000000
 +#define AHB_PHYS        0x20900000
++#define AHB_REGS        0x200           /* where the clock switches begin in there */
 +#define PCTRL           0x000C          /* bit 16: the graphics PLL, bit 17: it is steady */
 +#define GEN2            0x002C          /* bits 0-1: source (0 that PLL, 1 the memory's, 400 MHz), 14-16: divider - 1 */
 +#define G3D_PWR         0x00A0          /* bit 23: off, bits 16-20: 0 once it is on */
@@ -2073,6 +2077,7 @@
 +        mem = ml_io_map(MEM, MEM_BYTES);
 +        if (!greg || !ahb || !gpu || !mem)
 +            return 0;
++        ahb += AHB_REGS;
 +        SC6820i_log("mali: before: power %x clock %x %x reset %x pll %x %x", REG(greg + G3D_PWR), REG(ahb), REG(greg + GEN2),
 +                    REG(ahb + 0x10), REG(greg + PCTRL), REG(greg + 0x50));
 +        return 1;
@@ -2085,7 +2090,7 @@
 +    case 2:
 +        clock_set(2);
 +        SC6820i_log("mali: clock %x %x", REG(ahb), REG(greg + GEN2));
-+        return 1;
++        return REG(ahb) & G3D_CLOCK ? 1 : 0;
 +    case 3:                                     /* out of reset, in case the boot loader left it there */
 +        REG(ahb + GREG_SET + 0x10) = 1u << 19;
 +        delay(100);
@@ -9117,7 +9122,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +660,128 @@
+@@ -294,6 +660,143 @@
      return 0;
  }
  
@@ -9172,6 +9177,21 @@
 +                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], d[0], d[1] / 2, d[2] / 1000, d[3], d[4] / 2,
 +                    d[5] / 1000, vm_page_free_count);
 +    }
++}
++
++/* From now on the phone restarts after this many times 2 seconds, unless something asks for more. */
++void SC6820i_watchdog_set(uint32_t pairs)
++{
++    boolean_t istate;
++
++    if (gQemu)
++        return;
++    istate = ml_set_interrupts_enabled(FALSE);
++    adi_write(WDG_LOCK, 0xE551);
++    adi_write(WDG_LOAD_HIGH, pairs);
++    adi_write(WDG_LOAD_LOW, 0);
++    adi_write(WDG_LOCK, 0x1AAE);
++    ml_set_interrupts_enabled(istate);
 +}
 +
 +void SC6820i_watchdog_feed(void)
