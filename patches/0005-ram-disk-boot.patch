@@ -8123,7 +8123,7 @@
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
-@@ -248,25 +324,313 @@
+@@ -248,25 +324,312 @@
  static void adi_write(uint32_t off, uint32_t value)
  {
      int spin = 0x100000;
@@ -8164,11 +8164,11 @@
 +
 +/*
 + * The clock in the power chip keeps running on the battery: seconds, minutes, hours and days since the first of
-+ * January of a year that depends on how the vendor's kernel was built. The one that gives a sensible date is right.
++ * January 2013.
 + */
 +uint32_t SC6820i_clock_get(void)
 +{
-+    static const uint32_t start[] = { 1325376000, 915148800 };          /* 2012, 1999 */
++    const uint32_t start = 1356998400;          /* 2013, as TWRP on this phone counts too */
 +    uint32_t s, last = 0, i, day = 0;
 +
 +    if (gQemu || !gAdiBase)
@@ -8181,19 +8181,18 @@
 +            break;
 +        last = s;
 +    }
-+    for (i = 0; i < 2; i++)
-+        if (s < 0xFFFFFFFFu - start[i] && s + start[i] > 1780000000u && s + start[i] < 2100000000u)
-+            break;
-+    SC6820i_log("clock: %u days and %u seconds, %s", day, s % 86400, i == 0 ? "from 2012" : i == 1 ? "from 1999" : "not set");
-+    return i < 2 ? s + start[i] : 0;
++    s += start;
++    i = s > 1780000000u && s < 2100000000u;
++    SC6820i_log("clock: %u days and %u seconds, %s", day, s % 86400, i ? "good" : "not set");
++    return i ? s : 0;
 +}
 +
-+/* A date set by the user is kept: the same four counters, counted from 2012 as the vendor's kernel for this phone does. */
++/* A date set by the user is kept: the same four counters, counted from 2013 as the vendor's kernel for this phone does. */
 +void SC6820i_clock_set(uint32_t s)
 +{
 +    if (gQemu || !gAdiBase || s < 1780000000u || s > 2100000000u)
 +        return;
-+    s -= 1325376000;
++    s -= 1356998400;
 +    adi_write(0xB8, 0xF00);                     /* old answers away */
 +    adi_write(0x90, s % 60);
 +    adi_write(0x94, s / 60 % 60);
@@ -8437,7 +8436,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +643,9 @@
+@@ -279,6 +642,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -8447,7 +8446,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +661,128 @@
+@@ -294,6 +660,128 @@
      return 0;
  }
  
