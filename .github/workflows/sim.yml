@@ -47,7 +47,7 @@ jobs:
           fsck.hfsplus -fn after.img && echo "FSCK OK" || echo "FSCK FAILED"
           fsck.hfsplus -fn data_after.bin && echo "DATA FSCK OK" || echo "DATA FSCK FAILED"
           mkdir -p d v; sudo mount -t hfsplus -o loop,ro data_after.bin d && sudo mount -t hfsplus -o loop,ro after.img v || true
-          sudo test -e d/.starplus && sudo diff -r --no-dereference v/private/var d | grep -vE '^Only in d|/db: ' ; [ "$(sudo cat d/mobile/Library/deep/er/file)" = kept ] && echo "DATA COPIED" || echo "DATA NOT COPIED"
+          sudo test -e d/.starplus && sudo diff -r --no-dereference v/private/var d | grep -vE '^Only in d|/db: ' || true; [ "$(sudo cat d/mobile/Library/deep/er/file)" = kept ] && echo "DATA COPIED" || echo "DATA NOT COPIED"
           sudo ls -lR d | head -30
           if [ "${{ inputs.raw }}" = 2 ]; then echo "---- log"; python tools/readlog.py after.bin $((F * 512)); fi
           echo "---- exceptions"; grep -c 'Taking exception' qemu.log || true; grep -A6 'Taking exception' qemu.log | head -60; grep -vE 'exception|^\.\.\.' qemu.log | sort | uniq -c | sort -rn | head -20

@@ -3416,7 +3416,7 @@
 +#endif
 --- base4/bsd/dev/sc6820i_wifi.c
 +++ work/bsd/dev/sc6820i_wifi.c
-@@ -0,0 +1,539 @@
+@@ -0,0 +1,562 @@
 +/*
 + * The wireless chip of the Samsung GT-S7262, a BCM4330 on the second SDIO port. This much so far: power, clock,
 + * the first commands, the chip's number, its program, and the first questions to that. Every step goes to the log.
@@ -3721,9 +3721,15 @@
 +        uint32_t n, off;
 +
 +        IOSleep(5);
-+        if (!(byte_get(0, 5) & 4))                      /* nothing to fetch */
++        i = chip_get(PART_SDIO + 0x20);                 /* what the chip has to say */
++        if (!(i & 0x200000F0))
 +            continue;
-+        (void) chip_put(PART_SDIO + 0x20, chip_get(PART_SDIO + 0x20) & 0x200000F0);
++        (void) chip_put(PART_SDIO + 0x20, i & 0x200000F0);
++        if (i & 0x80) {
++            SC6820i_log("wifi: message %x", chip_get(PART_SDIO + 0x4C));
++            (void) chip_put(PART_SDIO + 0x40, 2);       /* read */
++        }
++        (void) look_at(PART_SDIO);
 +        for (;;) {
 +            bzero(frame, sizeof(frame));
 +            if (!move(2, 0xA000, frame, 64, 1, 0))
@@ -3851,6 +3857,21 @@
 +    change(g, on ? 0 : bit, on ? bit : 0);
 +}
 +
++/* All settings the chip could depend on, to be compared with those of a system in which it answers. */
++static void show_settings(void)
++{
++    static const struct { const char *name; uint32_t from, to; } what[] = {
++        { "pin", 0, 0x340 }, { "pin", 0x3A0, 0x3C0 }, { "greg", 0, 0xA0 }, { "ahb", 0, 0x40 }, { "gpio", 0, 0x780 }, { "ana", 0x600, 0x700 } };
++    uint32_t k, at, i, v[8];
++
++    for (k = 0; k < sizeof(what) / sizeof(what[0]); k++)
++        for (at = what[k].from; at < what[k].to; at += k == 4 ? 0x80 : 32) {
++            for (i = 0; i < 8; i++)
++                v[i] = k == 5 ? SC6820i_ana(at + i * 4, 0, 0) : REG((k < 2 ? pin : k == 2 ? greg : k == 3 ? ahb : gpio) + at + (k == 4 && i > 2 ? 0x28 : i * 4));
++            SC6820i_log("set %s %x: %x %x %x %x %x %x %x %x", what[k].name, at, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
++        }
++}
++
 +void SC6820i_wifi_look(void)
 +{
 +    static const uint16_t pins[][2] = { { 0x1FC, 0x300 }, { 0x200, 0x180 }, { 0x204, 0x180 }, { 0x208, 0x180 }, { 0x20C, 0x180 }, { 0x210, 0x180 },
@@ -3879,6 +3900,7 @@
 +    (void) SC6820i_ana(LDO_SWITCH, 0x04, 0);            /* and no longer off */
 +    for (i = 0; i < sizeof(pins) / sizeof(pins[0]); i++)
 +        REG(pin + pins[i][0]) = pins[i][1];
++    REG(pin + 0x0C) = 0x7DFF00;                         /* the strong pull-ups: without them long transfers fail */
 +    /* The slow clock, 32 kHz: the chip sleeps by it. */
 +    change(greg + PCTRL, 0xFFu << 22, 0);
 +    change(greg + PLL_SCR, 3u << 12, 2u << 12);
@@ -3911,6 +3933,7 @@
 +        IOSleep(20);
 +    if (i == 10) {
 +        SC6820i_log("wifi: the chip does not answer: %x, state %x", ocr, REG(port + P_STATE));
++        show_settings();
 +        goto off;
 +    }
 +    SC6820i_log("wifi: the chip answers: %x", ocr);
