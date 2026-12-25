@@ -217,7 +217,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,770 @@
+@@ -0,0 +1,773 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. Only ios0 can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -724,7 +724,7 @@
 +extern void SC6820i_l2_on(void);
 +extern void SC6820i_rest_test(void);
 +extern void SC6820i_l2_test(void);
-+extern int SC6820i_mali_on(void);
++extern int SC6820i_mali_on(uint32_t step);
 +extern void SC6820i_mali_test(void);
 +extern void SC6820i_mali_off(void);
 +extern void SC6820i_log_profile(void);
@@ -797,7 +797,7 @@
 +
 +static void log_thread(__unused void *a, __unused wait_result_t w)
 +{
-+    uint32_t i, seq = 0, low = ~0u, at = 0, ticks = 0, longer = 0, end = disk_sim ? 25 * 4 : 420 * 4, first_done = 0;
++    uint32_t i, seq = 0, low = ~0u, at = 0, ticks = 0, longer = 0, end = disk_sim ? 25 * 4 : 420 * 4, first_done = 0, mali = 0;
 +    int r;
 +
 +    lck_mtx_lock(disk_lock);
@@ -806,6 +806,8 @@
 +
 +        if (!disk_read(log_first + i * LOG_SECTORS, 1) && !bcmp(bounce, "STARLOG1", 8))
 +            s = bounce[2];
++        else if (!bcmp(bounce, "STARMALI", 8))      /* written by the installer: a short start only to try the Mali */
++            mali = 1;
 +        if (s == 1)
 +            first_done = bounce[5];
 +        if (s > seq)
@@ -841,16 +843,17 @@
 +    SC6820i_rest_test();
 +    while (log_flush(seq) == 1)
 +        continue;
-+    if (!disk_sim) {                        /* the log is written after each part: it shows how far this came */
-+        int there = SC6820i_mali_on();
-+
++    if (mali && seq == 1 && !disk_sim) {
++        /* The log is written after each step: it shows how far this came. */
++        for (i = 0; (r = SC6820i_mali_on(i)) == 1; i++)
++            while (log_flush(seq) == 1)
++                continue;
 +        while (log_flush(seq) == 1)
 +            continue;
-+        if (there)
++        if (r == 2)
 +            SC6820i_mali_test();
 +        SC6820i_mali_off();
-+        while (log_flush(seq) == 1)
-+            continue;
++        end = 8;                            /* and back to RECOVERY */
 +    }
 +    for (;;) {
 +        while ((r = log_flush(seq)) == 1)
@@ -1940,7 +1943,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_mali.c
 +++ work/bsd/dev/sc6820i_mali.c
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,466 @@
 +/*
 + * The graphics processor of the SC6820i: a Mali-400 with one geometry core and two pixel cores.
 + * Switched on and tried at the start: its version numbers, its address translation, and a whole screen filled with
@@ -1964,7 +1967,7 @@
 +#define GREG_PHYS       0x4B000000
 +#define AHB_PHYS        0x20900000
 +#define PCTRL           0x000C          /* bit 16: the graphics PLL, bit 17: it is steady */
-+#define GEN2            0x002C          /* bits 0-1: source (0 is that PLL, 352 MHz), 14-16: divider - 1 */
++#define GEN2            0x002C          /* bits 0-1: source (0 that PLL, 1 the memory's, 400 MHz), 14-16: divider - 1 */
 +#define G3D_PWR         0x00A0          /* bit 23: off, bits 16-20: 0 once it is on */
 +#define GREG_SET        0x1000
 +#define GREG_CLR        0x2000
@@ -2013,7 +2016,7 @@
 +
 +extern void SC6820i_log(const char *fmt, ...);
 +extern uint64_t SC6820i_get_timebase(void);
-+int SC6820i_mali_on(void);
++int SC6820i_mali_on(uint32_t step);
 +void SC6820i_mali_test(void);
 +void SC6820i_mali_off(void);
 +
@@ -2035,7 +2038,7 @@
 +    boolean_t on = ml_set_interrupts_enabled(FALSE);
 +
 +    REG(ahb) &= ~G3D_CLOCK;
-+    REG(greg + GEN2) = (REG(greg + GEN2) & ~(7u << 14 | 3u)) | (divider - 1) << 14;
++    REG(greg + GEN2) = (REG(greg + GEN2) & ~(7u << 14 | 3u)) | (divider - 1) << 14 | 1;      /* the memory's PLL always runs */
 +    REG(ahb) |= G3D_CLOCK;
 +    ml_set_interrupts_enabled(on);
 +    delay(300);
@@ -2053,41 +2056,64 @@
 +    REG(greg + GREG_SET + G3D_PWR) = 1u << 23;
 +}
 +
-+/* Power, clock and the numbers of the cores. */
-+int SC6820i_mali_on(void)
++/*
++ * Power, clock and the numbers of the cores, one step at a time: a register without power or clock stops the whole
++ * bus, and the caller writes the log to the flash after each step. Returns 0 when there is nothing more to try,
++ * 1 for the next step, 2 when the Mali is ready.
++ */
++int SC6820i_mali_on(uint32_t step)
 +{
-+    uint32_t gp, pp0, pp1;
++    uint32_t v;
 +
-+    greg = ml_io_map(GREG_PHYS, 3 * PAGE_SIZE);
-+    ahb = ml_io_map(AHB_PHYS, PAGE_SIZE);
-+    gpu = ml_io_map(MALI_PHYS, MALI_BYTES);
-+    mem = ml_io_map(MEM, MEM_BYTES);
-+    if (!greg || !ahb || !gpu || !mem)
-+        return 0;
-+    SC6820i_log("mali: before: power %x clock %x %x pll %x %x", REG(greg + G3D_PWR), REG(ahb), REG(greg + GEN2),
-+                REG(greg + PCTRL), REG(greg + 0x50));
-+    REG(greg + GREG_CLR + G3D_PWR) = 1u << 23;
-+    if (!until(greg + G3D_PWR, 0x1Fu << 16, 0, 100000)) {
-+        SC6820i_log("mali: no power: %x", REG(greg + G3D_PWR));
-+        return 0;
++    switch (step) {
++    case 0:
++        greg = ml_io_map(GREG_PHYS, 3 * PAGE_SIZE);
++        ahb = ml_io_map(AHB_PHYS, 3 * PAGE_SIZE);
++        gpu = ml_io_map(MALI_PHYS, MALI_BYTES);
++        mem = ml_io_map(MEM, MEM_BYTES);
++        if (!greg || !ahb || !gpu || !mem)
++            return 0;
++        SC6820i_log("mali: before: power %x clock %x %x reset %x pll %x %x", REG(greg + G3D_PWR), REG(ahb), REG(greg + GEN2),
++                    REG(ahb + 0x10), REG(greg + PCTRL), REG(greg + 0x50));
++        return 1;
++    case 1:
++        REG(greg + GREG_CLR + G3D_PWR) = 1u << 23;
++        v = (uint32_t) until(greg + G3D_PWR, 0x1Fu << 16, 0, 100000);
++        delay(5000);
++        SC6820i_log("mali: power %x%s", REG(greg + G3D_PWR), v ? "" : ": does not come");
++        return (int) v;
++    case 2:
++        clock_set(2);
++        SC6820i_log("mali: clock %x %x", REG(ahb), REG(greg + GEN2));
++        return 1;
++    case 3:                                     /* out of reset, in case the boot loader left it there */
++        REG(ahb + GREG_SET + 0x10) = 1u << 19;
++        delay(100);
++        REG(ahb + GREG_CLR + 0x10) = 1u << 19;
++        delay(1000);
++        SC6820i_log("mali: reset done %x, now the first look inside", REG(ahb + 0x10));
++        return 1;
++    case 4:
++        SC6820i_log("mali: geometry core %x", REG(gpu + GP_VERSION));
++        return 1;
++    case 5:
++        SC6820i_log("mali: cache %x %x", REG(gpu + L2 + 4), REG(gpu + L2 + 8));
++        return 1;
++    case 6:
++        SC6820i_log("mali: switches %x", REG(gpu + PMU + 8));
++        if (REG(gpu + PMU + 8) & 0xF) {         /* the cores' own switches */
++            REG(gpu + PMU + 0x0C) = 0;
++            REG(gpu + PMU + 0x14) = 0xFFFF;
++            REG(gpu + PMU) = 0xF;
++            (void) until(gpu + PMU + 8, 0xF, 0, 100000);
++            SC6820i_log("mali: switches now %x", REG(gpu + PMU + 8));
++        }
++        return 1;
++    default:
++        v = REG(gpu + PP(0) + 0x1000);
++        SC6820i_log("mali: pixel cores %x %x", v, REG(gpu + PP(1) + 0x1000));
++        return v >> 16 == 0xCD07 ? 2 : 0;
 +    }
-+    delay(5000);
-+    REG(greg + GREG_SET + PCTRL) = 1u << 16;
-+    delay(1000);
-+    clock_set(2);
-+    SC6820i_log("mali: on: power %x clock %x %x pll %x", REG(greg + G3D_PWR), REG(ahb), REG(greg + GEN2), REG(greg + PCTRL));
-+    if (REG(gpu + PMU + 8) & 0xF) {             /* the cores' own switches */
-+        REG(gpu + PMU + 0x0C) = 0;
-+        REG(gpu + PMU + 0x14) = 0xFFFF;
-+        REG(gpu + PMU) = 0xF;
-+        (void) until(gpu + PMU + 8, 0xF, 0, 100000);
-+    }
-+    gp = REG(gpu + GP_VERSION);
-+    pp0 = REG(gpu + PP(0) + 0x1000);
-+    pp1 = REG(gpu + PP(1) + 0x1000);
-+    SC6820i_log("mali: switches %x, geometry %x, pixels %x %x, cache %x %x", REG(gpu + PMU + 8), gp, pp0, pp1,
-+                REG(gpu + L2 + 4), REG(gpu + L2 + 8));
-+    return gp >> 16 == 0x0B07 && pp0 >> 16 == 0xCD07;
 +}
 +
 +static int mmu_on(uint32_t n)
@@ -2374,7 +2400,7 @@
 +        us = draw(t[i].colour, t[i].cores, t[i].what);
 +        bad = wrong(t[i].colour, &first);
 +        SC6820i_log("mali: %d pixel cores, lists %d, %u MHz: %s in %u us, %u pixels wrong, first %x", t[i].cores, t[i].what,
-+                    352 / (uint32_t) t[i].divider, us ? "a full screen" : "NOT finished", us, bad, first);
++                    400 / (uint32_t) t[i].divider, us ? "a full screen" : "NOT finished", us, bad, first);
 +        if (!us) {                              /* a stuck core or translation starts afresh */
 +            if (!mmu_on(1) || !mmu_on(2))
 +                return;
