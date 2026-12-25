@@ -374,6 +374,16 @@ static void hand_over(char *path)
     puts_("\n*** "); puts_(path); puts_(" becomes process "); num(sys(SYS_getpid, 0, 0, 0, 0, 0, 0)); puts_(" ***\n");
     hfs[1] = hfs[2] = hfs[4] = 0xFFFFFFFFu;         /* owner, group and encoding stay as they are */
     hfs[3] = 0xFFFF;
+    /* Repairs the volume when it was not closed properly, and lets the kernel read it anew. */
+    {
+        static char fsck[] = "/sbin/fsck_hfs -y /dev/rios0";
+
+        run_line(fsck);
+        r = sys(SYS_mount, (u32)"hfs", (u32)"/", 0x10000 | 0x40000 | 1, (u32)hfs, 0, 0);
+        if (r < 0) {
+            puts_("reading it anew: error "); num(-r); puts_("\n");
+        }
+    }
     r = sys(SYS_mount, (u32)"hfs", (u32)"/", 0x10000, (u32)hfs, 0, 0);
     if (r < 0) {
         puts_("the volume stays read-only: error "); num(-r); puts_("\n");

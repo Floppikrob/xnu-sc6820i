@@ -216,7 +216,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,738 @@
+@@ -0,0 +1,756 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. Only ios0 can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -876,6 +876,22 @@
 +    thread_terminate(current_thread());
 +}
 +
++/*
++ * The volume has no journal, and nothing else writes the map of used blocks back in time: after a hard restart
++ * it did not fit the files any more. What changed goes to the flash every five seconds.
++ */
++struct sync_args;
++extern int sync(proc_t p, struct sync_args *uap, int32_t *retval);
++static void sync_thread(__unused void *a, __unused wait_result_t w)
++{
++    while (!log_done) {
++        delay_for_interval(5, 1000 * 1000 * 1000);
++        if (!log_done)
++            (void) sync(kernproc, NULL, NULL);
++    }
++    thread_terminate(current_thread());
++}
++
 +void SC6820i_disk_init(void)
 +{
 +    static int done;
@@ -931,6 +947,8 @@
 +        thread_t t;
 +
 +        if (kernel_thread_start(log_thread, NULL, &t) == KERN_SUCCESS)
++            thread_deallocate(t);
++        if (kernel_thread_start(sync_thread, NULL, &t) == KERN_SUCCESS)
 +            thread_deallocate(t);
 +    }
 +}
