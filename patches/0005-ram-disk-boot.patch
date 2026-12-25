@@ -1940,7 +1940,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_mali.c
 +++ work/bsd/dev/sc6820i_mali.c
-@@ -0,0 +1,442 @@
+@@ -0,0 +1,443 @@
 +/*
 + * The graphics processor of the SC6820i: a Mali-400 with one geometry core and two pixel cores.
 + * Switched on and tried at the start: its version numbers, its address translation, and a whole screen filled with
@@ -1956,6 +1956,7 @@
 +#include <machine/machine_routines.h>
 +
 +extern void delay(int us);
++extern vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t bytes);
 +
 +#define REG(a)          (*(volatile uint32_t *) (a))
 +#define MALI_PHYS       0x10500000
@@ -7152,15 +7153,13 @@
  	b	1b
 --- base4/osfmk/arm/armv/sc6820i_lines.s
 +++ work/osfmk/arm/armv/sc6820i_lines.s
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,51 @@
 +/*
 + * Lines of the screen with vector instructions: only registers d16 to d31 change.
 + */
 +
 +#include <arm/arch.h>
 +#include <arm/asm_help.h>
-+
-+    .fpu    neon
 +
 +/**
 + * SC6820i_widen(to, p, q, eights)
