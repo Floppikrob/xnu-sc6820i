@@ -141,10 +141,38 @@ static void memory(void)
 }
 /* ---- threads ---- */
 static volatile u32 t_self, t_port, t_func, t_arg, t_flags, t_ran, t_cthread, w_ran, w_flags, w_block, w_sleeps;
+/* Mach messages that wake a kernel queue, the way libdispatch and libxpc listen on ports. */
+struct kev64 { u32 ident, ident_hi; short filter; u16 flags; u32 fflags; u32 data[2], udata[2], ext[4]; };
+static u32 kq_task, kq_fd;
+static int kq_send(u32 port, u32 id)
+{
+    struct { u32 bits, size, remote, local, reserved, id; } m;
+    m.bits = 0x14; m.size = 24; m.remote = port; m.local = 0; m.reserved = 0; m.id = id;     /* make a send right */
+    __asm__ volatile("" : : "r"(&m) : "memory");
+    return call_(-31, (u32)&m, 0x11, 24, 0, 0, 1000, 0, 1);
+}
+/* Returns the message number, or 0xdead when nothing came in time; with rcv the kernel puts the message into buf. */
+static u32 kq_wait(int ms, u32 set, u32 flags, u32 rcv)
+{
+    static struct kev64 in, out; static u32 buf[64], ts[2], m[64]; int r;
+    memset(&in, 0, sizeof in); memset(&out, 0, sizeof out); memset(buf, 0, sizeof buf);
+    in.ident = set; in.filter = -8; in.flags = (u16)flags; in.fflags = rcv ? 6 : 0; in.ext[0] = (u32)buf; in.ext[2] = sizeof buf;
+    ts[0] = (u32)ms / 1000; ts[1] = (u32)ms % 1000 * 1000000;
+    __asm__ volatile("" : : : "memory");
+    r = sys(369, kq_fd, (u32)&in, flags ? 1 : 0, (u32)&out, 1, 0, (u32)ts);
+    __asm__ volatile("" : : : "memory");
+    if (r != 1) return r ? (u32)r : 0xdead;
+    if (out.flags & 0x4000) return 0xe0000000u | out.data[0];
+    if (rcv) return out.fflags ? out.fflags : buf[5];
+    r = call_(-31, (u32)m, 0x102, 0, sizeof m, out.data[0], 100, 0, 1);
+    __asm__ volatile("" : : : "memory");
+    return r ? (u32)r : m[5];
+}
 __attribute__((used)) void thread_c(u32 self, u32 port, u32 func, u32 arg, u32 size, u32 flags)
 {
     u32 id;
     (void)size;
+    if (func == 0x7777) { sleep_ms(300); kq_send(arg, 0x77); S4(361, 0, 0, port, 0); }
     { register u32 r0 __asm__("r0") = 0xABCD1230, r3 __asm__("r3") = 2, r12 __asm__("r12") = 0x80000000;
       __asm__ volatile("svc #0x80" : "+r"(r0), "+r"(r3), "+r"(r12) : : "r1", "r2", "lr", "cc", "memory"); }
     sleep_ms(20);
@@ -194,6 +222,33 @@ static void threads(void)
     for (i = 0; i < 400 && w_sleeps; i++) sleep_ms(10);
     w_block = 0;
 }
+static void ports(void)
+{
+    static u32 stack2[2048]; static u32 set, port[3]; u32 r; int i, mode;
+    for (mode = 0; mode < 2; mode++) {
+        puts_(mode ? "messages taken by the kernel queue itself\n" : "messages announced by the kernel queue\n");
+        kq_task = trap(-28, 0, 0, 0, 0, 0); kq_fd = (u32)S0(362);
+        r = trap(-16, kq_task, 3, (u32)&set, 0, 0); __asm__ volatile("" : : : "memory"); check_r("a port set", (int)r, !r && set);
+        for (i = 0; i < 3; i++) { r = trap(-16, kq_task, 1, (u32)&port[i], 0, 0); __asm__ volatile("" : : : "memory"); check_r("a port", (int)r, !r && port[i]); }
+        r = kq_wait(10, set, 0x85, (u32)mode); check_r("empty set, add and enable", (int)r, r == 0xdead);
+        r = trap(-22, kq_task, port[0], set, 0, 0); check_r("port into the set", (int)r, !r);
+        r = (u32)kq_send(port[0], 0x11); check_r("send", (int)r, !r);
+        r = kq_wait(1000, set, 0, (u32)mode); check_r("a waiting message is seen", (int)r, r == 0x11);
+        kq_send(port[0], 0x22);
+        r = kq_wait(1000, set, 0x84, (u32)mode); check_r("sent while switched off, seen after enabling", (int)r, r == 0x22);
+        kq_send(port[1], 0x33); trap(-22, kq_task, port[1], set, 0, 0);
+        r = kq_wait(1000, set, 0x84, (u32)mode); check_r("queued before the port joined", (int)r, r == 0x33);
+        trap(-22, kq_task, port[2], set, 0, 0);
+        sys(360, 0x7777, port[2], (u32)(stack2 + 2000), (u32)(stack2 + 2000), 0x01000000, 0, 0);
+        r = kq_wait(2000, set, 0x84, (u32)mode); check_r("a sleeping thread is woken", (int)r, r == 0x77);
+        sleep_ms(50);
+        sys(360, 0x7777, port[0], (u32)(stack2 + 2000), (u32)(stack2 + 2000), 0x01000000, 0, 0);
+        r = kq_wait(100, set, 0x84, (u32)mode); check_r("nothing yet", (int)r, r == 0xdead);
+        r = kq_wait(2000, set, 0, (u32)mode); check_r("woken the second time", (int)r, r == 0x77);
+        sleep_ms(50);
+        S1(6, kq_fd);
+    }
+}
 /* ---- the shared cache of libraries, moved by a random distance as dyld does it ---- */
 #define SLIDE 0x5000u
 static struct { u32 version, toc_offset, toc_count, entry_offset, entry_count, entry_size; u16 toc[64]; u8 entry[2][128]; } slide_info;
@@ -233,7 +288,7 @@ __attribute__((used)) void start_c(u32 *sp)
 {
     if (sp[0] == 2 && *(char *)sp[2] == 'c') exit_(*(char *)sp[4] == 'X' ? 42 : 43);
     puts_("kernel checks\n");
-    processes(); signals(); neon(); memory(); threads(); shared_cache();
+    processes(); signals(); neon(); memory(); threads(); ports(); shared_cache();
     check_r("registers survive every call", (int)lost_call, !lost_reg);
     if (lost_reg) { puts_("         register "); hex(lost_reg); puts_(" became "); hex(lost_value); puts_("\n"); }
     puts_(bad ? "SOME CHECKS FAILED\n" : "ALL CHECKS PASSED\n");
