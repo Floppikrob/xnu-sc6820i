@@ -216,7 +216,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,717 @@
+@@ -0,0 +1,738 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. Only ios0 can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -341,10 +341,22 @@
 +    return 0;
 +}
 +
++/* For the log: requests, sectors and microseconds since the last line, reading and writing. */
++extern uint64_t SC6820i_get_timebase(void);
++uint32_t SC6820i_disk_use[6];
++static void disk_used(int write, uint32_t blocks, uint32_t since)
++{
++    uint32_t *use = SC6820i_disk_use + (write ? 3 : 0);
++
++    use[0]++;
++    use[1] += blocks;
++    use[2] += (uint32_t) SC6820i_get_timebase() - since;
++}
++
 +/* Called with disk_lock held; writes the sectors in bounce. */
 +static int disk_write(uint32_t sector, uint32_t blocks)
 +{
-+    uint32_t i;
++    uint32_t i, since = (uint32_t) SC6820i_get_timebase();
 +
 +    if (disk_sim) {
 +        if (blocks > EMMC_MAX_BLOCKS || !emmc_may_write(sector, blocks) || sector < 8192
@@ -358,12 +370,15 @@
 +        printf("emmc0: write of sector %u failed, command %u, status 0x%08x\n", sector, emmc.last_cmd, emmc.last_status);
 +        return -1;
 +    }
++    disk_used(1, blocks, since);
 +    return 0;
 +}
 +
 +/* Called with disk_lock held; leaves the sectors in bounce. */
 +static int disk_read(uint32_t sector, uint32_t blocks)
 +{
++    uint32_t since = (uint32_t) SC6820i_get_timebase();
++
 +    if (disk_sim) {
 +        if (blocks > EMMC_MAX_BLOCKS || sector >= emmc.sectors || blocks > emmc.sectors - sector)
 +            return -1;
@@ -374,6 +389,7 @@
 +        printf("emmc0: read of sector %u failed, command %u, status 0x%08x\n", sector, emmc.last_cmd, emmc.last_status);
 +        return -1;
 +    }
++    disk_used(0, blocks, since);
 +    return 0;
 +}
 +
@@ -708,6 +724,7 @@
 +extern void SC6820i_rest_test(void);
 +extern void SC6820i_l2_test(void);
 +extern void SC6820i_log_profile(void);
++extern void SC6820i_log_stall(void);
 +extern void SC6820i_pulse(void);
 +extern void SC6820i_boot_cells(int set);
 +extern uint32_t SC6820i_screen_count(void);
@@ -722,14 +739,17 @@
 +
 +    if (shown == last || slot >= PIC_COUNT)
 +        return;
-+    lck_mtx_lock(disk_lock);
-+    for (i = 0; i < PIC_SECTORS; i += n) {
++    for (i = 0; i < PIC_SECTORS; i += n) {      /* programs may use the disk between the pieces */
++        int bad;
++
 +        n = PIC_SECTORS - i < EMMC_MAX_BLOCKS ? PIC_SECTORS - i : EMMC_MAX_BLOCKS;
++        lck_mtx_lock(disk_lock);
 +        SC6820i_screen_copy((uint16_t *) bounce, i * 256, n * 256);
-+        if (disk_write(log_at + LOG_TEXT + slot * PIC_SECTORS + i, n))
++        bad = disk_write(log_at + LOG_TEXT + slot * PIC_SECTORS + i, n);
++        lck_mtx_unlock(disk_lock);
++        if (bad)
 +            break;
 +    }
-+    lck_mtx_unlock(disk_lock);
 +    last = shown;
 +    pic_shown[slot] = shown;
 +}
@@ -827,7 +847,8 @@
 +        }
 +        (void) tsleep(&log_at, PZERO, "log", hz / 4);
 +        ticks++;
-+        if (ticks % 8 == 0)
++        SC6820i_log_stall();
++        if (ticks % (disk_sim ? 8 : 80) == 0)      /* 750 KB each: seldom, or programs wait for the disk */
 +            log_picture(end >= PIC_COUNT ? ticks / (end / PIC_COUNT) : ticks / 120);
 +        if (ticks % 80 == 0 && ticks < 600 * 4)
 +            SC6820i_log_profile();
@@ -5524,6 +5545,76 @@
 +}
 +
 +#endif
+--- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iNetworkStack.cpp
++++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iNetworkStack.cpp
+@@ -0,0 +1,67 @@
++/*
++ * The object that iOS asks for the names of network interfaces (en0 ...).
++ *
++ * configd opens IONetworkStack before it publishes its list of interfaces, and
++ * every program that wants the list waits until then: without this object,
++ * Settings > General > About never opened. There are no interfaces yet, so
++ * there is nothing to name.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++
++extern "C" void SC6820i_log(const char *fmt, ...);
++
++class IONetworkStack : public IOService {
++    OSDeclareDefaultStructors(IONetworkStack);
++ public:
++    virtual bool start(IOService *provider);
++};
++
++class IONetworkStackUserClient : public IOUserClient {
++    OSDeclareDefaultStructors(IONetworkStackUserClient);
++ public:
++    virtual bool start(IOService *provider);
++    virtual IOReturn clientClose(void);
++    virtual IOReturn setProperties(OSObject *properties);
++};
++
++#define super IOService
++OSDefineMetaClassAndStructors(IONetworkStack, IOService);
++
++bool IONetworkStack::start(IOService *provider)
++{
++    if (!super::start(provider))
++        return false;
++    setProperty("IOUserClientClass", "IONetworkStackUserClient");
++    registerService();
++    return true;
++}
++
++#undef super
++#define super IOUserClient
++OSDefineMetaClassAndStructors(IONetworkStackUserClient, IOUserClient);
++
++bool IONetworkStackUserClient::start(IOService *provider)
++{
++    if (!super::start(provider))
++        return false;
++    SC6820i_log("network: the list of interfaces was opened");
++    return true;
++}
++
++IOReturn IONetworkStackUserClient::clientClose(void)
++{
++    terminate();
++    return kIOReturnSuccess;
++}
++
++/* A request to name an interface: there is none. */
++IOReturn IONetworkStackUserClient::setProperties(OSObject *properties)
++{
++    return kIOReturnNoDevice;
++}
++
++#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp
 @@ -10,6 +10,7 @@
@@ -5676,7 +5767,7 @@
          * messages the kernel after the in-kernel linker has been
 --- base4/iokit/KernelConfigTables.cpp
 +++ work/iokit/KernelConfigTables.cpp
-@@ -47,6 +47,79 @@
+@@ -47,6 +47,85 @@
  "     'IOProviderClass' = IOPlatformExpertDevice;"
  "     'IOProbeScore'    = 1000:32;"
  "   },"
@@ -5703,6 +5794,12 @@
 +"     'IOProviderClass' = IOResources;"
 +"     'IOResourceMatch' = IOKit;"
 +"     'IOMatchCategory' = SC6820iAudio;"
++"   },"
++"   {"
++"     'IOClass'         = IONetworkStack;"
++"     'IOProviderClass' = IOResources;"
++"     'IOResourceMatch' = IOKit;"
++"     'IOMatchCategory' = IONetworkStack;"
 +"   },"
 +"   {"
 +"     'IOClass'         = IOCoreSurfaceRoot;"
@@ -5796,7 +5893,7 @@
  //
 --- base4/iokit/conf/files.arm
 +++ work/iokit/conf/files.arm
-@@ -16,6 +16,12 @@
+@@ -16,6 +16,13 @@
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMNMI.cpp        optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMCHRPNVRAM.cpp  optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp         optional iokitcpp
@@ -5806,6 +5903,7 @@
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iHID.cpp        optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBattery.cpp    optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp      optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iNetworkStack.cpp optional iokitcpp
  
  # libIOKit
  iokit/Kernel/IOSyncer.cpp                             optional iokitcpp
@@ -6716,7 +6814,7 @@
  #include <kern/kalloc.h>
  #include <stdarg.h>
  #include <vm/vm_kern.h>
-@@ -161,6 +163,321 @@
+@@ -161,6 +163,403 @@
   * Handle prefetch and data aborts. (EXC_BAD_ACCESS IS NOT HERE YET)
   */
  static int __abort_count = 0;
@@ -6894,6 +6992,30 @@
 +static struct spot { int pid; uint32_t pc, n; } spots[SPOTS];
 +static uint32_t spots_all, spots_idle, spots_kernel, spots_lost;
 +
++/* The same since the last line of the pulse: ticks, idle ones, and those of the programs with a low number. */
++static uint32_t pulse_all, pulse_idle, pulse_kernel, pulse_by[128];
++
++void SC6820i_busy(uint32_t *out)
++{
++    uint32_t i, k, n;
++    boolean_t s = ml_set_interrupts_enabled(FALSE);
++
++    out[0] = pulse_all;
++    out[1] = pulse_idle;
++    out[2] = pulse_kernel;
++    for (k = 0; k < 3; k++) {
++        for (n = i = 0; i < 128; i++)
++            if (pulse_by[i] > pulse_by[n])
++                n = i;
++        out[3 + k * 2] = n;
++        out[4 + k * 2] = pulse_by[n];
++        pulse_by[n] = 0;
++    }
++    bzero(pulse_by, sizeof(pulse_by));
++    pulse_all = pulse_idle = pulse_kernel = 0;
++    ml_set_interrupts_enabled(s);
++}
++
 +void SC6820i_sample(arm_saved_state_t *regs)
 +{
 +    thread_t thread = current_thread();
@@ -6902,12 +7024,18 @@
 +    uint32_t pc = user ? regs->pc & ~255u : regs->pc & ~63u, h = ((pc >> 6) * 2654435761u + pid * 40503u) >> 22, i;
 +
 +    spots_all++;
++    pulse_all++;
 +    if (thread->state & TH_IDLE) {
 +        spots_idle++;
++        pulse_idle++;
 +        return;
 +    }
-+    if (!user)
++    if (!user) {
 +        spots_kernel++;
++        pulse_kernel++;
++    }
++    if (pid >= 0)
++        pulse_by[pid < 127 ? pid : 127]++;
 +    for (i = 0; i < 16; i++) {
 +        struct spot *s = &spots[(h + i) % SPOTS];
 +
@@ -7005,6 +7133,58 @@
 +    }
 +}
 +
++/*
++ * What holds up the home screen: called four times a second. When SpringBoard's
++ * first thread is found twice at the same depth of calls, and it is not the
++ * depth at which it rests, its calls go into the log.
++ */
++void SC6820i_log_stall(void)
++{
++    static uint32_t before, logged, rest, same, lines;
++    extern queue_head_t tasks;
++    thread_t t = THREAD_NULL;
++    arm_saved_state_t *r;
++    uint32_t frame[2], fp, k;
++    char text[230];
++    size_t n = 0;
++    task_t a;
++
++    lck_mtx_lock(&tasks_threads_lock);
++    queue_iterate(&tasks, a, task_t, tasks) {
++        if (a == kernel_task || !a->bsd_info || strcmp(proc_name_address(a->bsd_info), "SpringBoard") || queue_empty(&a->threads))
++            continue;
++        t = (thread_t) queue_first(&a->threads);
++        thread_reference_internal(t);
++        break;
++    }
++    lck_mtx_unlock(&tasks_threads_lock);
++    if (t == THREAD_NULL)
++        return;
++    r = (arm_saved_state_t *) find_user_regs(t);
++    same = r->sp == before ? same + 1 : 0;
++    before = r->sp;
++    if (same >= 12)                                     /* three seconds without a change: this is how it rests */
++        rest = r->sp;
++    if (r->sp != rest && same >= 1 && r->sp != logged && lines < 400 && t->active && t->task->map) {
++        logged = r->sp;
++        lines++;
++        fp = r->r[7];
++        text[0] = 0;
++        for (k = 0; k < 22 && fp && !(fp & 3) && n < sizeof(text) - 12; k++) {
++            if (vm_map_read_user(t->task->map, fp, frame, sizeof(frame)) != KERN_SUCCESS)
++                break;
++            n += snprintf(text + n, sizeof(text) - n, " %x", frame[1]);
++            if (frame[0] <= fp)
++                break;
++            fp = frame[0];
++        }
++        SC6820i_log("STALL call %d state %x pc %x lr %x", (int) r->r[12], t->state, r->pc, r->lr);
++        SC6820i_log("%s", text);
++    } else if (r->sp == rest)
++        logged = 0;
++    thread_deallocate(t);
++}
++
 +/* Every ten seconds, six times: where the processor is and what the first program waits for. */
 +void SC6820i_diag_tick(arm_saved_state_t *regs)
 +{
@@ -7038,7 +7218,7 @@
  void sleh_abort(void *context, int reason)
  {
      uint32_t dfsr = 0, dfar = 0, ifsr = 0, ifar = 0, cpsr, exception_type =
-@@ -185,6 +502,10 @@
+@@ -185,6 +584,10 @@
          sleh_fatal_exception(arm_ctx, "sleh_abort: weird abort");
      }
  
@@ -7049,7 +7229,7 @@
      /*
       * We do not want anything entering sleh_abort recursively.
       */
-@@ -412,7 +733,7 @@
+@@ -412,7 +815,7 @@
                             arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
                             arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
                      printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -7058,7 +7238,7 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -471,7 +792,7 @@
+@@ -471,7 +874,7 @@
                             arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
                             arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
                      printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -7067,7 +7247,7 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -589,50 +910,20 @@
+@@ -589,50 +992,20 @@
                        arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                        arm_ctx->pc, arm_ctx->cpsr);
      } else if (cpsr == 0x10) {
@@ -7077,13 +7257,10 @@
 -         * Get the current thread map. 
 -         */
 -        map = thread->map;
-+        vm_map_t map = thread->map;
- 
-         /*
+-
+-        /*
 -         * Get the current instruction. Do not let the pmaps change.
-+         * VFP and NEON are off until a thread uses them. Turn them on and run
-+         * the instruction again; if they were already on, it is really undefined.
-          */
+-         */
 -        spl_t spl = splhigh();
 -        thumb_offset = (arm_ctx->cpsr & (1 << 5)) ? 1 : 0;
 -        copyin((uint8_t *) (arm_ctx->pc + thumb_offset), &instruction,
@@ -7091,14 +7268,17 @@
 -        splx(spl);
 -
 -        /* i should really fix this crap properly........ */
++        vm_map_t map = thread->map;
+ 
+         /*
+-         * Check the instruction encoding to see if it's a coprocessor instruction.
++         * VFP and NEON are off until a thread uses them. Turn them on and run
++         * the instruction again; if they were already on, it is really undefined.
+          */
+-        instruction = OSSwapInt32(instruction);
 +        if (!thread->machine.vfp_enable) {
 +            spl_t spl = splhigh();
  
--        /*
--         * Check the instruction encoding to see if it's a coprocessor instruction.
--         */
--        instruction = OSSwapInt32(instruction);
--
 -        /*
 -         * dyld's faulting one. I really just need to redo all of the VFP detection
 -         * code, which will happen one day... I just hate myself for this.
@@ -7127,7 +7307,7 @@
              return;
          }
  
-@@ -651,7 +942,7 @@
+@@ -651,7 +1024,7 @@
                 arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                 arm_ctx->pc, arm_ctx->cpsr);
          printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -7856,7 +8036,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +622,114 @@
+@@ -294,6 +622,128 @@
      return 0;
  }
  
@@ -7897,6 +8077,20 @@
 +        irq_back(cpsr);
 +    }
 +    SC6820i_log("@ %u ms fed %u left %u mode %x", now, gFeeds, left, mode);
++    {
++        extern uint32_t SC6820i_disk_use[6], vm_page_free_count;
++        extern void SC6820i_busy(uint32_t *out);
++        uint32_t b[9], d[6], i;
++
++        SC6820i_busy(b);
++        for (i = 0; i < 6; i++) {
++            d[i] = SC6820i_disk_use[i];
++            SC6820i_disk_use[i] = 0;
++        }
++        SC6820i_log("& ticks %u idle %u kernel %u; programs %u:%u %u:%u %u:%u; read %u, %u KB, %u ms; wrote %u, %u KB, %u ms; free %u pages",
++                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], d[0], d[1] / 2, d[2] / 1000, d[3], d[4] / 2,
++                    d[5] / 1000, vm_page_free_count);
++    }
 +}
 +
 +void SC6820i_watchdog_feed(void)
