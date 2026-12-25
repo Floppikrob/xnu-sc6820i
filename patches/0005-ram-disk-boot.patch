@@ -2315,11 +2315,13 @@
  #error setup_wqthread  not defined for this architecture
 --- base4/bsd/kern/syscalls.master
 +++ work/bsd/kern/syscalls.master
-@@ -670,3 +670,4 @@
+@@ -670,3 +670,6 @@
  437	AUE_NULL	ALL	{ int nosys(void); } { old shared_region_slide_np }
  438	AUE_NULL	ALL	{ int shared_region_map_and_slide_np(int fd, uint32_t count, const struct shared_file_mapping_np *mappings, uint32_t slide, uint64_t* slide_start, uint32_t slide_size) NO_SYSCALL_STUB; }
  439	AUE_NULL	ALL	{ int kas_info(int selector, void *value, size_t *size); }
 +440	AUE_NULL	ALL	{ int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, user_addr_t buffer, size_t buffersize) NO_SYSCALL_STUB; }
++441	AUE_OPEN_RWTC	ALL	{ int guarded_open_np(user_addr_t path, user_addr_t guard, u_int guardflags, int flags, int mode) NO_SYSCALL_STUB; }
++442	AUE_CLOSE	ALL	{ int guarded_close_np(int fd, user_addr_t guard) NO_SYSCALL_STUB; }
 --- base4/bsd/sys/spawn_internal.h
 +++ work/bsd/sys/spawn_internal.h
 @@ -54,6 +54,7 @@
@@ -2374,6 +2376,54 @@
  			threadsignal(th_act, ux_signal, code[0]);
  	    }
  	    if (p != NULL) 
+--- base4/bsd/vfs/vfs_syscalls.c
++++ work/bsd/vfs/vfs_syscalls.c
+@@ -3290,6 +3290,45 @@
+ 	return(open1(vfs_context_current(), &nd, uap->flags, &va, retval));
+ }
+ 
++/*
++ * iOS 6 (sqlite, used by securityd and others) opens files with a guard: a number without which
++ * the descriptor cannot be closed or copied. This only protects a program from its own mistakes,
++ * so here the guard is checked for being there and then left out.
++ */
++int
++guarded_open_np(proc_t p, struct guarded_open_np_args *uap, int32_t *retval)
++{
++	struct open_nocancel_args a;
++	uint64_t guard;
++	int error;
++
++	if ((uap->flags & O_CLOEXEC) == 0)
++		return (EINVAL);
++	if ((error = copyin(uap->guard, &guard, sizeof(guard))))
++		return (error);
++	if (guard == 0)
++		return (EINVAL);
++	bzero(&a, sizeof(a));
++	a.path = uap->path;
++	a.flags = uap->flags;
++	a.mode = uap->mode;
++	return (open_nocancel(p, &a, retval));
++}
++
++int
++guarded_close_np(proc_t p, struct guarded_close_np_args *uap, int32_t *retval)
++{
++	struct close_nocancel_args a;
++	uint64_t guard;
++	int error;
++
++	if ((error = copyin(uap->guard, &guard, sizeof(guard))))
++		return (error);
++	bzero(&a, sizeof(a));
++	a.fd = uap->fd;
++	return (close_nocancel(p, &a, retval));
++}
++
+ 
+ /*
+  * Create a special file.
 --- base4/config/IOKit.arm.exports
 +++ work/config/IOKit.arm.exports
 @@ -233,7 +233,7 @@

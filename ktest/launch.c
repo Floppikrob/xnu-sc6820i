@@ -133,12 +133,25 @@ static void sandbox(void)
     ask[0] = 0x3FFFF000u; b = (int)sys(381, (u32)"Sandbox", 2, (u32)ask, 0, 0, 0, 0);
     check_r("sandbox, bad address", b, b != 0);
 }
+/* Files with a guard, as sqlite opens them on iOS 6. */
+static void guarded(void)
+{
+    u32 guard[2] = { 0x53544152, 1 }, none[2] = { 0, 0 }; int fd, r, w;
+    fd = (int)sys(441, (u32)"/dev/null", (u32)guard, 15, 0x1000002, 0600, 0, 0);
+    check_r("guarded open", fd, fd >= 0);
+    w = (int)sys(4, (u32)fd, (u32)"x", 1, 0, 0, 0, 0);
+    r = (int)sys(442, (u32)fd, (u32)guard, 0, 0, 0, 0, 0);
+    check_r("guarded close", r, w == 1 && r == 0);
+    r = (int)sys(4, (u32)fd, (u32)"x", 1, 0, 0, 0, 0); check_r("closed for good", r, r != 1);
+    r = (int)sys(441, (u32)"/dev/null", (u32)none, 15, 0x1000002, 0600, 0, 0); check_r("no guard", r, r < 0 || r > 100);
+    r = (int)sys(441, (u32)"/dev/null", (u32)guard, 15, 2, 0600, 0, 0); check_r("no close on exec", r, r < 0 || r > 100);
+}
 __attribute__((used)) void start_c(void)
 {
     int kq, r, id[2] = { 0, 0 };
     puts_("launchd checks\n");
     kq = S0(362); check_r("kqueue", kq, kq >= 0);
-    ports(kq); children(kq); sessions(); sockets(kq); memory(); sandbox();
+    ports(kq); children(kq); sessions(); sockets(kq); memory(); sandbox(); guarded();
     r = S1(50, "root"); check_r("setlogin", r, r == 0 || r == -1); (void)id;
     puts_(bad ? "SOME LAUNCHD CHECKS FAILED\n" : "ALL LAUNCHD CHECKS PASSED\n");
     exit_(bad);
