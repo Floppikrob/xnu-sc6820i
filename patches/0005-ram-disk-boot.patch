@@ -2598,6 +2598,23 @@
  	/*
  	 * If a thread in this task has already
  	 * called exit(), then halt any others
+--- base4/bsd/kern/kern_mib.c
++++ work/bsd/kern/kern_mib.c
+@@ -278,6 +278,14 @@
+ 		bzero(dummy, sizeof(dummy));
+ 		if(!PEGetModelName(dummy,64))
+ 			return(EINVAL);
++#ifdef BOARD_CONFIG_SC6820I
++		/*
++		 * Activation is for Apple's phones, and this is none: no server knows it. The service
++		 * that asks for it leaves development boards alone, which it knows by this ending.
++		 */
++		if (!strncmp(current_proc()->p_comm, "lockdownd", sizeof(current_proc()->p_comm)))
++			strlcpy(dummy, "N88DEV", sizeof(dummy));
++#endif
+ 		dummy[64] = 0;
+ 		return(SYSCTL_OUT(req, dummy, strlen(dummy) + 1));
+ 	case HW_USERMEM:
 --- base4/bsd/kern/kern_proc.c
 +++ work/bsd/kern/kern_proc.c
 @@ -1732,6 +1732,39 @@
@@ -3117,6 +3134,224 @@
  __ZN18IOMemoryDescriptor17getVirtualSegmentEmPm
  __ZN18IOMemoryDescriptor17withAddressRangesEP14IOAddressRangemmP4task
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
+--- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBattery.cpp
++++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBattery.cpp
+@@ -0,0 +1,215 @@
++/*
++ * The battery of the Samsung GT-S7262 as iOS wants to see it: an IOPMPowerSource.
++ *
++ * The charge comes from the phone's own gauge, an STC3115 on the fourth I2C bus.
++ * It counts what flows in and out of the battery and keeps counting while the
++ * phone is off. This driver only reads it: the set-up made by the phone's own
++ * system stays as it is.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <IOKit/IOLib.h>
++#include <IOKit/pwr_mgt/IOPMPowerSource.h>
++
++extern "C" {
++void SC6820i_log(const char *fmt, ...);
++int SC6820i_simulated(void);
++int SC6820i_cable(void);
++uint64_t SC6820i_get_timebase(void);            /* microseconds */
++vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size);
++}
++
++#define REG(a) (*(volatile uint32_t *) (a))
++
++enum { kI2C3 = 0x46003000, kGlobal = 0x4B000000, kPins = 0x4C000000 };
++enum { kCtl = 0x00, kCmd = 0x04, kClkD0 = 0x08, kClkD1 = 0x0C, kReset = 0x10 };
++enum { kCtlInt = 1, kCtlIE = 8, kCtlEnable = 16 };
++enum { kAck = 1, kNoAck = 2, kWrite = 4, kRead = 8, kStop = 16, kStart = 32, kNacked = 64, kBusy = 128 };
++enum { kGauge = 0x70, kGaugeID = 0x18, kRunning = 0x10 };
++enum { kPeriod = 10000, kCriticalReads = 6 };   /* ms between readings; how many empty ones in a row count */
++
++class SC6820iBattery : public IOPMPowerSource {
++    OSDeclareDefaultStructors(SC6820iBattery);
++    vm_offset_t bus;
++    uint32_t reads, failures, empty, shown;
++    int lastPercent, lastCable;
++    const OSSymbol *fullKey, *rawKey;
++    static void thread(void *me, wait_result_t);
++    void connect(void);
++    int step(uint32_t command);
++    int transfer(uint8_t reg, uint8_t *data, uint32_t n);
++    void poll(void);
++ public:
++    virtual bool init(OSDictionary *table);
++    virtual bool start(IOService *provider);
++};
++
++#define super IOPMPowerSource
++OSDefineMetaClassAndStructors(SC6820iBattery, IOPMPowerSource);
++
++/* The parent has a set-up without a table, the driver table comes in here. */
++bool SC6820iBattery::init(OSDictionary *table)
++{
++    if (!super::init())
++        return false;
++    if (table)
++        setPropertyTable(table);
++    fullKey = OSSymbol::withCStringNoCopy("FullyCharged");
++    rawKey = OSSymbol::withCStringNoCopy("AppleRawBatteryVoltage");
++    return fullKey && rawKey;
++}
++
++void SC6820iBattery::connect(void)
++{
++    vm_offset_t global = ml_io_map(kGlobal, PAGE_SIZE), pins = ml_io_map(kPins, PAGE_SIZE);
++
++    bus = ml_io_map(kI2C3, PAGE_SIZE);
++    REG(pins + 0x2B0) = 0x188;                  /* clock and data wires: function 0, pull-up */
++    REG(pins + 0x2B4) = 0x188;
++    REG(global + 0x08) |= 1u << 31;             /* the bus gets its clock */
++    __asm__ volatile("dsb");
++    IODelay(10);
++    REG(bus + kCtl) = 0;
++    REG(bus + kReset) = 1;
++    REG(bus + kReset) = 0;
++    REG(bus + kClkD0) = 26000000 / (4 * 100000) - 1;
++    REG(bus + kClkD1) = 0;
++    REG(bus + kCtl) = kCtlEnable | kCtlIE;
++    REG(bus + kCmd) = kAck;
++    __asm__ volatile("dsb");
++}
++
++int SC6820iBattery::step(uint32_t command)
++{
++    uint64_t end = SC6820i_get_timebase() + 20000;
++    int nacked;
++
++    REG(bus + kCmd) = command;
++    __asm__ volatile("dsb");
++    while (!(REG(bus + kCtl) & kCtlInt) || (REG(bus + kCmd) & kBusy))
++        if (SC6820i_get_timebase() > end)
++            return -1;
++    nacked = (command & kWrite) && (REG(bus + kCmd) & kNacked);
++    REG(bus + kCmd) = (REG(bus + kCmd) & 0xFF00) | kAck;
++    __asm__ volatile("dsb");
++    return nacked ? -2 : 0;
++}
++
++/* Reads n bytes from a register on. */
++int SC6820iBattery::transfer(uint8_t reg, uint8_t *data, uint32_t n)
++{
++    uint32_t i;
++    int e;
++
++    if (!(e = step((kGauge << 1) << 8 | kStart | kWrite)) && !(e = step((uint32_t) reg << 8 | kWrite)) &&
++        !(e = step((kGauge << 1 | 1) << 8 | kStart | kWrite)))
++        for (i = 0; i < n && !e; i++) {
++            e = step(kRead | (i == n - 1 ? kStop | kNoAck : 0));
++            data[i] = (uint8_t) (REG(bus + kCmd) >> 8);
++        }
++    if (e) {                                    /* frees the bus */
++        REG(bus + kCmd) = kStop;
++        IODelay(100);
++        REG(bus + kReset) = 1;
++        REG(bus + kReset) = 0;
++        REG(bus + kCmd) = kAck;
++        __asm__ volatile("dsb");
++    }
++    return e;
++}
++
++/* Signed numbers of the given width, times factor / 4096. */
++static int scaled(uint32_t value, int bits, int factor)
++{
++    int v = (int) (value << (32 - bits)) >> (32 - bits);
++
++    return v * factor / 4096;
++}
++
++void SC6820iBattery::poll(void)
++{
++    uint8_t d[15], id = 0;
++    int e = 0, percent, tenth, volts, amps, cable;
++
++    if (SC6820i_simulated()) {
++        percent = 77; tenth = 770; volts = 3950; amps = 0; cable = 1;
++        d[0] = kRunning; d[10] = 25;
++    } else {
++        if ((e = transfer(0, d, sizeof(d))) || (!reads && (e = transfer(kGaugeID, &id, 1)))) {
++            if (failures++ < 5)
++                SC6820i_log("battery: gauge does not answer (%d)", e);
++            return;                             /* the last good values stay */
++        }
++        tenth = ((d[3] << 8 | d[2]) * 10 + 256) / 512;
++        amps = scaled((d[7] << 8 | d[6]) & 0x3FFF, 14, 2408);
++        volts = scaled((d[9] << 8 | d[8]) & 0xFFF, 12, 9011);
++        cable = SC6820i_cable();
++        /* As the phone's own driver does: the last 3 % reach down to 0, and below 3.4 V it goes faster. */
++        if (tenth > 1000)
++            tenth = 1000;
++        if (tenth < 5)
++            tenth = 0;
++        else if (tenth < 30)
++            tenth = (tenth - 5) * 30 / 25;
++        percent = (tenth + 5) / 10;
++    }
++    if (!reads++)
++        SC6820i_log("battery: gauge %x, mode %x, control %x, %d degrees", id, d[0], d[1], (int8_t) d[10]);
++    if (volts < 2500 || volts > 4600 || !(d[0] & kRunning)) {
++        if (failures++ < 5)
++            SC6820i_log("battery: values not usable: mode %x, %d mV, %d/10 %%", d[0], volts, tenth);
++        return;
++    }
++    cable = cable || amps > 20;
++    empty = percent < 1 && volts < 3400 && !cable ? empty + 1 : 0;
++
++    setBatteryInstalled(true);
++    setExternalConnected(cable);
++    setExternalChargeCapable(cable);
++    setIsCharging(cable && percent < 100);
++    setPSProperty(fullKey, cable && percent >= 100 ? kOSBooleanTrue : kOSBooleanFalse);
++    setAtWarnLevel(percent <= 10);
++    setAtCriticalLevel(empty >= kCriticalReads);
++    setMaxCapacity(100);
++    setCurrentCapacity(percent);
++    setVoltage(volts);
++    setAmperage(amps);
++    if (OSNumber *n = OSNumber::withNumber(volts, 32)) {
++        setPSProperty(rawKey, n);
++        n->release();
++    }
++    updateStatus();
++    if ((percent != lastPercent || cable != lastCable) && shown++ < 60)
++        SC6820i_log("battery: %d %% (%d/10), %d mV, %d mA, cable %d", percent, tenth, volts, amps, cable);
++    lastPercent = percent;
++    lastCable = cable;
++}
++
++void SC6820iBattery::thread(void *me, wait_result_t)
++{
++    SC6820iBattery *b = (SC6820iBattery *) me;
++
++    if (!SC6820i_simulated())
++        b->connect();
++    b->poll();
++    b->registerService();
++    for (;;) {
++        IOSleep(b->reads ? kPeriod : 1000);
++        b->poll();
++    }
++}
++
++bool SC6820iBattery::start(IOService *provider)
++{
++    thread_t t;
++
++    if (!super::start(provider))
++        return false;
++    lastPercent = lastCable = -1;
++    if (kernel_thread_start(&SC6820iBattery::thread, this, &t) != KERN_SUCCESS)
++        return false;
++    thread_deallocate(t);
++    return true;
++}
++
++#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
 @@ -0,0 +1,1107 @@
@@ -5008,6 +5243,20 @@
  /* The RTC sits behind the ADI bus and is not driven yet: time starts at 1970. */
  long SC6820iPE::getGMTTimeOfDay(void)
  {
+--- base4/iokit/Kernel/IOPMrootDomain.cpp
++++ work/iokit/Kernel/IOPMrootDomain.cpp
+@@ -5428,6 +5428,11 @@
+             break;
+         }
+ 
++#ifdef BOARD_CONFIG_SC6820I
++        err = 3;            // nothing could wake this phone up again yet
++        break;
++#endif
++
+         if (options == 0)
+             break;
+ 
 --- base4/iokit/Kernel/IOStartIOKit.cpp
 +++ work/iokit/Kernel/IOStartIOKit.cpp
 @@ -167,7 +167,7 @@
@@ -5021,7 +5270,7 @@
          * messages the kernel after the in-kernel linker has been
 --- base4/iokit/KernelConfigTables.cpp
 +++ work/iokit/KernelConfigTables.cpp
-@@ -47,6 +47,67 @@
+@@ -47,6 +47,73 @@
  "     'IOProviderClass' = IOPlatformExpertDevice;"
  "     'IOProbeScore'    = 1000:32;"
  "   },"
@@ -5036,6 +5285,12 @@
 +"     'IOProviderClass' = IOResources;"
 +"     'IOResourceMatch' = IOKit;"
 +"     'IOMatchCategory' = AppleMobileFileIntegrity;"
++"   },"
++"   {"
++"     'IOClass'         = SC6820iBattery;"
++"     'IOProviderClass' = IOResources;"
++"     'IOResourceMatch' = IOKit;"
++"     'IOMatchCategory' = SC6820iBattery;"
 +"   },"
 +"   {"
 +"     'IOClass'         = IOCoreSurfaceRoot;"
@@ -5129,7 +5384,7 @@
  //
 --- base4/iokit/conf/files.arm
 +++ work/iokit/conf/files.arm
-@@ -16,6 +16,10 @@
+@@ -16,6 +16,11 @@
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMNMI.cpp        optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMCHRPNVRAM.cpp  optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp         optional iokitcpp
@@ -5137,6 +5392,7 @@
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iEntitlements.cpp   optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp    optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iHID.cpp        optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBattery.cpp    optional iokitcpp
  
  # libIOKit
  iokit/Kernel/IOSyncer.cpp                             optional iokitcpp
@@ -6892,11 +7148,11 @@
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
-@@ -267,6 +343,199 @@
+@@ -267,6 +343,216 @@
      return value & 0xFFFF;
  }
  
-+/* The power button hangs on the power chip: input 3 of its block at 0x100, low while pressed. */
++/* The power button hangs on the power chip: input 3 of its block at 0x100, high while pressed. */
 +int SC6820i_power_key(int start)
 +{
 +    uint32_t cpsr, v, mask = 0, clocks = 0;
@@ -6916,7 +7172,24 @@
 +    irq_back(cpsr);
 +    if (start)
 +        SC6820i_log("keys: power block %x, mask %x, clocks %x", v, mask, clocks);
-+    return !(v & 8);
++    return (v & 8) != 0;
++}
++
++/* Input 2 of the same block: high while a cable feeds the phone. */
++int SC6820i_cable(void)
++{
++    static uint32_t shown;
++    uint32_t cpsr, v;
++
++    if (gQemu)
++        return 1;
++    cpsr = irq_off();
++    adi_write(0x104, adi_read(0x104) | 4);
++    v = adi_read(0x100);
++    irq_back(cpsr);
++    if (!shown++)
++        SC6820i_log("battery: power block %x", v);
++    return (v & 4) != 0;
 +}
 +
 +/* The next start goes to RECOVERY, also when the watchdog causes it. */
@@ -7092,7 +7365,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +548,9 @@
+@@ -279,6 +565,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -7102,7 +7375,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +566,114 @@
+@@ -294,6 +583,114 @@
      return 0;
  }
  
