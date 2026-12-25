@@ -140,7 +140,7 @@ static void memory(void)
       check_r("mach_msg to the kernel and back", r, !r && m.id == 3504); }
 }
 /* ---- threads ---- */
-static volatile u32 t_self, t_port, t_func, t_arg, t_flags, t_ran, t_cthread, w_ran, w_flags;
+static volatile u32 t_self, t_port, t_func, t_arg, t_flags, t_ran, t_cthread, w_ran, w_flags, w_block, w_sleeps;
 __attribute__((used)) void thread_c(u32 self, u32 port, u32 func, u32 arg, u32 size, u32 flags)
 {
     u32 id;
@@ -157,6 +157,7 @@ __attribute__((used)) void work_c(u32 self, u32 port, u32 stack, u32 zero, u32 f
 {
     (void)self; (void)port; (void)stack; (void)zero;
     w_flags = flags; w_ran++;
+    if (w_block && w_ran == w_block) { w_sleeps = 1; sleep_ms(3000); w_sleeps = 0; }   /* the kernel must start another one meanwhile */
     S4(368, 4, 0, 0, 0);                /* WQOPS_THREAD_RETURN */
     for (;;) ;
 }
@@ -181,6 +182,17 @@ static void threads(void)
     r = S4(368, 0x20, 0, 1, 0);        /* WQOPS_QUEUE_REQTHREADS: one thread */
     for (i = 0; i < 100 && !w_ran; i++) sleep_ms(10);
     check_r("a work queue thread runs", r, w_ran >= 1);
+    sleep_ms(50); w_block = w_ran + 1; r = S4(368, 0x20, 0, 1, 0);
+    for (i = 0; i < 100 && !w_sleeps; i++) sleep_ms(10);
+    sleep_ms(20); r = S4(368, 0x20, 0, 1, 0);
+    for (i = 0; i < 100 && w_ran == w_block; i++) sleep_ms(10);
+    check_r("a second one while the first sleeps", (int)(w_ran - w_block), w_ran > w_block && w_sleeps);
+    for (i = 0; i < 400 && w_sleeps; i++) sleep_ms(10);
+    sleep_ms(50); w_block = w_ran + 1; r = S4(368, 0x20, 0, 2, 0);
+    for (i = 0; i < 100 && w_ran < w_block + 1; i++) sleep_ms(10);
+    check_r("two asked for at once, the first sleeps", (int)(w_ran - w_block), w_ran > w_block && w_sleeps);
+    for (i = 0; i < 400 && w_sleeps; i++) sleep_ms(10);
+    w_block = 0;
 }
 /* ---- the shared cache of libraries, moved by a random distance as dyld does it ---- */
 #define SLIDE 0x5000u

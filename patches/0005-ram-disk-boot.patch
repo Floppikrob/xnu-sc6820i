@@ -1382,7 +1382,7 @@
 +}
 --- base4/bsd/dev/sc6820i_fb.c
 +++ work/bsd/dev/sc6820i_fb.c
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,306 @@
 +/*
 + * /dev/fb0: the screen of the GT-S7262 for one program at a time.
 + *
@@ -1426,7 +1426,7 @@
 +void SC6820i_screen_copy(uint16_t *to, uint32_t first, uint32_t n);
 +
 +static volatile uint32_t *frame[2];
-+static int hidden, fb_open_count;
++static int hidden, fb_open_count, ios_owner;
 +static uint32_t late;
 +static uint32_t row[FB_WIDTH];
 +static lck_mtx_t *fb_lock;
@@ -1475,8 +1475,9 @@
 +    if (minor(dev))
 +        return 0;                       /* /dev/alive leaves the screen alone */
 +    lck_mtx_lock(fb_lock);
-+    SC6820i_display(FB_CONSOLE);
-+    fb_open_count = 0;
++    if (!ios_owner)
++        SC6820i_display(FB_CONSOLE);
++    fb_open_count = ios_owner;
 +    lck_mtx_unlock(fb_lock);
 +    return 0;
 +}
@@ -1536,6 +1537,14 @@
 +
 +    if (minor(dev) && (unsigned int) cmd != FBIOALIVE)
 +        return ENOTTY;
++    if (ios_owner && ((unsigned int) cmd == FBIOFLIP || (unsigned int) cmd == FBIOBLIT)) {
++        /* iOS took the screen from this program: slow it down, it draws for nobody. */
++        if ((unsigned int) cmd == FBIOFLIP) {
++            SC6820i_watchdog_feed();
++            IOSleep(1000);
++        }
++        return EBUSY;
++    }
 +    lck_mtx_lock(fb_lock);
 +    switch ((unsigned int) cmd) {
 +    case FBIOINFO: {
@@ -1580,20 +1589,16 @@
 +
 +int SC6820i_screen_take(void)
 +{
-+    int taken = 0;
-+
 +    if (!fb_lock || !frame[1])
 +        return 0;
 +    lck_mtx_lock(fb_lock);
-+    if (!fb_open_count) {
++    if (!ios_owner) {                   /* also from a program that has it open */
++        ios_owner = 1;
 +        fb_open_count = 1;
-+        fb_clear(0);
-+        fb_clear(1);
-+        hidden = 0;
-+        taken = 1;
++        fb_clear(hidden);
 +    }
 +    lck_mtx_unlock(fb_lock);
-+    return taken;
++    return 1;
 +}
 +
 +static inline uint32_t half(uint32_t a, uint32_t b)
@@ -1636,7 +1641,8 @@
 +    SC6820i_display(FB_FRAME(hidden));
 +    hidden ^= 1;
 +    fb_wait();
-+    ios_shown++;
++    if (!ios_shown++)
++        fb_clear(hidden);               /* the bars above and below in the other frame */
 +    lck_mtx_unlock(fb_lock);
 +}
 +
