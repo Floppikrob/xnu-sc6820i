@@ -3895,7 +3895,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,699 @@
+@@ -0,0 +1,701 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -4183,6 +4183,7 @@
 +    volatile uint32_t *to = (volatile uint32_t *) ring;
 +    uint32_t now, i;
 +    uint64_t host, frames, ns;
++    AbsoluteTime when;
 +    int64_t from;
 +    bool round;
 +    boolean_t s = ml_set_interrupts_enabled(FALSE);
@@ -4196,7 +4197,8 @@
 +     */
 +    if ((round = now < last))
 +        rounds++;
-+    absolutetime_to_nanoseconds(host, &ns);
++    AbsoluteTime_to_scalar(&when) = host;
++    absolutetime_to_nanoseconds(when, &ns);
 +    frames = (uint64_t) rounds * kFrames + now;
 +    from = (int64_t) (ns - frames * 1000000000ULL / kRate);
 +    if (!begin)
@@ -4206,9 +4208,9 @@
 +    else
 +        begin += from - begin > kCreep ? kCreep : from - begin;
 +    if (round) {
-+        nanoseconds_to_absolutetime((uint64_t) begin + (uint64_t) rounds * kFrames * 1000000000ULL / kRate, &host);
++        nanoseconds_to_absolutetime((uint64_t) begin + (uint64_t) rounds * kFrames * 1000000000ULL / kRate, &when);
 +        state->sample = (uint64_t) rounds * kFrames;
-+        state->host = host;
++        state->host = AbsoluteTime_to_scalar(&when);
 +        if (rounds == 30 || rounds == 300)
 +            SC6820i_log("audio: after %u rounds the start moved by %d us", rounds, (int) ((begin - first) / 1000));
 +    }
