@@ -234,6 +234,21 @@ static void screen(void)
     for (x = 0; x < 3; x++) r = io_call(conn, 1, &id, 1, 0, 0, 0, 0, c, 0);
     y = io_call(conn, 1, &id, 1, 0, 0, 0, 0, c, 0); check_r("surface released", (int)r, r == 0 && y != 0);
 }
+/* A call with eleven words of arguments, passed as Apple's library does: seven in registers, the rest behind them on the stack. */
+int svc_long(int n, const u32 *a);
+__asm__(".text\n.arm\n.align 2\n_svc_long:\n push {r4-r8, lr}\n mov r8, #0x55\n sub sp, sp, #48\n mov r12, r0\n mov lr, r1\n"
+        " add r4, lr, #28\n ldm r4, {r0-r3}\n add r4, sp, #28\n stm r4, {r0-r3}\n ldm lr, {r0-r6}\n svc #0x80\n"
+        " rsbcs r0, r0, #0\n add sp, sp, #48\n pop {r4-r8, pc}\n");
+static void long_calls(void)
+{
+    static u32 cv[8]; u32 t0[2], t1[2]; int r, ms;
+    /* cv, waiters, woken (flag 1: none in the kernel), signals, mutex, its two words, flags, seconds (two words), nanoseconds */
+    u32 wait[11] = { (u32)cv, 0x100, 1, 0, 0, 0, 0, 0, 0, 0, 200000000 }, signal[11] = { (u32)cv, 0x100, 1, 0, 0, 0, 0, 0, 0, 0, 0 };
+    S3(116, t0, 0, 0); r = svc_long(305, wait); S3(116, t1, 0, 0); ms = (int)(t1[0] - t0[0]) * 1000 + ((int)t1[1] - (int)t0[1]) / 1000;
+    check_r("wait ends by its time limit", r, r < 0 && (-r & 0xff) == 60); check_r("after 200 ms", ms, ms >= 190 && ms < 2000);
+    r = svc_long(304, signal); check_r("signal before the wait", r, r == 2);
+    wait[8] = 5; r = svc_long(305, wait); check_r("wait finds the signal", r, r == 0x101);
+}
 /* What a program is entitled to: this one is signed with a list of its own, process 1 has none. */
 static void entitled(void)
 {
@@ -251,7 +266,7 @@ __attribute__((used)) void start_c(void)
     int kq, r, id[2] = { 0, 0 };
     puts_("launchd checks\n");
     kq = S0(362); check_r("kqueue", kq, kq >= 0);
-    ports(kq); children(kq); sessions(); sockets(kq); memory(); sandbox(); guarded(); syslog_text(); screen(); entitled();
+    ports(kq); children(kq); sessions(); sockets(kq); memory(); sandbox(); guarded(); syslog_text(); screen(); entitled(); long_calls();
     r = S1(50, "root"); check_r("setlogin", r, r == 0 || r == -1); (void)id;
     puts_(bad ? "SOME LAUNCHD CHECKS FAILED\n" : "ALL LAUNCHD CHECKS PASSED\n");
     exit_(bad);

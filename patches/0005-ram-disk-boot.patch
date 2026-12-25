@@ -115,7 +115,46 @@
  /*
   * Function:	unix_syscall
   *
-@@ -187,10 +252,23 @@
+@@ -161,23 +226,21 @@
+         shift_args = TRUE;
+     }
+ 
+-    if (callp->sy_narg) {
+-        int arg_count = callp->sy_narg;
+-        if (!shift_args) {
+-            int i;
+-            for (i = 0; i < 12; i++) {
+-                uthread->uu_arg[i] = state->r[i];
+-                if (i == (arg_count))
+-                    break;
+-            }
+-        } else {
+-            int i;
+-            for (i = 0; i < 11; i++) {
+-                uthread->uu_arg[i] = state->r[i + 1];
+-                if (i == (arg_count))
+-                    break;
+-            }
+-        }
++    /*
++     * The first seven words of the arguments are in r0-r6 (after the call's
++     * number, if that came in r0). The caller's stub has pushed four registers
++     * and left the other words where they were: behind those and the three words
++     * that it loaded into r4-r6.
++     */
++    error = 0;
++    if (callp->sy_narg > 0) {
++        int count = callp->sy_narg, first = shift_args ? 1 : 0, regs = 7 - first;
++
++        if (count > (int) (sizeof(uthread->uu_arg) / sizeof(uthread->uu_arg[0])))
++            panic("unix_syscall: call %d has %d words of arguments", code, count);
++        bcopy(&state->r[first], uthread->uu_arg, (count < regs ? count : regs) * sizeof(uint32_t));
++        if (count > regs)
++            error = copyin((user_addr_t) (state->sp + 7 * sizeof(uint32_t)), &uthread->uu_arg[regs], (count - regs) * sizeof(uint32_t));
+     }
+ 
+     /*
+@@ -187,10 +250,24 @@
      uthread->uu_rval[0] = 0;
      uthread->uu_rval[1] = 0;
  
@@ -127,7 +166,9 @@
 +        log_syscall(log_code, log_arg, 0, 0, 1);
 +#endif
      AUDIT_SYSCALL_ENTER(code, p, uthread);
-     error = (*(callp->sy_call)) (p, (void *) uthread->uu_arg, &(uthread->uu_rval[0]));
+-    error = (*(callp->sy_call)) (p, (void *) uthread->uu_arg, &(uthread->uu_rval[0]));
++    if (!error)
++        error = (*(callp->sy_call)) (p, (void *) uthread->uu_arg, &(uthread->uu_rval[0]));
      AUDIT_SYSCALL_EXIT(code, p, uthread, error);
  
 +#ifdef BOARD_CONFIG_SC6820I
@@ -139,7 +180,7 @@
  #if 0
      kprintf("SYSCALL: %s (%d, routine %p), args %p, return %x (%x, %x) pc 0x%08x\n", syscallnames[code >= NUM_SYSENT ? 63 : code], code, callp->sy_call, (void *) uthread->uu_arg, error, uthread->uu_rval[0], uthread->uu_rval[1], state->pc);
  #endif
-@@ -203,7 +281,9 @@
+@@ -203,7 +280,9 @@
          state->cpsr |= (1 << 29);  /* C-bit IIRC, turn this into a Define */
  
      if (error == ERESTART) {
@@ -150,7 +191,7 @@
      } else if(error != EJUSTRETURN) {
          if(error) {
              state->r[0] = error;
-@@ -283,9 +363,12 @@
+@@ -283,9 +362,12 @@
      AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
  
      if (error == ERESTART) {
@@ -2677,6 +2718,17 @@
  
  /* sy_funnel flags bits */
  #define FUNNEL_MASK	0x07f
+--- base4/bsd/sys/user.h
++++ work/bsd/sys/user.h
+@@ -114,7 +114,7 @@
+ #ifndef __arm__
+ 	u_int64_t uu_arg[8]; /* arguments to current system call */
+ #else
+-    u_int32_t uu_arg[8]; /* ARM uses a 32-bit syscall ABI */
++    u_int32_t uu_arg[16]; /* ARM uses a 32-bit syscall ABI; the longest call has 12 words */
+ #endif
+ 	int	*uu_ap;			/* pointer to arglist */
+     int uu_rval[2];
 --- base4/bsd/uxkern/ux_exception.c
 +++ work/bsd/uxkern/ux_exception.c
 @@ -333,6 +333,30 @@
