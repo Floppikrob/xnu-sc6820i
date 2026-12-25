@@ -8,5 +8,5 @@ for (seq, n, lost), i in sorted(found):
     t = d[o + i * 0x400000 + 512:][:n].decode('latin1')
     print('==== start %d, place %d, %d bytes, %d lost' % (seq, i, n, lost))
     if len(sys.argv) > 3: open('%s/start%d.txt' % (sys.argv[3], seq), 'w', encoding='utf-8').write(t)
-    else: print(t[:12000]); print('.......'); print(t[-30000:] if len(t) > 42000 else t[12000:])
+    else: print(t if len(t) < 400000 else t[:200000] + '\n....... CUT\n' + t[-200000:])
 if not found: print('no logs')
