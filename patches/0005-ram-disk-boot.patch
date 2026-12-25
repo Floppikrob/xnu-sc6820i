@@ -2672,7 +2672,7 @@
 +	static int lines;
 +	proc_t p = current_proc();
 +
-+	if (p && !strcmp(p->p_comm, "SpringBoard") && lines < 1500) {
++	if (p && !strcmp(p->p_comm, "SpringBoard") && lines < 60) {
 +		lines++;
 +		SC6820i_log("PS %x %s %x: %x %x %x %x", (uint32_t)current_thread(), what, addr, a, b, c, d);
 +	}
@@ -5150,6 +5150,22 @@
 +android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp8810ea/pinmap-board.h
 +android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp8810ea/regulator
 \ No newline at end of file
+--- base4/makedefs/MakeInc.def
++++ work/makedefs/MakeInc.def
+@@ -403,10 +403,10 @@
+ export CFLAGS_DEBUGX86_64 = -O0
+ export CFLAGS_PROFILEX86_64 = -O2
+ 
+-export CFLAGS_RELEASEARM = -O0
+-export CFLAGS_DEVELOPMENTARM = -O0
++export CFLAGS_RELEASEARM = -O2
++export CFLAGS_DEVELOPMENTARM = -O2
+ export CFLAGS_DEBUGARM = -O0
+-export CFLAGS_PROFILEARM = -O0
++export CFLAGS_PROFILEARM = -O2
+ 
+ export CFLAGS 	= $(CFLAGS_GEN) \
+ 		  -DMACHINE_CONFIG_$(MACHINE_CONFIG) \
 --- base4/osfmk/arm/arm_vm_init.c
 +++ work/osfmk/arm/arm_vm_init.c
 @@ -171,6 +171,7 @@
@@ -6418,6 +6434,22 @@
      ldmfd   sp, {r0-r12}
      add     sp, sp, #0x3C
      rfefd   sp!
+--- base4/osfmk/conf/Makefile.arm
++++ work/osfmk/conf/Makefile.arm
+@@ -3,10 +3,10 @@
+ # may vary.
+ #
+ 
+-export CFLAGS_RELEASEARM = -O0
+-export CFLAGS_DEVELOPMENTARM = -O0
++export CFLAGS_RELEASEARM = -O2
++export CFLAGS_DEVELOPMENTARM = -O2
+ export CFLAGS_DEBUGARM = -O0
+-export CFLAGS_PROFILEARM = -O0
++export CFLAGS_PROFILEARM = -O2
+ 
+ bcopyinout.o_SFLAGS_ADD += -no-integrated-as
+ 
 --- base4/osfmk/console/arm/serial_console.c
 +++ work/osfmk/console/arm/serial_console.c
 @@ -190,9 +190,15 @@
