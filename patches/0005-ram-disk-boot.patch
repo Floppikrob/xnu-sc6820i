@@ -4222,7 +4222,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,710 @@
+@@ -0,0 +1,730 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -4297,6 +4297,8 @@
 +    bool powered;
 +    int64_t begin, first;                                       /* nanoseconds: when frame 0 was played */
 +    uint32_t last, rounds, idle, level, muted, starts, other[kControls];
++    uint32_t loudest, atLimit, jumps, played;                   /* of the sound itself, since it was last logged */
++    int before;
 +    void turn(void);
 +    void loudness(void);
 +    void describe(void);
@@ -4501,10 +4503,10 @@
 +                REG(vbc + kOutControl), REG(dma + 4), REG(dma + kDmaState), REG(dma + kDmaUser + 4), position());
 +}
 +
-+/* The amplifier has steps of about 3 dB; the phone's own setting for this loudspeaker, 8, is the loudest. */
++/* The amplifier has steps of about 3 dB. The phone's own setting is 8, but at that loud ringtones are a little hoarse. */
 +void SC6820iAudio::loudness(void)
 +{
-+    int below = (int) kSteps - (int) level, gain = 8 - below / 4;
++    int below = (int) kSteps - (int) level, gain = 7 - below / 4;
 +    bool silent = muted || other[kDeepMute] || level == 0;
 +
 +    if (gain < 1)
@@ -4550,8 +4552,26 @@
 +        if (rounds == 5 || rounds % 30 == 0)
 +            SC6820i_log("audio: after %u rounds the start moved by %d us", rounds, (int) ((begin - first) / 1000));
 +    }
-+    for (i = last; i != now; i = i + 1 == kFrames ? 0 : i + 1)
++    for (i = last; i != now; i = i + 1 == kFrames ? 0 : i + 1) {
++        int left = (int16_t) to[i], size = left < 0 ? -left : left, jump = left - before;
++
 +        to[i] = 0;
++        before = left;
++        if (size) {
++            played++;
++            if ((uint32_t) size > loudest)
++                loudest = size;
++            if (size >= 32700)
++                atLimit++;
++            if (jump > 20000 || jump < -20000)
++                jumps++;
++        }
++    }
++    if (played >= 3 * kRate) {                                  /* a hoarse sound: is it so already when it comes? */
++        SC6820i_log("audio: 3 s of sound: loudest %u, at the limit %u, jumps %u, volume %u of %u, amplifier %x", loudest, atLimit, jumps,
++                    level, (uint32_t) kSteps, SC6820i_ana(kGain3, 0, 0) >> 4);
++        played = loudest = atLimit = jumps = 0;
++    }
 +    __asm__ volatile("dsb");
 +    last = now;
 +}

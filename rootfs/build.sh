@@ -34,6 +34,10 @@ printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple
 codesign -f -s - --digest-algorithm=sha1 --entitlements "$T/ent.plist" "$Q/test/launch"
 for f in "$Q/test/basic" "$Q/usr/lib/dyld" "$Q/test/dyn"; do file "$f"; otool -l "$f" | grep -E 'cmd LC|entryoff|  pc|r15'; done
 cp "$R/sbin/launchd" "$Q/sbin/launchd"
+# A small pack behind it, as a test of the unpacking: folders, files of odd lengths, links.
+mkdir -p "$T/pack/private/var/db" "$T/pack/test/pack/sub"; printf 12345 > "$T/pack/test/pack/five"; : > "$T/pack/test/pack/sub/empty"
+head -c 200001 "$Q/test/big" > "$T/pack/test/pack/large"; ln -s sub/empty "$T/pack/test/pack/link"
+python3 ../tools/pack.py "$Q/sbin/launchd" "$T/pack" 1
 echo "Hello from the test volume" > "$Q/etc/motd"
 printf '/test/basic\n/test/dyn hello\n/no/such/program\n/test/write\n/test/launch\n@3\n=/test/pid1\n' > "$Q/etc/starplus.run"
 printf '@2\n' > "$Q/etc/starplus.service"

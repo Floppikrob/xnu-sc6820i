@@ -362,6 +362,116 @@ static void set_up(void)
     sys(SYS_symlink, (u32)"/usr/share/zoneinfo/Europe/Kiev", (u32)zone, 0, 0, 0, 0);
 }
 
+/*
+ * Files that travel behind this program in its own file, put there by tools/pack.py: they are laid out in the volume
+ * once. The last 16 bytes of the file say where the pack begins and give its number.
+ */
+#define SYS_chmod    15
+#define SYS_chown    16
+#define SYS_mkdir    136
+#define SYS_sync     36
+enum { PACK_END, PACK_FOLDER, PACK_FILE, PACK_LINK, PACK_REMOVE };
+static int read_all(int fd, void *to, u32 n)
+{
+    char *p = to;
+    int r;
+
+    for (; n; p += r, n -= (u32)r)
+        if ((r = sys(SYS_read, (u32)fd, (u32)p, n, 0, 0, 0)) <= 0)
+            return 0;
+    return 1;
+}
+static int unpack(int fd)
+{
+    static char path[1024], target[1024];
+    static u32 piece[16384];
+    u32 h[6], left, n;                              /* kind, mode, owner, group, length, length of the path */
+    int out, r, files = 0, bad = 0;
+
+    while (read_all(fd, h, sizeof h) && h[0] != PACK_END) {
+        if (h[0] > PACK_REMOVE || h[5] >= sizeof path || !read_all(fd, path, (h[5] + 3) & ~3u))
+            return -1;
+        path[h[5]] = 0;
+        if (alive >= 0)
+            sys(SYS_ioctl, (u32)alive, FBIOALIVE, 0, 0, 0, 0);
+        r = 0;
+        if (h[0] == PACK_FOLDER) {
+            if (sys(SYS_mkdir, (u32)path, h[1] & 0777, 0, 0, 0, 0) >= 0) {
+                r = sys(SYS_chown, (u32)path, h[2], h[3], 0, 0, 0);
+                sys(SYS_chmod, (u32)path, h[1], 0, 0, 0, 0);
+            }
+        } else if (h[0] == PACK_REMOVE) {
+            sys(SYS_unlink, (u32)path, 0, 0, 0, 0, 0);
+        } else if (h[0] == PACK_LINK) {
+            if (h[4] >= sizeof target || !read_all(fd, target, (h[4] + 3) & ~3u))
+                return -1;
+            target[h[4]] = 0;
+            sys(SYS_unlink, (u32)path, 0, 0, 0, 0, 0);
+            r = sys(SYS_symlink, (u32)target, (u32)path, 0, 0, 0, 0);
+        } else {
+            sys(SYS_unlink, (u32)path, 0, 0, 0, 0, 0);
+            r = out = sys(SYS_open, (u32)path, 0x601, 0600, 0, 0, 0);       /* write, make, empty */
+            for (left = (h[4] + 3) & ~3u; left; left -= n, h[4] -= h[4] < n ? h[4] : n) {
+                n = left < sizeof piece ? left : sizeof piece;
+                if (!read_all(fd, piece, n))
+                    return -1;
+                if (r >= 0 && h[4]) {
+                    u32 want = h[4] < n ? h[4] : n;
+
+                    r = sys(SYS_write, (u32)out, (u32)piece, want, 0, 0, 0);
+                    r = r >= 0 && (u32)r != want ? -28 : r;
+                }
+            }
+            if (out >= 0) {
+                sys(SYS_close, (u32)out, 0, 0, 0, 0, 0);
+                sys(SYS_chown, (u32)path, h[2], h[3], 0, 0, 0);
+                sys(SYS_chmod, (u32)path, h[1], 0, 0, 0, 0);                /* last: the owner's change takes the s bits */
+            }
+        }
+        if (r < 0 && bad++ < 10) {
+            puts_("pack: "); puts_(path); puts_(" error "); num(-r); puts_("\n");
+        }
+        files++;
+    }
+    puts_("pack: "); num(files); puts_(" entries, "); num(bad); puts_(" bad\n");
+    return bad ? -1 : 0;
+}
+static void unpack_once(void)
+{
+    static char mark[] = "/private/var/db/starplus.pack";
+    u32 end[4], had = 0, from;
+    int size, r, fd = sys(SYS_open, (u32)"/sbin/launchd", 0, 0, 0, 0, 0);
+
+    if (fd < 0)
+        return;
+    size = sys(SYS_lseek, (u32)fd, 0, 0, 2, 0, 0);
+    if (size > 16 && sys(SYS_lseek, (u32)fd, (u32)size - 16, 0, 0, 0, 0) >= 0 && read_all(fd, end, sizeof end)
+        && end[0] == 0x52415453 && end[1] == 0x4B434150 && end[2] < (u32)size) {       /* STARPACK */
+        r = sys(SYS_open, (u32)mark, 0, 0, 0, 0, 0);
+        if (r >= 0) {
+            read_all(r, &had, 4);
+            sys(SYS_close, (u32)r, 0, 0, 0, 0, 0);
+        }
+        if (had == end[3]) {
+            puts_("pack: already laid out\n");
+        } else {
+            from = millis();
+            sys(SYS_lseek, (u32)fd, end[2], 0, 0, 0, 0);
+            if (!unpack(fd)) {
+                sys(SYS_sync, 0, 0, 0, 0, 0, 0);
+                r = sys(SYS_open, (u32)mark, 0x601, 0644, 0, 0, 0);
+                if (r >= 0) {
+                    sys(SYS_write, (u32)r, (u32)&end[3], 4, 0, 0, 0);
+                    sys(SYS_close, (u32)r, 0, 0, 0, 0, 0);
+                }
+                puts_("PACK LAID OUT in "); num((int)(millis() - from)); puts_(" ms\n");
+            } else
+                puts_("PACK FAILED\n");
+        }
+    }
+    sys(SYS_close, (u32)fd, 0, 0, 0, 0, 0);
+}
+
 /* Another program takes this one's place, with the volume writable. The loader's watchdog can be kept away
    for ten minutes only, so a child does that and then restarts the phone in the proper way. */
 static void hand_over(char *path)
@@ -389,6 +499,7 @@ static void hand_over(char *path)
         puts_("the volume stays read-only: error "); num(-r); puts_("\n");
     }
     set_up();
+    unpack_once();
     if (!fork_()) {
         for (i = 3; i < 32; i++)
             if (i != alive)
