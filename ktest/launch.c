@@ -244,7 +244,7 @@ static void long_calls(void)
     static u32 cv[8]; u32 t0[2], t1[2]; int r, ms;
     /* cv, waiters, woken (flag 1: none in the kernel), signals, mutex, its two words, flags, seconds (two words), nanoseconds */
     u32 wait[11] = { (u32)cv, 0x100, 1, 0, 0, 0, 0, 0, 0, 0, 200000000 }, signal[11] = { (u32)cv, 0x100, 1, 0, 0, 0, 0, 0, 0, 0, 0 };
-    S3(116, t0, 0, 0); r = svc_long(305, wait); S3(116, t1, 0, 0); ms = (int)(t1[0] - t0[0]) * 1000 + ((int)t1[1] - (int)t0[1]) / 1000;
+    t0[0] = (u32)S1(116, 1); t0[1] = sys_r1; r = svc_long(305, wait); t1[0] = (u32)S1(116, 1); t1[1] = sys_r1;   /* the time comes in r0 and r1 */ ms = (int)(t1[0] - t0[0]) * 1000 + ((int)t1[1] - (int)t0[1]) / 1000;
     check_r("wait ends by its time limit", r, r < 0 && (-r & 0xff) == 60); check_r("after 200 ms", ms, ms >= 190 && ms < 2000);
     r = svc_long(304, signal); check_r("signal before the wait", r, r == 2);
     wait[8] = 5; r = svc_long(305, wait); check_r("wait finds the signal", r, r == 0x101);
