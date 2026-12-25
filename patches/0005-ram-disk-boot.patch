@@ -3978,7 +3978,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,702 @@
+@@ -0,0 +1,710 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -3996,6 +3996,7 @@
 +#include <kern/clock.h>
 +
 +extern "C" {
++uint32_t SC6820i_battery_mv;
 +void SC6820i_log(const char *fmt, ...);
 +int SC6820i_simulated(void);
 +uint64_t SC6820i_get_timebase(void);            /* microseconds */
@@ -4128,7 +4129,12 @@
 +    IODelay(10);
 +    bits(global + kSoftReset, BIT(7) | BIT(9), 0);
 +    SC6820i_ana(kAnaClocks, BIT(8) | BIT(9) | BIT(10), 0);
-+    SC6820i_ana(kPmu3, 7 << 5, 0);                              /* 2.9 V: fits any charge of the battery */
++    /* The converter's supply, 2.9 to 3.8 V: as high as the battery allows, or loud sounds are cut off. As the vendor's. */
++    static const uint16_t upTo[] = { 3600, 3700, 3800, 3900, 4000, 4100, 4200 };
++
++    for (n = 0; n < 7 && SC6820i_battery_mv > upTo[n]; n++)
++        ;
++    SC6820i_ana(kPmu3, 7 << 5, n << 5);
 +    static const uint8_t order[] = { 5, 6, 4, 3, 7, 2 };        /* references and supplies */
 +    for (i = 0; i < sizeof(order); i++)
 +        SC6820i_ana(kPmu1, BIT(order[i]), ~0u);
@@ -4149,7 +4155,7 @@
 +        }
 +    }
 +    bits(vbc + kOutControl, BIT(10), 0);
-+    bits(vbc + kDigitalGain, 0xFFFF, 0x9898);                   /* on, 0x18: the phone's own setting for this loudspeaker */
++    bits(vbc + kDigitalGain, 0xFFFF, 0x1818);                   /* off: with it on loud sounds were hoarse */
 +
 +    SC6820i_ana(kClocks, BIT(4), ~0u);
 +    SC6820i_ana(kClocks, BIT(3), ~0u);
@@ -4245,6 +4251,8 @@
 +                SC6820i_ana(kPmu2, 0, 0), REG(digital + kTop), REG(digital + kDacControl), SC6820i_ana(kDac, 0, 0),
 +                SC6820i_ana(kDrive1, 0, 0), SC6820i_ana(kDrive2, 0, 0), SC6820i_ana(kDrive3, 0, 0),
 +                SC6820i_ana(kSpeakerMix, 0, 0), SC6820i_ana(kGain3, 0, 0));
++    SC6820i_log("audio: %s: battery %u mV, supply step %x, digital gain %x", when, SC6820i_battery_mv, SC6820i_ana(kPmu3, 0, 0) >> 5,
++                REG(vbc + kDigitalGain));
 +    SC6820i_log("audio: %s: block %x %x %x, mover %x %x users %x, at %u", when, REG(vbc + kBufferSize), REG(vbc + kInControl),
 +                REG(vbc + kOutControl), REG(dma + 4), REG(dma + kDmaState), REG(dma + kDmaUser + 4), position());
 +}
@@ -4683,7 +4691,7 @@
 +#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBattery.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBattery.cpp
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,217 @@
 +/*
 + * The battery of the Samsung GT-S7262 as iOS wants to see it: an IOPMPowerSource.
 + *
@@ -4698,6 +4706,7 @@
 +#include <IOKit/pwr_mgt/IOPMPowerSource.h>
 +
 +extern "C" {
++extern uint32_t SC6820i_battery_mv;     /* for the sound: how far its supply may go */
 +void SC6820i_log(const char *fmt, ...);
 +int SC6820i_simulated(void);
 +int SC6820i_cable(void);
@@ -4864,6 +4873,7 @@
 +        setPSProperty(rawKey, n);
 +        n->release();
 +    }
++    SC6820i_battery_mv = (uint32_t) volts;
 +    updateStatus();
 +    if ((percent != lastPercent || cable != lastCable) && shown++ < 60)
 +        SC6820i_log("battery: %d %% (%d/10), %d mV, %d mA, cable %d", percent, tenth, volts, amps, cable);
