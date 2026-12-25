@@ -4386,6 +4386,15 @@
          }
          else
              arm_tlb_flushID();
+@@ -1455,7 +1456,7 @@
+         pmap_ledger_credit(map, task_ledgers.wired_mem, PAGE_SIZE);
+         OSAddAtomic(+1, &map->pm_stats.wired_count);
+         phys_attribute_set(pa >> PAGE_SHIFT, PMAP_OSPTE_TYPE_WIRED);
+-    } else {
++    } else if (map->pm_stats.wired_count >= 1) {
+         /*
+          * Unwiring the mapping.
+          */
 @@ -1505,7 +1506,7 @@
       * This is because the TTBCR is set to 4kB, and all higher page table
       * address accesses will go to the kernel.
@@ -4416,7 +4425,26 @@
          kprintf("pmap_enter_options: low address 0x%08X is invalid for pmap %p\n", va, pmap);
          return KERN_INVALID_ARGUMENT;
      }
-@@ -3113,6 +3114,14 @@
+@@ -2919,8 +2920,7 @@
+                 OSAddAtomic(+1, &pmap->pm_stats.wired_count);
+                 phys_attribute_set(pa, PMAP_OSPTE_TYPE_WIRED);
+                 pmap_ledger_credit(pmap, task_ledgers.wired_mem, PAGE_SIZE);
+-            } else {
+-                assert(pmap->pm_stats.wired_count >= 1);
++            } else if (pmap->pm_stats.wired_count >= 1) {
+                 OSAddAtomic(-1, &pmap->pm_stats.wired_count);
+                 pmap_ledger_debit(pmap, task_ledgers.wired_mem, PAGE_SIZE);
+             }
+@@ -2968,7 +2968,7 @@
+                 OSAddAtomic(-1, &pmap->pm_stats.resident_count);
+             }
+ 
+-            if (phys_attribute_test(pa, PMAP_OSPTE_TYPE_WIRED)) {
++            if (phys_attribute_test(pa, PMAP_OSPTE_TYPE_WIRED) && pmap->pm_stats.wired_count >= 1) {
+                 assert(pmap->pm_stats.wired_count >= 1);
+                 OSAddAtomic(-1, &pmap->pm_stats.wired_count);
+                 phys_attribute_clear(pa, PMAP_OSPTE_TYPE_WIRED);
+@@ -3113,6 +3113,14 @@
  
   enter_options_done:
      /*
@@ -4431,6 +4459,16 @@
       * Done, now invalidate the TLB for a single page.
       */
      pmap_flush_tlbs(pmap, va, va + PAGE_SIZE);
+@@ -3373,7 +3381,8 @@
+             continue;
+ 
+         num_removed++;
+-        if (phys_attribute_test(pai, PMAP_OSPTE_TYPE_WIRED)) {
++        /* The mark belongs to the page: where another map wired it, there is nothing to count here. */
++        if (phys_attribute_test(pai, PMAP_OSPTE_TYPE_WIRED) && num_unwired < pmap->pm_stats.wired_count) {
+             phys_attribute_clear(pai, PMAP_OSPTE_TYPE_WIRED);
+             num_unwired++;
+         }
 --- base4/osfmk/arm/status.c
 +++ work/osfmk/arm/status.c
 @@ -60,6 +60,8 @@
