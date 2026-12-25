@@ -169,7 +169,7 @@ static u32 io_service(const char *match)
     master = io_msg[7];
     while (match[n]) n++;
     n++; io_msg[6] = 0; io_msg[7] = 1; io_msg[8] = 0; io_msg[9] = n; memcpy(io_msg + 10, match, n);
-    r = io_send(40 + ((n + 3) & ~3u), master, 2892, 0);
+    r = io_send(40 + ((n + 3) & ~3u), master, 2873, 0);
     return r || !(io_msg[0] >> 31) ? 0 : io_msg[7];
 }
 static u32 io_open(u32 service, u32 type)
@@ -177,7 +177,7 @@ static u32 io_open(u32 service, u32 type)
     io_msg[6] = 2; io_msg[7] = task(); io_msg[8] = 0; io_msg[9] = 19u << 16;
     io_msg[10] = 0; io_msg[11] = 0; io_msg[12] = 1u << 24 | 1u << 8;
     io_msg[13] = 0; io_msg[14] = 1; io_msg[15] = type; io_msg[16] = 0; io_msg[17] = 1; io_msg[18] = 0;
-    if (io_send(76, service, 2877, 1) || !(io_msg[0] >> 31)) return 0;
+    if (io_send(76, service, 2862, 1) || !(io_msg[0] >> 31)) return 0;
     return io_msg[7];
 }
 static u32 io_call(u32 to, u32 sel, const u32 *in, u32 nin, const void *data, u32 size, u32 *out, u32 nout, void *back, u32 room)
@@ -189,7 +189,7 @@ static u32 io_call(u32 to, u32 sel, const u32 *in, u32 nin, const void *data, u3
     for (i = 0; i < 4; i++) io_msg[k++] = 0;
     io_msg[k++] = room; io_msg[k++] = nout;
     for (i = 0; i < 4; i++) io_msg[k++] = 0;
-    if ((r = io_send(k * 4, to, 2880, 0)) || (r = io_msg[8])) return r;
+    if ((r = io_send(k * 4, to, 2865, 0)) || (r = io_msg[8])) return r;
     n = io_msg[9]; if (n > room) return 1;
     memcpy(back, io_msg + 10, n); k = 10 + (n + 3) / 4;
     for (i = 0; i < io_msg[k] && i < nout; i++) out[i] = io_msg[k + 1 + 2 * i];
@@ -225,7 +225,7 @@ static void screen(void)
     r = io_call(fb, 5, 0, 0, swap, 216, 0, 0, c, 0); check_r("swap shown", (int)r, r == 0);
     /* the refresh signal */
     port = new_port(1);
-    { u32 m[12] = { 0x80001413, 48, fb, 0, 0, 2882, 1, port, 0, 20u << 16, 0, 1 }, reply = trap(-26, 0, 0, 0, 0, 0);
+    { u32 m[12] = { 0x80001413, 48, fb, 0, 0, 2867, 1, port, 0, 20u << 16, 0, 1 }, reply = trap(-26, 0, 0, 0, 0, 0);
       u32 k[20]; memcpy(k, m, 48); k[0] = 0x80001513; k[1] = 60; k[3] = reply; k[12] = 0; k[13] = 0; k[14] = 0; r = msg_(k, 3, 60, sizeof k, reply, 0); if (!r) r = k[8]; }
     check_r("signal port", (int)r, r == 0);
     r = io_call(fb, 9, (u32[]){ 0x1234, 0x5678 }, 2, 0, 0, 0, 0, c, 0); x = take_id(port, 500); y = take_id(port, 500);
