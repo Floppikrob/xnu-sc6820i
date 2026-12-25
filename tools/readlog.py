@@ -14,7 +14,7 @@ for (seq, n, lost), i in sorted(found):
     print('==== start %d, place %d, %d bytes, %d lost' % (seq, i, n, lost))
     shown = struct.unpack('<8I', d[o + i * 0x400000 + 32:][:32]); print('pictures:', *shown)
     for k in range(8):
-        if shown[k] and seq == max(found)[0][0]: png('%s/pic%d.png' % (sys.argv[3] if len(sys.argv) > 3 else 'logs', k), d[o + i * 0x400000 + (8192 - 4800 + 600 * k) * 512:][:307200])
+        if shown[k] and seq == max(found)[0][0]: png('%s/pic%d.png' % (sys.argv[3] if len(sys.argv) > 3 else '.', k), d[o + i * 0x400000 + (8192 - 4800 + 600 * k) * 512:][:307200])
     if len(sys.argv) > 3: open('%s/start%d.txt' % (sys.argv[3], seq), 'w', encoding='utf-8').write(t)
     else: print(t if len(t) < 400000 else t[:200000] + '\n....... CUT\n' + t[-200000:])
 if not found: print('no logs')
