@@ -2597,7 +2597,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
-@@ -0,0 +1,1092 @@
+@@ -0,0 +1,1094 @@
 +/*
 + * What iOS 6 needs to show something on the Samsung GT-S7262:
 + *
@@ -3542,9 +3542,11 @@
 +{
 +    io_user_reference_t args[6];
 +    uint64_t now = mach_absolute_time(), period;
++    AbsoluteTime between;
 +    IOReturn r = kIOReturnNotOpen;
 +
-+    clock_interval_to_absolutetime_interval(16667, NSEC_PER_USEC, &period);
++    clock_interval_to_absolutetime_interval(16667, NSEC_PER_USEC, &between);
++    period = AbsoluteTime_to_scalar(&between);
 +    ticks++;
 +    args[0] = (uint32_t) ticks;
 +    args[1] = (uint32_t) (ticks >> 32);
@@ -3909,7 +3911,7 @@
  #include <kern/debug.h>
  
  class SC6820iPE : public IODTPlatformExpert {
-@@ -19,12 +20,62 @@
+@@ -19,12 +20,64 @@
      virtual const char *deleteList(void);
      virtual const char *excludeList(void);
      virtual bool getMachineName(char *name, int maxLength);
@@ -3924,6 +3926,8 @@
 + * powerd takes its power settings from the root domain, one set for each of five profiles. Without them it
 + * uses read-only ones from a file and stops while filling them up. All timers are off: the phone cannot sleep yet.
 + */
++static void present_as_iphone(IOService *root);
++
 +static void publish_power_profiles(void)
 +{
 +    static const char *const sources[] = { "AC Power", "Battery Power" };
@@ -3972,7 +3976,7 @@
  bool SC6820iPE::start(IOService * provider)
  {
      char name[64];
-@@ -38,9 +89,12 @@
+@@ -38,9 +91,12 @@
      if (getMachineName(name, sizeof(name)))
          populate_model_name(name);
  
@@ -3985,7 +3989,7 @@
      registerService();
      IOLog("SC6820iPE: platform started\n");
      return true;
-@@ -56,13 +110,34 @@
+@@ -56,13 +112,34 @@
      return "('chosen', 'memory', 'options', 'aliases', 'cpus')";
  }
  
@@ -3995,15 +3999,15 @@
 -    if (!super::getMachineName(name, maxLength))
 -        strlcpy(name, "GT-S7262", maxLength);
 +    strlcpy(name, "iPhone2,1", maxLength);
-+    return true;
-+}
-+
-+bool SC6820iPE::getModelName(char *name, int maxLength)
-+{
-+    strlcpy(name, "N88AP", maxLength);
      return true;
  }
  
++bool SC6820iPE::getModelName(char *name, int maxLength)
++{
++    strlcpy(name, "N88AP", maxLength);
++    return true;
++}
++
 +static void present_as_iphone(IOService *root)
 +{
 +    static const char names[] = "N88AP\0iPhone2,1\0AppleARM";
