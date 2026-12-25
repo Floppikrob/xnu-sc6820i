@@ -1,11 +1,12 @@
 --- base4/bsd/conf/files
 +++ work/bsd/conf/files
-@@ -151,6 +151,9 @@
+@@ -151,6 +151,10 @@
  bsd/dev/random/YarrowCoreLib/src/yarrowUtils.c		standard
  
  bsd/dev/memdev.c			standard
 +bsd/dev/sc6820i_disk.c		standard
 +bsd/dev/sc6820i_fb.c		standard
++bsd/dev/sc6820i_mali.c		standard
 +bsd/dev/sc6820i_touch.c		standard
  
  bsd/dev/unix_startup.c			standard
@@ -216,7 +217,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,756 @@
+@@ -0,0 +1,770 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. Only ios0 can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -723,6 +724,9 @@
 +extern void SC6820i_l2_on(void);
 +extern void SC6820i_rest_test(void);
 +extern void SC6820i_l2_test(void);
++extern int SC6820i_mali_on(void);
++extern void SC6820i_mali_test(void);
++extern void SC6820i_mali_off(void);
 +extern void SC6820i_log_profile(void);
 +extern void SC6820i_log_stall(void);
 +extern void SC6820i_pulse(void);
@@ -837,6 +841,17 @@
 +    SC6820i_rest_test();
 +    while (log_flush(seq) == 1)
 +        continue;
++    if (!disk_sim) {                        /* the log is written after each part: it shows how far this came */
++        int there = SC6820i_mali_on();
++
++        while (log_flush(seq) == 1)
++            continue;
++        if (there)
++            SC6820i_mali_test();
++        SC6820i_mali_off();
++        while (log_flush(seq) == 1)
++            continue;
++    }
 +    for (;;) {
 +        while ((r = log_flush(seq)) == 1)
 +            continue;
@@ -1550,7 +1565,7 @@
 +}
 --- base4/bsd/dev/sc6820i_fb.c
 +++ work/bsd/dev/sc6820i_fb.c
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,403 @@
 +/*
 + * /dev/fb0: the screen of the GT-S7262 for one program at a time.
 + *
@@ -1589,14 +1604,14 @@
 +extern void IOSleep(unsigned int ms);
 +void SC6820i_fb_init(void);
 +int SC6820i_screen_take(void);
-+void SC6820i_screen_show(const uint32_t *canvas);
++void SC6820i_screen_show(const uint32_t *canvas, const uint32_t *keep);
 +uint32_t SC6820i_screen_count(void);
 +void SC6820i_screen_copy(uint16_t *to, uint32_t first, uint32_t n);
 +
 +static volatile uint32_t *frame[2];
 +static int hidden, fb_open_count, ios_owner;
 +static uint32_t late;
-+static uint32_t row[FB_WIDTH];
++static uint32_t row[FB_WIDTH] __attribute__((aligned(64)));
 +static lck_mtx_t *fb_lock;
 +
 +static void fb_clear(int n)
@@ -1774,10 +1789,10 @@
 +    return (a & b) + (((a ^ b) & 0xFEFEFEFE) >> 1);
 +}
 +
-+/* Two pixels become three, the middle one a mixture. */
-+static void widen(volatile uint32_t *frame_row, const uint32_t *p, const uint32_t *q)
++/* Two pixels become three, the middle one a mixture. The plain way, to compare with. */
++static void widen_plain(uint32_t *to, const uint32_t *p, const uint32_t *q)
 +{
-+    uint32_t x, a, b, *to = row;            /* put together in the cache, then written in bursts */
++    uint32_t x, a, b;
 +
 +    for (x = 0; x < IOS_WIDTH; x += 2, to += 3) {
 +        a = p[x];
@@ -1790,24 +1805,119 @@
 +        to[1] = half(a, b);
 +        to[2] = b;
 +    }
-+    bcopy(row, (void *) (uintptr_t) frame_row, sizeof(row));
 +}
 +
-+void SC6820i_screen_show(const uint32_t *canvas)
++/* Eight pixels at a time. The vector unit has to be on, see lines(). */
++static void widen_fast(uint32_t *to, const uint32_t *p, const uint32_t *q)
++{
++    uint32_t n = IOS_WIDTH / 8;
++
++    if (q)
++        __asm__ volatile("1: pld [%1, #192]\n pld [%2, #192]\n"
++                         " vld2.32 {d16, d17, d18, d19}, [%1]!\n"
++                         " vld2.32 {d24, d25, d26, d27}, [%2]!\n"
++                         " vhadd.u8 q8, q8, q12\n"
++                         " vhadd.u8 q10, q9, q13\n"
++                         " vhadd.u8 q9, q8, q10\n"
++                         " vst3.32 {d16, d18, d20}, [%0]!\n"
++                         " vst3.32 {d17, d19, d21}, [%0]!\n"
++                         " subs %3, %3, #1\n bne 1b\n"
++                         : "+r"(to), "+r"(p), "+r"(q), "+r"(n) : : "cc", "memory");
++    else
++        __asm__ volatile("1: pld [%1, #192]\n"
++                         " vld2.32 {d16, d17, d18, d19}, [%1]!\n"
++                         " vmov q10, q9\n"
++                         " vhadd.u8 q9, q8, q10\n"
++                         " vst3.32 {d16, d18, d20}, [%0]!\n"
++                         " vst3.32 {d17, d19, d21}, [%0]!\n"
++                         " subs %2, %2, #1\n bne 1b\n"
++                         : "+r"(to), "+r"(p), "+r"(n) : : "cc", "memory");
++}
++
++/* One finished line goes from the cache to the picture in bursts of 64 bytes. */
++static void put_line(volatile uint32_t *frame_row)
++{
++    const uint32_t *from = row;
++    uint32_t n = sizeof(row) / 64;
++
++    __asm__ volatile("1: vldmia %0!, {d16-d23}\n vstmia %1!, {d16-d23}\n subs %2, %2, #1\n bne 1b\n"
++                     : "+r"(from), "+r"(frame_row), "+r"(n) : : "cc", "memory");
++}
++
++/* Three lines of iOS become five. */
++static void lines(volatile uint32_t *to, const uint32_t *p)
++{
++    static const uint8_t which[5][2] = { { 0, 0 }, { 0, 1 }, { 1, 0 }, { 1, 2 }, { 2, 0 } };
++    uint32_t i;
++
++    for (i = 0; i < 5; i++, to += FB_WIDTH) {
++        widen_fast(row, p + which[i][0] * IOS_WIDTH, which[i][1] ? p + which[i][1] * IOS_WIDTH : NULL);
++        put_line(to);
++    }
++}
++
++extern void save_vfp_context(thread_t thread);
++extern uint32_t vfp_enable_exception(boolean_t enable);
++
++/*
++ * The vector unit's registers belong to programs. This thread's own are put away first; after that the unit is on
++ * only while nothing can interrupt, so nobody else's registers are ever in it.
++ */
++static boolean_t vector_begin(void)
++{
++    boolean_t on = ml_set_interrupts_enabled(FALSE);
++
++    vfp_enable_exception(TRUE);
++    return on;
++}
++
++static void vector_end(boolean_t on)
++{
++    vfp_enable_exception(FALSE);
++    ml_set_interrupts_enabled(on);
++}
++
++/* Both ways have to give the same line. */
++static int widen_test(void)
++{
++    static uint32_t in[2][IOS_WIDTH], good[FB_WIDTH];
++    uint32_t i, k, seed = 1;
++    boolean_t on;
++
++    for (i = 0; i < 2 * IOS_WIDTH; i++)
++        in[i / IOS_WIDTH][i % IOS_WIDTH] = seed = seed * 1664525 + 1013904223;
++    for (k = 0; k < 2; k++) {
++        widen_plain(good, in[0], k ? in[1] : NULL);
++        save_vfp_context(current_thread());
++        on = vector_begin();
++        widen_fast(row, in[0], k ? in[1] : NULL);
++        vector_end(on);
++        if (memcmp(good, row, sizeof(row)))
++            return 0;
++    }
++    return 1;
++}
++
++/* keep: a copy that stays, for the pictures in the log. */
++void SC6820i_screen_show(const uint32_t *canvas, const uint32_t *keep)
 +{
 +    volatile uint32_t *to;
 +    uint32_t y;
 +
 +    lck_mtx_lock(fb_lock);
 +    fb_wait();                              /* until the panel has let go of the frame drawn on now */
-+    ios_canvas = canvas;
++    ios_canvas = keep;
++    save_vfp_context(current_thread());
 +    to = frame[hidden];
 +    for (y = 0; y < IOS_HEIGHT; y += 3, canvas += 3 * IOS_WIDTH, to += 5 * FB_WIDTH) {
-+        widen(to, canvas, NULL);
-+        widen(to + FB_WIDTH, canvas, canvas + IOS_WIDTH);
-+        widen(to + 2 * FB_WIDTH, canvas + IOS_WIDTH, NULL);
-+        widen(to + 3 * FB_WIDTH, canvas + IOS_WIDTH, canvas + 2 * IOS_WIDTH);
-+        widen(to + 4 * FB_WIDTH, canvas + 2 * IOS_WIDTH, NULL);
++        boolean_t on;
++
++        /* The picture may be a program's memory that has to be fetched first: not while interrupts are off. */
++        (void) *(const volatile uint32_t *) canvas;
++        (void) *(const volatile uint32_t *) (canvas + 3 * IOS_WIDTH - 1);
++        on = vector_begin();
++        lines(to, canvas);
++        vector_end(on);
 +    }
 +    __asm__ volatile("dsb");
 +    SC6820i_display(FB_FRAME(hidden));
@@ -1855,7 +1965,296 @@
 +    }
 +    (void) devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "fb0");
 +    (void) devfs_make_node(makedev(major, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "alive");
-+    printf("fb0: %dx%d, two frames\n", FB_WIDTH, FB_HEIGHT);
++    printf("fb0: %dx%d, two frames, fast lines %s\n", FB_WIDTH, FB_HEIGHT, widen_test() ? "OK" : "FAILED");
++}
++
++#endif /* BOARD_CONFIG_SC6820I */
+--- base4/bsd/dev/sc6820i_mali.c
++++ work/bsd/dev/sc6820i_mali.c
+@@ -0,0 +1,286 @@
++/*
++ * The graphics processor of the SC6820i: a Mali-400 with one geometry core and two pixel cores.
++ * Switched on and tried at the start: its version numbers, its address translation, and a whole screen filled with
++ * a colour by the pixel cores.
++ *
++ * The register numbers and the layout of a job are those of the open Lima driver (MIT, Copyright 2017-2019 Qiang Yu).
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <libkern/libkern.h>
++#include <machine/machine_routines.h>
++
++extern void delay(int us);
++
++#define REG(a)          (*(volatile uint32_t *) (a))
++#define MALI_PHYS       0x10500000
++#define MALI_BYTES      0x10000
++#define GREG_PHYS       0x4B000000
++#define AHB_PHYS        0x20900000
++#define PCTRL           0x000C          /* bit 16: the graphics PLL, bit 17: it is steady */
++#define GEN2            0x002C          /* bits 0-1: source (0 is that PLL, 352 MHz), 14-16: divider - 1 */
++#define G3D_PWR         0x00A0          /* bit 23: off, bits 16-20: 0 once it is on */
++#define GREG_SET        0x1000
++#define GREG_CLR        0x2000
++#define G3D_CLOCK       (1u << 21)
++
++/* Inside the Mali */
++#define GP_VERSION      0x006C
++#define L2              0x1000
++#define PMU             0x2000
++#define MMU(n)          (0x3000 + (n) * 0x1000)     /* 0 geometry, 1 and 2 pixels */
++#define PP(n)           (0x8000 + (n) * 0x2000)
++
++/* Memory for both sides: above the ring of the sound, not cached. The Mali sees it at the same addresses. */
++#define MEM             0x9F700000
++#define MEM_BYTES       0x00200000
++#define SEEN            0x9F400000      /* what the Mali may reach at all: 8 MB from here */
++#define DIR             0x0000
++#define TABLES          0x1000          /* 2 pages */
++#define STATE           0x3000
++#define PROGRAM         0x3040
++#define EMPTY           0x3080
++#define LIST(n)         (0x4000 + (n) * 0x4000)
++#define STACK           0xC000
++#define TARGET          0x10000
++#define WIDTH           480
++#define HEIGHT          800
++
++extern void SC6820i_log(const char *fmt, ...);
++extern uint64_t SC6820i_get_timebase(void);
++int SC6820i_mali_on(void);
++void SC6820i_mali_test(void);
++void SC6820i_mali_off(void);
++
++static vm_offset_t gpu, mem, greg, ahb;
++
++/* Waits until (register & mask) == value, at most us microseconds. */
++static int until(vm_offset_t reg, uint32_t mask, uint32_t value, uint32_t us)
++{
++    uint32_t start = (uint32_t) SC6820i_get_timebase();
++
++    while ((REG(reg) & mask) != value)
++        if ((uint32_t) SC6820i_get_timebase() - start > us)
++            return 0;
++    return 1;
++}
++
++static void clock_set(uint32_t divider)
++{
++    boolean_t on = ml_set_interrupts_enabled(FALSE);
++
++    REG(ahb) &= ~G3D_CLOCK;
++    REG(greg + GEN2) = (REG(greg + GEN2) & ~(7u << 14 | 3u)) | (divider - 1) << 14;
++    REG(ahb) |= G3D_CLOCK;
++    ml_set_interrupts_enabled(on);
++    delay(300);
++}
++
++void SC6820i_mali_off(void)
++{
++    boolean_t on;
++
++    if (!greg)
++        return;
++    on = ml_set_interrupts_enabled(FALSE);
++    REG(ahb) &= ~G3D_CLOCK;
++    ml_set_interrupts_enabled(on);
++    REG(greg + GREG_SET + G3D_PWR) = 1u << 23;
++}
++
++/* Power, clock and the numbers of the cores. */
++int SC6820i_mali_on(void)
++{
++    uint32_t gp, pp0, pp1;
++
++    greg = ml_io_map(GREG_PHYS, 3 * PAGE_SIZE);
++    ahb = ml_io_map(AHB_PHYS, PAGE_SIZE);
++    gpu = ml_io_map(MALI_PHYS, MALI_BYTES);
++    mem = ml_io_map(MEM, MEM_BYTES);
++    if (!greg || !ahb || !gpu || !mem)
++        return 0;
++    SC6820i_log("mali: before: power %x clock %x %x pll %x %x", REG(greg + G3D_PWR), REG(ahb), REG(greg + GEN2),
++                REG(greg + PCTRL), REG(greg + 0x50));
++    REG(greg + GREG_CLR + G3D_PWR) = 1u << 23;
++    if (!until(greg + G3D_PWR, 0x1Fu << 16, 0, 100000)) {
++        SC6820i_log("mali: no power: %x", REG(greg + G3D_PWR));
++        return 0;
++    }
++    delay(5000);
++    REG(greg + GREG_SET + PCTRL) = 1u << 16;
++    delay(1000);
++    clock_set(2);
++    SC6820i_log("mali: on: power %x clock %x %x pll %x", REG(greg + G3D_PWR), REG(ahb), REG(greg + GEN2), REG(greg + PCTRL));
++    if (REG(gpu + PMU + 8) & 0xF) {             /* the cores' own switches */
++        REG(gpu + PMU + 0x0C) = 0;
++        REG(gpu + PMU + 0x14) = 0xFFFF;
++        REG(gpu + PMU) = 0xF;
++        (void) until(gpu + PMU + 8, 0xF, 0, 100000);
++    }
++    gp = REG(gpu + GP_VERSION);
++    pp0 = REG(gpu + PP(0) + 0x1000);
++    pp1 = REG(gpu + PP(1) + 0x1000);
++    SC6820i_log("mali: switches %x, geometry %x, pixels %x %x, cache %x %x", REG(gpu + PMU + 8), gp, pp0, pp1,
++                REG(gpu + L2 + 4), REG(gpu + L2 + 8));
++    return gp >> 16 == 0x0B07 && pp0 >> 16 == 0xCD07;
++}
++
++static int mmu_on(uint32_t n)
++{
++    vm_offset_t m = gpu + MMU(n);
++    uint32_t seen;
++
++    REG(m) = 0xCAFEBABE;
++    seen = REG(m);
++    REG(m + 8) = 6;                             /* reset */
++    if (seen != 0xCAFEB000 || !until(m, ~0u, 0, 1000)) {
++        SC6820i_log("mali: translation %u does not answer: %x %x", n, seen, REG(m));
++        return 0;
++    }
++    REG(m + 0x1C) = 0;
++    REG(m) = MEM + DIR;
++    REG(m + 8) = 4;                             /* forget old entries */
++    REG(m + 8) = 0;                             /* on */
++    return until(m + 4, 1, 1, 1000);
++}
++
++static int pp_reset(uint32_t n)
++{
++    vm_offset_t p = gpu + PP(n);
++
++    REG(p + 0x1028) = 0;
++    REG(p + 0x1024) = 0x1FFF;
++    REG(p + 0x100C) = 1u << 7;
++    if (!until(p + 0x1020, 1u << 12, 1u << 12, 10000))
++        return 0;
++    REG(p + 0x1024) = 0x1FFF;
++    return 1;
++}
++
++/* Fills the target, each pixel core half of the tiles. Returns microseconds, 0 if it did not end well. */
++static uint32_t fill(uint32_t colour, int cores, int call)
++{
++    static const struct { uint16_t at; uint32_t value; } same[] = {
++        { 0x04, MEM + STATE }, { 0x0C, 2 }, { 0x10, 0xFFFFFF }, { 0x14, 0 }, { 0x2C, HEIGHT - 1 }, { 0x28, WIDTH - 1 },
++        { 0x34, 0 }, { 0x38, 0 }, { 0x3C, 0 }, { 0x40, 1 }, { 0x44, HEIGHT * 2 - 1 }, { 0x48, 0x77 }, { 0x4C, 1 }, { 0x50, 0 },
++        { 0x54, 0xE0C }, { 0x58, 0x8888 },
++        { 0x100, 2 }, { 0x104, MEM + TARGET }, { 0x108, 3 }, { 0x10C, 0 }, { 0x110, 0 }, { 0x114, WIDTH * 4 / 8 }, { 0x118, 0 },
++        { 0x11C, 0 }, { 0x120, 0 }, { 0x200, 0 }, { 0x300, 0 } };
++    uint32_t at[2] = { 0, 0 }, x, y, i, k, start, took, good = 1;
++
++    for (y = 0; y < HEIGHT / 16; y++)
++        for (x = 0; x < WIDTH / 16; x++) {
++            volatile uint32_t *l;
++
++            k = cores == 2 ? (x + y) & 1 : 0;
++            l = (volatile uint32_t *) (mem + LIST(k)) + at[k];
++            l[0] = 0;
++            l[1] = 0xB8000000 | x | y << 8;
++            if (call) {
++                l[2] = 0xE0000002 | (((MEM + EMPTY) >> 3) & ~0xE0000003u);
++                l[3] = 0xB0000000;
++            }
++            at[k] += call ? 4 : 2;
++            if (at[k] * 4 + 16 > 0x4000)
++                return 0;
++        }
++    for (k = 0; k < 2; k++) {
++        volatile uint32_t *l = (volatile uint32_t *) (mem + LIST(k)) + at[k];
++
++        l[0] = 0;
++        l[1] = 0xBC000000;
++        l[2] = l[3] = 0;
++    }
++    for (k = 0; k < (uint32_t) cores; k++) {
++        vm_offset_t p = gpu + PP(k);
++
++        if (!pp_reset(k)) {
++            SC6820i_log("mali: pixel core %u does not reset: %x %x", k, REG(p + 0x1020), REG(p + 0x1008));
++            return 0;
++        }
++        for (i = 0; i < sizeof(same) / sizeof(same[0]); i++)
++            REG(p + same[i].at) = same[i].value;
++        for (i = 0; i < 4; i++)
++            REG(p + 0x18 + i * 4) = colour;
++        REG(p) = MEM + LIST(k);
++        REG(p + 0x30) = MEM + STACK;
++    }
++    REG(gpu + L2 + 0x10) = 1;                   /* its cache forgets the last job */
++    (void) until(gpu + L2 + 8, 1, 0, 1000);
++    __asm__ volatile("dsb");
++    start = (uint32_t) SC6820i_get_timebase();
++    for (k = 0; k < (uint32_t) cores; k++)
++        REG(gpu + PP(k) + 0x100C) = 1u << 6;
++    for (k = 0; k < (uint32_t) cores; k++)
++        good &= (uint32_t) until(gpu + PP(k) + 0x1020, 1, 1, 200000);
++    took = (uint32_t) SC6820i_get_timebase() - start;
++    for (k = 0; k < (uint32_t) cores; k++)
++        if (!good || (REG(gpu + PP(k) + 0x1020) & 0xF18)) {
++            vm_offset_t p = gpu + PP(k), m = gpu + MMU(k + 1);
++
++            SC6820i_log("mali: pixel core %u: state %x events %x at %x of %x bus %x, translation %x event %x address %x", k,
++                        REG(p + 0x1008), REG(p + 0x1020), REG(p + 0x1004), MEM + LIST(k), REG(p + 0x1050), REG(m + 4), REG(m + 0x14),
++                        REG(m + 0x0C));
++            good = 0;
++        }
++    return good ? (took ? took : 1) : 0;
++}
++
++static uint32_t wrong(uint32_t colour, uint32_t *first)
++{
++    volatile uint32_t *t = (volatile uint32_t *) (mem + TARGET);
++    uint32_t i, n = 0;
++
++    for (i = 0; i < WIDTH * HEIGHT; i++)
++        if (t[i] != colour && !n++)
++            *first = t[i];
++    return n;
++}
++
++void SC6820i_mali_test(void)
++{
++    static const uint32_t clear[8] = { 0x00020425, 0x0000000C, 0x01E007CF, 0xB0000000, 0x000005F5, 0, 0, 0 };
++    static const struct { uint32_t colour; int cores, call, divider; } t[] = {
++        { 0xFF204060, 1, 0, 2 }, { 0xFF604020, 1, 1, 2 }, { 0xFF306090, 2, 0, 2 }, { 0xFF906030, 2, 1, 2 }, { 0xFF80C040, 2, 0, 1 },
++        { 0xFF40C080, 2, 1, 1 } };
++    volatile uint32_t *w = (volatile uint32_t *) mem;
++    uint32_t i;
++
++    for (i = 0; i < (TARGET + WIDTH * HEIGHT * 4) / 4; i++)
++        w[i] = 0;
++    for (i = 0; i < 2; i++)
++        w[(DIR >> 2) + (SEEN >> 22) + i] = (MEM + TABLES + i * 0x1000) | 1;
++    for (i = 0; i < 2048; i++)
++        w[(TABLES >> 2) + i] = (SEEN + i * 0x1000) | 7;     /* there, read, write */
++    w[(STATE >> 2) + 8] = 0xF008;
++    w[(STATE >> 2) + 9] = MEM + PROGRAM;
++    w[(STATE >> 2) + 13] = 0x100;
++    for (i = 0; i < 8; i++)
++        w[(PROGRAM >> 2) + i] = clear[i];
++    w[(EMPTY >> 2) + 1] = 0xBC000000;
++    __asm__ volatile("dsb");
++    REG(gpu + L2 + 0x10) = 1;
++    (void) until(gpu + L2 + 8, 1, 0, 1000);
++    REG(gpu + L2 + 0x18) = 0x1C;
++    REG(gpu + L2 + 0x1C) = 3;
++    if (!mmu_on(1) || !mmu_on(2))
++        return;
++    SC6820i_log("mali: translation on: %x %x", REG(gpu + MMU(1) + 4), REG(gpu + MMU(2) + 4));
++    for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
++        uint32_t us, bad, first = 0;
++
++        clock_set((uint32_t) t[i].divider);
++        us = fill(t[i].colour, t[i].cores, t[i].call);
++        bad = wrong(t[i].colour, &first);
++        SC6820i_log("mali: %d pixel cores, lists %d, %u MHz: %s in %u us, %u pixels wrong, first %x", t[i].cores, t[i].call,
++                    352 / (uint32_t) t[i].divider, us ? "a full screen" : "NOT finished", us, bad, first);
++        if (!us) {                              /* a stuck core or translation starts afresh */
++            if (!mmu_on(1) || !mmu_on(2))
++                return;
++        }
++    }
 +}
 +
 +#endif /* BOARD_CONFIG_SC6820I */
@@ -4158,7 +4557,7 @@
 +#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
-@@ -0,0 +1,1107 @@
+@@ -0,0 +1,1128 @@
 +/*
 + * What iOS 6 needs to show something on the Samsung GT-S7262:
 + *
@@ -4186,7 +4585,7 @@
 +extern "C" {
 +void SC6820i_log(const char *fmt, ...);
 +int SC6820i_screen_take(void);
-+void SC6820i_screen_show(const uint32_t *canvas);
++void SC6820i_screen_show(const uint32_t *canvas, const uint32_t *keep);
 +uint64_t SC6820i_get_timebase(void);
 +}
 +
@@ -4890,7 +5289,8 @@
 +    uint32_t *canvas;
 +    SC6820iSurface *screen, *layer[3];
 +    Rect from[3], to[3];
-+    uint32_t background, frames, swaps, taken, timed, drawing, showing, first;
++    uint32_t background, frames, swaps, taken, timed, drawing, showing, first, kept;
++    const uint32_t *whole(void);
 +
 +    void draw(int i);
 +    void selfTest(void);
@@ -4986,8 +5386,23 @@
 +    }
 +}
 +
++/* One picture of the right size and kind on the whole screen needs no copy. */
++const uint32_t *AppleCLCD::whole(void)
++{
++    SC6820iSurface *s = layer[0];
++    const uint8_t *p;
++
++    if (!s || layer[1] || layer[2] || s->planes || s->bytes != 4 || s->row != kWidth * 4 || (s->offset & 7)
++        || s->width < kWidth || s->height < kHeight || from[0].x || from[0].y || to[0].x || to[0].y || from[0].w != kWidth
++        || from[0].h != kHeight || to[0].w != kWidth || to[0].h != kHeight
++        || (uint64_t) s->offset + kWidth * kHeight * 4 > s->size || !(p = s->pixels()) || ((uintptr_t) p & 7))
++        return NULL;
++    return (const uint32_t *) (p + s->offset);
++}
++
 +IOReturn AppleCLCD::endSwap(const Swap *w)
 +{
++    const uint32_t *direct;
 +    IOCoreSurfaceRoot *root = IOCoreSurfaceRoot::root;
 +    uint32_t bits = w->changed | w->enabled, t[3];
 +    IOReturn r = kIOReturnSuccess;
@@ -5010,17 +5425,22 @@
 +    if (bits >> 31)
 +        background = w->background;
 +    t[0] = (uint32_t) SC6820i_get_timebase();
-+    if (!layer[0] || layer[0]->bytes != 4 || to[0].x > 0 || to[0].y > 0 || to[0].x + to[0].w < kWidth || to[0].y + to[0].h < kHeight)
++    direct = whole();
++    if (direct && t[0] - kept > 2000000) {      /* now and then a copy for the log */
++        kept = t[0];
++        bcopy(direct, canvas, kWidth * kHeight * 4);
++    }
++    if (!direct && (!layer[0] || layer[0]->bytes != 4 || to[0].x > 0 || to[0].y > 0 || to[0].x + to[0].w < kWidth || to[0].y + to[0].h < kHeight))
 +        for (i = 0; i < kWidth * kHeight; i++)
 +            canvas[i] = background;
 +    for (i = 0; i < 3; i++)
-+        if (layer[i])
++        if (layer[i] && !direct)
 +            draw(i);
 +    t[1] = (uint32_t) SC6820i_get_timebase();
 +    if (!taken && !(taken = SC6820i_screen_take()))
 +        r = kIOReturnBusy;
 +    if (taken)
-+        SC6820i_screen_show(canvas);
++        SC6820i_screen_show(direct ? direct : canvas, canvas);
 +    t[2] = (uint32_t) SC6820i_get_timebase();
 +    drawing += t[1] - t[0];
 +    showing += t[2] - t[1];
