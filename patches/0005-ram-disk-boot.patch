@@ -216,7 +216,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,678 @@
+@@ -0,0 +1,687 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN and /dev/ios0 for the SC6820i. Only ios0 can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -702,6 +702,9 @@
 +extern void SC6820i_log(const char *fmt, ...);
 +extern void SC6820i_log_threads(void);
 +extern void SC6820i_recovery_next(void);
++extern int SC6820i_test_start;
++extern void SC6820i_l2_on(void);
++extern void SC6820i_log_profile(void);
 +extern void SC6820i_pulse(void);
 +extern void SC6820i_boot_cells(int set);
 +extern uint32_t SC6820i_screen_count(void);
@@ -797,6 +800,10 @@
 +        end = 0;
 +    if (end)
 +        SC6820i_recovery_next();
++    SC6820i_test_start = end > 8;
++    while (log_flush(seq) == 1)
++        continue;
++    SC6820i_l2_on();
 +    for (;;) {
 +        while ((r = log_flush(seq)) == 1)
 +            continue;
@@ -809,6 +816,8 @@
 +        ticks++;
 +        if (ticks % 8 == 0)
 +            log_picture(end >= PIC_COUNT ? ticks / (end / PIC_COUNT) : ticks / 120);
++        if (ticks % 80 == 0 && ticks < 600 * 4)
++            SC6820i_log_profile();
 +        if (ticks % 4 == 0 && ticks < 600 * 4)
 +            SC6820i_pulse();
 +        if (ticks == (end ? end - 6 : 80))
@@ -1700,7 +1709,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,362 @@
 +/*
 + * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
 + * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
@@ -1746,6 +1755,15 @@
 +extern void SC6820i_touch_power(int on);
 +extern void IOSleep(unsigned int ms);
 +void SC6820i_touch_init(void);
++
++/* iOS: the input services in SC6820iHID.cpp. Its picture fills 480x720 in the middle of the panel. */
++#define IOS_TOP         40
++#define IOS_LINES       720
++struct hid_finger { int down, changed; uint32_t x, y; };        /* x and y: 0 to 1 in 1/65536 */
++extern int SC6820i_hid_ready(void);
++extern int SC6820i_hid_fingers(const struct hid_finger *f);
++extern int SC6820i_hid_key(uint32_t page, uint32_t usage, int down);
++int SC6820i_test_start;                 /* the first start after an installation: nobody touches the phone */
 +
 +static vm_offset_t i2c_base, gpio_base;
 +#define REG(a) (*(volatile uint32_t *)(a))
@@ -1812,6 +1830,71 @@
 +            post((is->buttons & (1u << i)) ? TOUCH_KEY_DOWN : TOUCH_KEY_UP, i, NULL);
 +}
 +
++/*
++ * Keeps iOS informed: compares what it was told last with what is. What does
++ * not fit into its queue is told 10 ms later. Movement goes out every 20 ms.
++ * Touch key 0 (left) is the power button of an iPhone, key 1 (right) is Home.
++ */
++static void tell_ios(const struct zt_state *is)
++{
++    static const uint16_t usage[ZT_BUTTONS] = { 0x30, 0x40 };
++    static struct zt_state told;
++    static uint32_t skip;
++    struct hid_finger f[ZT_FINGERS];
++    int i, changed = 0, moved = 0;
++
++    if (!SC6820i_hid_ready()) {
++        bzero(&told, sizeof(told));
++        return;
++    }
++    for (i = 0; i < ZT_FINGERS; i++) {
++        const struct zt_finger *a = &told.finger[i], *b = &is->finger[i], *p = b->down ? b : a;
++        int y = p->y < IOS_TOP ? 0 : p->y >= IOS_TOP + IOS_LINES ? IOS_LINES - 1 : p->y - IOS_TOP;
++
++        f[i].down = b->down != 0;
++        f[i].changed = !a->down != !b->down;
++        f[i].x = ((uint32_t) p->x << 16) / WIDTH;
++        f[i].y = ((uint32_t) y << 16) / IOS_LINES;
++        changed |= f[i].changed;
++        moved |= b->down && (a->x != b->x || a->y != b->y);
++    }
++    if ((changed || (moved && skip++ % 2)) && SC6820i_hid_fingers(f))
++        bcopy(is->finger, told.finger, sizeof(told.finger));
++    for (i = 0; i < ZT_BUTTONS; i++)
++        if (((told.buttons ^ is->buttons) & (1u << i)) && SC6820i_hid_key(0x0C, usage[i], (is->buttons >> i) & 1))
++            told.buttons ^= 1u << i;
++}
++
++/*
++ * The test start: from a minute after iOS opened the panel, a finger that is
++ * not there drags the slider of the lock screen to the right, every 20 seconds
++ * until a real one appears.
++ */
++static void ghost(struct zt_state *is)
++{
++    static uint32_t t, drags;
++    static int real;
++    uint32_t n;
++
++    if (!SC6820i_test_start || !SC6820i_hid_ready() || real)
++        return;
++    if (is->finger[0].down || is->finger[1].down || is->buttons) {
++        real = 1;
++        return;
++    }
++    if (++t < 6000 || drags >= 12)
++        return;
++    n = t % 2000;
++    if (n >= 100)
++        return;
++    if (!n)
++        printf("touch0: ghost drag %u\n", ++drags);
++    is->finger[0].down = 1;
++    is->finger[0].x = (uint16_t)(80 + (n < 20 ? 0 : n > 90 ? 70 : n - 20) * 360 / 70);
++    is->finger[0].y = IOS_TOP + 645;
++    is->finger[0].width = 10;
++}
++
 +/* Simulation: tap at (120,190), draw a diagonal line, press Back; over again. */
 +static int sim_poll(struct zt_state *s)
 +{
@@ -1867,7 +1950,7 @@
 +
 +static void touch_thread(__unused void *arg, __unused wait_result_t w)
 +{
-+    struct zt_state was, is;
++    struct zt_state was, is, ios;
 +    int step = 0, tries, errors = 0, r;
 +
 +    bzero(&was, sizeof(was));
@@ -1900,6 +1983,9 @@
 +            report(&was, &is);
 +            was = is;
 +        }
++        ios = is;
++        ghost(&ios);
++        tell_ios(&ios);
 +    }
 +}
 +
@@ -2907,7 +2993,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
-@@ -0,0 +1,1094 @@
+@@ -0,0 +1,1107 @@
 +/*
 + * What iOS 6 needs to show something on the Samsung GT-S7262:
 + *
@@ -2936,6 +3022,7 @@
 +void SC6820i_log(const char *fmt, ...);
 +int SC6820i_screen_take(void);
 +void SC6820i_screen_show(const uint32_t *canvas);
++uint64_t SC6820i_get_timebase(void);
 +}
 +
 +enum { kWidth = 320, kHeight = 480, kMaxPlanes = 4, kMaxBytes = 64 << 20, kMaxInput = 1 << 20 };
@@ -3135,7 +3222,7 @@
 +        wired = memory->prepare(kIODirectionOutIn) == kIOReturnSuccess;
 +    if (wired && !map)
 +        map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
-+    return map ? (const uint8_t *) map->getVirtualAddress() : NULL;
++    return map ? (const uint8_t *) (uint32_t) map->getAddress() : NULL;
 +}
 +
 +void SC6820iSurface::changed(void)
@@ -3638,7 +3725,7 @@
 +    uint32_t *canvas;
 +    SC6820iSurface *screen, *layer[3];
 +    Rect from[3], to[3];
-+    uint32_t background, frames, swaps, taken;
++    uint32_t background, frames, swaps, taken, timed, drawing, showing, first;
 +
 +    void draw(int i);
 +    void selfTest(void);
@@ -3737,7 +3824,7 @@
 +IOReturn AppleCLCD::endSwap(const Swap *w)
 +{
 +    IOCoreSurfaceRoot *root = IOCoreSurfaceRoot::root;
-+    uint32_t bits = w->changed | w->enabled;
++    uint32_t bits = w->changed | w->enabled, t[3];
 +    IOReturn r = kIOReturnSuccess;
 +    int i;
 +
@@ -3757,15 +3844,27 @@
 +    }
 +    if (bits >> 31)
 +        background = w->background;
-+    for (i = 0; i < kWidth * kHeight; i++)
-+        canvas[i] = background;
++    t[0] = (uint32_t) SC6820i_get_timebase();
++    if (!layer[0] || layer[0]->bytes != 4 || to[0].x > 0 || to[0].y > 0 || to[0].x + to[0].w < kWidth || to[0].y + to[0].h < kHeight)
++        for (i = 0; i < kWidth * kHeight; i++)
++            canvas[i] = background;
 +    for (i = 0; i < 3; i++)
 +        if (layer[i])
 +            draw(i);
++    t[1] = (uint32_t) SC6820i_get_timebase();
 +    if (!taken && !(taken = SC6820i_screen_take()))
 +        r = kIOReturnBusy;
 +    if (taken)
 +        SC6820i_screen_show(canvas);
++    t[2] = (uint32_t) SC6820i_get_timebase();
++    drawing += t[1] - t[0];
++    showing += t[2] - t[1];
++    if (++timed == 50) {
++        SC6820i_log("screen: 50 frames in %u ms, of it drawing %u us and showing %u us each", (t[2] - first) / 1000, drawing / 50,
++                    showing / 50);
++        timed = drawing = showing = 0;
++        first = t[2];
++    }
 +    frames++;
 +    if (frames <= 40 || r || frames % 500 == 0)
 +        SC6820i_log("screen: frame %u, masks %x %x, pictures %u %u %u, first %d,%d %dx%d to %d,%d %dx%d turn %u: %x", frames,
@@ -4124,6 +4223,331 @@
 +}
 +
 +#endif
+--- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iHID.cpp
++++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iHID.cpp
+@@ -0,0 +1,322 @@
++/*
++ * IOHIDEventService for iOS 6 on the Samsung GT-S7262: fingers and buttons.
++ *
++ * The plug-in of the IOHIDFamily library opens a user client of type 0, maps
++ * memory type 0 (an IODataQueue) and gives a port that is told when the queue
++ * stops being empty. Each entry is one event the way IOHIDEventCreateWithData
++ * reads it: a Header, then the event and its children, told apart by depth.
++ *
++ * There are two services, made from the driver table: the touch panel (usage
++ * page 13) and the buttons (usage page 12).
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IODataQueue.h>
++
++#define HID_FINGERS 2
++
++extern "C" {
++struct hid_finger { int down, changed; uint32_t x, y; };        /* x and y: 0 to 1 in 1/65536 */
++void SC6820i_log(const char *fmt, ...);
++int SC6820i_hid_ready(void);
++int SC6820i_hid_fingers(const struct hid_finger *f);
++int SC6820i_hid_key(uint32_t page, uint32_t usage, int down);
++}
++
++enum { kKeyboard = 3, kDigitizer = 11, kFinger = 0x22, kHand = 0x23 };
++enum { kMaskRange = 1, kMaskTouch = 2, kMaskPosition = 4 };
++enum { kOptAbsolute = 1, kOptRange = 0x10000, kOptTouch = 0x20000 };
++
++struct Header {
++    uint32_t time[2], options, count;
++};
++
++struct Base {
++    uint32_t size, type, time[2], options;
++    uint8_t depth, zero[3];
++    uint32_t sender[2];
++};
++
++struct Digitizer {
++    Base base;
++    int32_t x, y, z;
++    uint32_t index, transducer, identity, mask, childMask, buttons;
++    int32_t pressure, barrel, twist;
++    uint32_t orientation;
++    int32_t quality, density, irregularity, major, minor;
++};
++
++struct Keyboard {
++    Base base;
++    uint16_t page, usage;
++    uint32_t down;
++};
++
++typedef char digitizer_is_0x68[sizeof(Digitizer) == 0x68 ? 1 : -1];
++typedef char keyboard_is_0x28[sizeof(Keyboard) == 0x28 ? 1 : -1];
++
++class IOHIDEventService : public IOService {
++    OSDeclareDefaultStructors(IOHIDEventService);
++    IOLock *lock;
++    IODataQueue *queue;                 /* of the one client that has opened the service */
++    uint32_t sent;
++ public:
++    virtual bool start(IOService *provider);
++    virtual IOReturn setProperties(OSObject *properties);
++    bool open(IODataQueue *q);
++    void close(IODataQueue *q);
++    void setPort(IODataQueue *q, mach_port_t port);
++    bool post(void *event, uint32_t size);
++    bool isOpen(void) { return queue != NULL; }
++};
++
++class IOHIDEventServiceUserClient : public IOUserClient {
++    OSDeclareDefaultStructors(IOHIDEventServiceUserClient);
++    IOHIDEventService *owner;
++    IODataQueue *queue;
++    mach_port_t port;
++ public:
++    virtual bool start(IOService *provider);
++    virtual void stop(IOService *provider);
++    virtual void free(void);
++    virtual IOReturn clientClose(void);
++    virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory);
++    virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon);
++    virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++                                    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference);
++};
++
++static IOHIDEventService *panel, *buttons;
++
++#undef super
++#define super IOService
++OSDefineMetaClassAndStructors(IOHIDEventService, IOService);
++
++bool IOHIDEventService::start(IOService *provider)
++{
++    OSNumber *page = OSDynamicCast(OSNumber, getProperty("PrimaryUsagePage"));
++
++    if (!page || !super::start(provider) || !(lock = IOLockAlloc()))
++        return false;
++    if (page->unsigned32BitValue() == 13)
++        panel = this;
++    else
++        buttons = this;
++    setProperty("IOUserClientClass", "IOHIDEventServiceUserClient");
++    registerService();
++    SC6820i_log("input: service for usage page %u", page->unsigned32BitValue());
++    return true;
++}
++
++/* iOS stores its settings here (sensitivity and the like); none of them matters. */
++IOReturn IOHIDEventService::setProperties(OSObject *properties)
++{
++    return OSDynamicCast(OSDictionary, properties) ? kIOReturnSuccess : kIOReturnBadArgument;
++}
++
++bool IOHIDEventService::open(IODataQueue *q)
++{
++    bool ok;
++
++    IOLockLock(lock);
++    if ((ok = !queue || queue == q))
++        queue = q;
++    IOLockUnlock(lock);
++    return ok;
++}
++
++void IOHIDEventService::close(IODataQueue *q)
++{
++    IOLockLock(lock);
++    if (queue == q)
++        queue = NULL;
++    IOLockUnlock(lock);
++}
++
++void IOHIDEventService::setPort(IODataQueue *q, mach_port_t port)
++{
++    IOLockLock(lock);
++    q->setNotificationPort(port);
++    IOLockUnlock(lock);
++}
++
++/* False when nobody listens or the queue is full: the caller tries again. */
++bool IOHIDEventService::post(void *event, uint32_t size)
++{
++    Header *h = (Header *) event;
++    uint64_t now = mach_absolute_time();
++    bool ok;
++
++    h->time[0] = (uint32_t) now;
++    h->time[1] = (uint32_t) (now >> 32);
++    IOLockLock(lock);
++    ok = queue && queue->enqueue(event, size);
++    if (ok && ++sent <= 4)
++        SC6820i_log("input: event %u, %u bytes, %u parts", sent, size, h->count);
++    IOLockUnlock(lock);
++    return ok;
++}
++
++extern "C" int SC6820i_hid_ready(void)
++{
++    return panel && panel->isOpen();
++}
++
++extern "C" int SC6820i_hid_key(uint32_t page, uint32_t usage, int down)
++{
++    struct { Header head; Keyboard key; } e;
++
++    if (!buttons)
++        return 0;
++    bzero(&e, sizeof(e));
++    e.head.options = e.key.base.options = kOptAbsolute;
++    e.head.count = 1;
++    e.key.base.size = sizeof(e.key);
++    e.key.base.type = kKeyboard;
++    e.key.page = (uint16_t) page;
++    e.key.usage = (uint16_t) usage;
++    e.key.down = down != 0;
++    return buttons->post(&e, sizeof(e));
++}
++
++static void digitizer(Digitizer *d, uint32_t transducer, uint32_t index, uint32_t mask, bool down, uint32_t x, uint32_t y)
++{
++    d->base.size = sizeof(*d);
++    d->base.type = kDigitizer;
++    d->base.options = kOptAbsolute | (down ? kOptRange | kOptTouch : 0);
++    d->base.depth = transducer == kFinger;
++    d->x = (int32_t) x;
++    d->y = (int32_t) y;
++    d->index = index;
++    d->transducer = transducer;
++    d->identity = index;
++    d->mask = mask;
++}
++
++/* A hand with those of its fingers that are down or have just been lifted. */
++extern "C" int SC6820i_hid_fingers(const struct hid_finger *f)
++{
++    struct { Header head; Digitizer d[1 + HID_FINGERS]; } e;
++    uint32_t n = 0, mask = 0, x = 0, y = 0, on = 0, i;
++
++    if (!panel)
++        return 0;
++    bzero(&e, sizeof(e));
++    for (i = 0; i < HID_FINGERS; i++) {
++        uint32_t m = f[i].changed ? kMaskRange | kMaskTouch : kMaskPosition;
++
++        if (!f[i].down && !f[i].changed)
++            continue;
++        digitizer(&e.d[1 + n], kFinger, i + 1, m, f[i].down, f[i].x, f[i].y);
++        e.d[1 + n].orientation = 2;                             /* size in millimetres */
++        e.d[1 + n].quality = e.d[1 + n].density = 1 << 16;
++        e.d[1 + n].major = e.d[1 + n].minor = f[i].down ? 5 << 16 : 0;
++        e.d[1 + n].pressure = f[i].down ? 1 << 16 : 0;
++        n++;
++        mask |= m;
++        x += f[i].x;
++        y += f[i].y;
++        on += f[i].down != 0;
++    }
++    if (!n)
++        return 1;
++    if (mask & kMaskTouch)
++        mask &= ~kMaskPosition;
++    digitizer(&e.d[0], kHand, 0, mask, on != 0, x / n, y / n);
++    e.d[0].childMask = mask;
++    e.head.options = e.d[0].base.options;
++    e.head.count = 1 + n;
++    return panel->post(&e, sizeof(e.head) + (1 + n) * sizeof(e.d[0]));
++}
++
++#undef super
++#define super IOUserClient
++OSDefineMetaClassAndStructors(IOHIDEventServiceUserClient, IOUserClient);
++
++bool IOHIDEventServiceUserClient::start(IOService *provider)
++{
++    owner = OSDynamicCast(IOHIDEventService, provider);
++    if (!owner || !super::start(provider))
++        return false;
++    queue = IODataQueue::withCapacity(PAGE_SIZE * 4 - 64);
++    return queue != NULL;
++}
++
++void IOHIDEventServiceUserClient::stop(IOService *provider)
++{
++    if (owner && queue) {
++        owner->close(queue);
++        owner->setPort(queue, MACH_PORT_NULL);
++    }
++    super::stop(provider);
++}
++
++void IOHIDEventServiceUserClient::free(void)
++{
++    if (queue)
++        queue->release();
++    if (port)
++        releaseNotificationPort(port);
++    super::free();
++}
++
++IOReturn IOHIDEventServiceUserClient::clientClose(void)
++{
++    if (owner && queue)
++        owner->close(queue);
++    terminate();
++    return kIOReturnSuccess;
++}
++
++IOReturn IOHIDEventServiceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++    if (type || !queue)
++        return kIOReturnBadArgument;
++    *options = 0;
++    *memory = queue->getMemoryDescriptor();
++    return *memory ? kIOReturnSuccess : kIOReturnNoMemory;
++}
++
++IOReturn IOHIDEventServiceUserClient::registerNotificationPort(mach_port_t newPort, UInt32 type, UInt32 refCon)
++{
++    mach_port_t old = port;
++
++    if (type || !owner || !queue) {
++        if (newPort)
++            releaseNotificationPort(newPort);
++        return kIOReturnUnsupported;
++    }
++    port = newPort;
++    owner->setPort(queue, port);
++    if (old)
++        releaseNotificationPort(old);
++    return kIOReturnSuccess;
++}
++
++/* 0: open (options in, result out), 1: close, 2: the present value of an event, 3: set a value such as a light. */
++IOReturn IOHIDEventServiceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++                                                     IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
++{
++    IOReturn r = kIOReturnUnsupported;
++
++    if (!owner || isInactive())
++        return kIOReturnNotAttached;
++    if (selector == 0)
++        r = owner->open(queue) ? kIOReturnSuccess : kIOReturnExclusiveAccess;
++    else if (selector == 1) {
++        owner->close(queue);
++        r = kIOReturnSuccess;
++    } else if (selector == 3)
++        r = kIOReturnSuccess;
++    if (selector < 2) {
++        if (a->scalarOutputCount)
++            a->scalarOutput[0] = 0;
++        SC6820i_log("input: %s: %x", selector ? "close" : "open", r);
++    }
++    return r;
++}
++
++#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iKeyStore.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iKeyStore.cpp
 @@ -0,0 +1,206 @@
@@ -4471,7 +4895,7 @@
          * messages the kernel after the in-kernel linker has been
 --- base4/iokit/KernelConfigTables.cpp
 +++ work/iokit/KernelConfigTables.cpp
-@@ -47,6 +47,29 @@
+@@ -47,6 +47,67 @@
  "     'IOProviderClass' = IOPlatformExpertDevice;"
  "     'IOProbeScore'    = 1000:32;"
  "   },"
@@ -4497,6 +4921,44 @@
 +"     'IOClass'         = AppleCLCD;"
 +"     'IOProviderClass' = IOCoreSurfaceRoot;"
 +"     'IOMatchCategory' = AppleCLCD;"
++"   },"
++"   {"
++"     'IOClass'         = IOHIDEventService;"
++"     'IOProviderClass' = IOResources;"
++"     'IOResourceMatch' = IOKit;"
++"     'IOMatchCategory' = SC6820iPanel;"
++"     'HIDServiceSupport' = .true.;"
++"     'Transport'       = SPI;"
++"     'Product'         = 'Touch Panel';"
++"     'Built-In'        = .true.;"
++"     'VendorID'        = 0:32;"
++"     'ProductID'       = 0:32;"
++"     'VersionNumber'   = 0:32;"
++"     'CountryCode'     = 0:32;"
++"     'LocationID'      = 13:32;"
++"     'PrimaryUsagePage' = 13:32;"
++"     'PrimaryUsage'    = 12:32;"
++"     'DeviceUsagePairs' = ({ 'DeviceUsagePage' = 13:32; 'DeviceUsage' = 12:32; });"
++"     'IOCFPlugInTypes' = { '0516B563-B15B-11DA-96EB-0014519758EF' = 'IOHIDFamily.kext/PlugIns/IOHIDLib.plugin'; };"
++"   },"
++"   {"
++"     'IOClass'         = IOHIDEventService;"
++"     'IOProviderClass' = IOResources;"
++"     'IOResourceMatch' = IOKit;"
++"     'IOMatchCategory' = SC6820iButtons;"
++"     'HIDServiceSupport' = .true.;"
++"     'Transport'       = GPIO;"
++"     'Product'         = 'Buttons';"
++"     'Built-In'        = .true.;"
++"     'VendorID'        = 0:32;"
++"     'ProductID'       = 0:32;"
++"     'VersionNumber'   = 0:32;"
++"     'CountryCode'     = 0:32;"
++"     'LocationID'      = 12:32;"
++"     'PrimaryUsagePage' = 12:32;"
++"     'PrimaryUsage'    = 1:32;"
++"     'DeviceUsagePairs' = ({ 'DeviceUsagePage' = 12:32; 'DeviceUsage' = 1:32; });"
++"     'IOCFPlugInTypes' = { '0516B563-B15B-11DA-96EB-0014519758EF' = 'IOHIDFamily.kext/PlugIns/IOHIDLib.plugin'; };"
 +"   },"
  #endif
  "   {"
@@ -4541,16 +5003,83 @@
  //
 --- base4/iokit/conf/files.arm
 +++ work/iokit/conf/files.arm
-@@ -16,6 +16,9 @@
+@@ -16,6 +16,10 @@
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMNMI.cpp        optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMCHRPNVRAM.cpp  optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp         optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iKeyStore.cpp   optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iEntitlements.cpp   optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp    optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iHID.cpp        optional iokitcpp
  
  # libIOKit
  iokit/Kernel/IOSyncer.cpp                             optional iokitcpp
+--- base4/logs/ksrc2/want.txt
++++ work/logs/ksrc2/want.txt
+@@ -0,0 +1,62 @@
++android_kernel_samsung_logan2g-master/arch/arm/include/asm/hardware/cache-l2x0.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/Kconfig
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/Makefile
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/Makefile.boot
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/adc.c
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/adi.c
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/arch_asm.S
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/arch_init.c
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-amazing/
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-amazing/Makefile
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-amazing/board.c
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-amazing/pinmap-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-amazing/regulator-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-bluetooth-bcm4330.c
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-kyletd/
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-kyletd/Makefile
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-kyletd/board-kyletd-spi-wifi.c
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-kyletd/board.c
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-kyletd/pinmap-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-kyletd/regulator-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-kylew/
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-kylew/Makefile
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-kylew/board.c
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-kylew/pinmap-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-kylew/regulator-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-mint/
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-mint/Makefile
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-mint/board.c
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-mint/pinmap-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-mint/regulator-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-nevistd/
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-nevistd/Makefile
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-nevistd/board-nevistd-spi-wifi.c
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-nevistd/board.c
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-nevistd/pinmap-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-nevistd/regulator-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sc6820-openphone/
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sc6820-openphone/Makefile
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sc6820-openphone/board.c
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sc6820-openphone/pinmap-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sc6820-openphone/regulator-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp6820ga/
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp6820ga/Makefile
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp6820ga/board.c
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp6820ga/pinmap-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp6820ga/regulator-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp7702/
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp7702/Makefile
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp7702/board.c
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp7702/pinmap-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp7702/regulator-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp7710g_openphone/
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp7710g_openphone/Makefile
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp7710g_openphone/board.c
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp7710g_openphone/pinmap-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp7710g_openphone/regulator-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp8810ea/
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp8810ea/Makefile
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp8810ea/board.c
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp8810ea/pinmap-board.h
++android_kernel_samsung_logan2g-master/arch/arm/mach-sc8810/board-sp8810ea/regulator
+\ No newline at end of file
 --- base4/osfmk/arm/arm_vm_init.c
 +++ work/osfmk/arm/arm_vm_init.c
 @@ -171,6 +171,7 @@
@@ -5345,7 +5874,7 @@
  #include <kern/kalloc.h>
  #include <stdarg.h>
  #include <vm/vm_kern.h>
-@@ -161,6 +163,246 @@
+@@ -161,6 +163,321 @@
   * Handle prefetch and data aborts. (EXC_BAD_ACCESS IS NOT HERE YET)
   */
  static int __abort_count = 0;
@@ -5515,6 +6044,81 @@
 +struct uthread;
 +extern void SC6820i_log_cv(struct uthread *);
 +
++/*
++ * Where the processor's time goes: each clock tick notes the program and the
++ * place it interrupted (64 bytes of the kernel or 256 of a program together).
++ */
++#define SPOTS   1024
++static struct spot { int pid; uint32_t pc, n; } spots[SPOTS];
++static uint32_t spots_all, spots_idle, spots_kernel, spots_lost;
++
++void SC6820i_sample(arm_saved_state_t *regs)
++{
++    thread_t thread = current_thread();
++    void *p = thread->task ? thread->task->bsd_info : NULL;
++    int user = (regs->cpsr & 0x1F) == 0x10, pid = p ? proc_pid(p) : 0;
++    uint32_t pc = user ? regs->pc & ~255u : regs->pc & ~63u, h = ((pc >> 6) * 2654435761u + pid * 40503u) >> 22, i;
++
++    spots_all++;
++    if (thread->state & TH_IDLE) {
++        spots_idle++;
++        return;
++    }
++    if (!user)
++        spots_kernel++;
++    for (i = 0; i < 16; i++) {
++        struct spot *s = &spots[(h + i) % SPOTS];
++
++        if (!s->n || (s->pid == pid && s->pc == pc)) {
++            s->pid = pid;
++            s->pc = pc;
++            s->n++;
++            return;
++        }
++    }
++    spots_lost++;
++}
++
++void SC6820i_log_profile(void)
++{
++    static struct spot top[24], who[8];
++    uint32_t all, idle, kernel, lost, i, k, n;
++    boolean_t s = ml_set_interrupts_enabled(FALSE);
++
++    bzero(top, sizeof(top));
++    bzero(who, sizeof(who));
++    for (i = 0; i < SPOTS; i++) {
++        struct spot e = spots[i];
++
++        if (!e.n)
++            continue;
++        for (k = 0; k < 7 && who[k].n && who[k].pid != e.pid; k++)
++            continue;
++        who[k].pid = who[k].n && who[k].pid != e.pid ? -1 : e.pid;
++        who[k].n += e.n;
++        for (k = 0; k < 24; k++)
++            if (e.n > top[k].n) {
++                struct spot t = top[k];
++
++                top[k] = e;
++                e = t;
++            }
++    }
++    all = spots_all;
++    idle = spots_idle;
++    kernel = spots_kernel;
++    lost = spots_lost;
++    bzero(spots, sizeof(spots));
++    spots_all = spots_idle = spots_kernel = spots_lost = 0;
++    ml_set_interrupts_enabled(s);
++    SC6820i_log("PROFILE %u ticks, idle %u, kernel %u, lost %u; by program %d:%u %d:%u %d:%u %d:%u %d:%u %d:%u", all, idle, kernel,
++                lost, who[0].pid, who[0].n, who[1].pid, who[1].n, who[2].pid, who[2].n, who[3].pid, who[3].n, who[4].pid,
++                who[4].n, who[5].pid, who[5].n);
++    for (n = 0; n < 24 && top[n].n > 1; n += 4)
++        SC6820i_log("P %d:%x %u  %d:%x %u  %d:%x %u  %d:%x %u", top[n].pid, top[n].pc, top[n].n, top[n + 1].pid, top[n + 1].pc,
++                    top[n + 1].n, top[n + 2].pid, top[n + 2].pc, top[n + 2].n, top[n + 3].pid, top[n + 3].pc, top[n + 3].n);
++}
++
 +void SC6820i_log_threads(void)
 +{
 +    extern queue_head_t threads;
@@ -5592,7 +6196,7 @@
  void sleh_abort(void *context, int reason)
  {
      uint32_t dfsr = 0, dfar = 0, ifsr = 0, ifar = 0, cpsr, exception_type =
-@@ -185,6 +427,10 @@
+@@ -185,6 +502,10 @@
          sleh_fatal_exception(arm_ctx, "sleh_abort: weird abort");
      }
  
@@ -5603,7 +6207,7 @@
      /*
       * We do not want anything entering sleh_abort recursively.
       */
-@@ -412,7 +658,7 @@
+@@ -412,7 +733,7 @@
                             arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
                             arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
                      printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -5612,7 +6216,7 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -471,7 +717,7 @@
+@@ -471,7 +792,7 @@
                             arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
                             arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
                      printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -5621,7 +6225,7 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -589,50 +835,20 @@
+@@ -589,50 +910,20 @@
                        arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                        arm_ctx->pc, arm_ctx->cpsr);
      } else if (cpsr == 0x10) {
@@ -5681,7 +6285,7 @@
              return;
          }
  
-@@ -651,7 +867,7 @@
+@@ -651,7 +942,7 @@
                 arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                 arm_ctx->pc, arm_ctx->cpsr);
          printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -5989,7 +6593,7 @@
  MACRO_BEGIN				\
 --- base4/pexpert/arm/pe_sc6820i.c
 +++ work/pexpert/arm/pe_sc6820i.c
-@@ -21,15 +21,19 @@
+@@ -21,15 +21,21 @@
  #include <arm/pmap.h>
  
  #include "pe_sc6820i.h"
@@ -6002,6 +6606,8 @@
  extern void rtclock_intr(arm_saved_state_t * regs);
  extern void rtc_configure(uint64_t hz);
 +extern void SC6820i_diag_tick(arm_saved_state_t * regs);
++extern void SC6820i_sample(arm_saved_state_t * regs);
++extern void IOSleep(unsigned int ms);
  extern unsigned char iso_font[];
  
 -static vm_offset_t gUartBase, gGicBase, gTimerBase, gAdiBase;
@@ -6010,7 +6616,7 @@
  
  /*
   * Boot argument qemu=1: use the GIC and SP804 timers of QEMU's vexpress-a15,
-@@ -55,12 +59,77 @@
+@@ -55,12 +61,77 @@
   */
  static uint32_t early_x, early_y;
  
@@ -6088,7 +6694,7 @@
      if (c == '\t')
          c = ' ';
      if (c == '\n' || early_x >= SC6820I_FB_WIDTH / 8) {
-@@ -125,6 +194,9 @@
+@@ -125,6 +196,9 @@
      gGicBase = ml_io_map(SC6820I_A5MP_PHYS, 2 * PAGE_SIZE);
      gTimerBase = ml_io_map(SC6820I_GPTIMER_PHYS, PAGE_SIZE);
      gAdiBase = ml_io_map(SC6820I_ADI_PHYS, PAGE_SIZE);
@@ -6098,15 +6704,16 @@
  }
  
  void SC6820i_interrupt_init(void)
-@@ -236,6 +308,7 @@
+@@ -236,6 +310,8 @@
          else
              REG(TIMER_INT(1)) |= TIMER_INT_CLEAR;
          clock_had_irq = TRUE;
 +        SC6820i_diag_tick((arm_saved_state_t *) context);
++        SC6820i_sample((arm_saved_state_t *) context);
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
-@@ -267,6 +340,77 @@
+@@ -267,6 +343,118 @@
      return value & 0xFFFF;
  }
  
@@ -6165,6 +6772,47 @@
 +        SC6820i_log("speed: clocks %x %x %x %x", REG(gAhbBase + 0x200), REG(gAhbBase + 0x220), REG(gAhbBase + 0x224), REG(gAhbBase + 0x228));
 +}
 +
++/*
++ * The 256 KB cache behind the processor's own (a PL310, switched off by the
++ * loader). Every user of the memory is the processor itself: the eMMC driver
++ * moves its data by hand and the picture is written past the caches, so no
++ * upkeep is needed after this. The settings are the vendor's (mach-sc8825/arch_init.c).
++ */
++void SC6820i_l2_on(void)
++{
++    vm_offset_t l2;
++    uint32_t cpsr, spin = 0x1000000, before, aux;
++
++    if (gQemu)
++        return;
++    speed();
++    l2 = ml_io_map(0x10800000, PAGE_SIZE);
++    before = REG(l2 + 0x100);
++    aux = REG(l2 + 0x104);
++    SC6820i_log("L2: id %x type %x control %x settings %x delays %x %x", REG(l2), REG(l2 + 4), before, aux, REG(l2 + 0x108),
++                REG(l2 + 0x10C));
++    if (before & 1)
++        return;
++    IOSleep(600);                           /* lets the log reach the flash first */
++    cpsr = irq_off();
++    REG(l2 + 0xF80) = 3;                    /* sleeps when idle */
++    REG(l2 + 0xF60) = 7u << 28 | 1u << 23;  /* reads ahead */
++    REG(l2 + 0x104) = 0x32440000;           /* 8 ways of 32 KB */
++    REG(l2 + 0x77C) = 0xFF;               /* forget whatever it holds: all of it is old */
++    __asm__ volatile("dsb");
++    while ((REG(l2 + 0x77C) & 0xFF) && --spin)
++        barrier();
++    REG(l2 + 0x730) = 0;
++    __asm__ volatile("dsb");
++    if (spin)
++        REG(l2 + 0x100) = 1;
++    __asm__ volatile("dsb");
++    __asm__ volatile("isb");
++    irq_back(cpsr);
++    SC6820i_log("L2: control %x settings %x left %x", REG(l2 + 0x100), REG(l2 + 0x104), spin);
++    speed();
++}
++
 +/* For the log: what the cells hold, and whether they can be changed. */
 +void SC6820i_boot_cells(int set)
 +{
@@ -6184,7 +6832,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +423,9 @@
+@@ -279,6 +467,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -6194,7 +6842,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +441,114 @@
+@@ -294,6 +485,114 @@
      return 0;
  }
  
