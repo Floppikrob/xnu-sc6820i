@@ -3275,7 +3275,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,631 @@
+@@ -0,0 +1,662 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -3325,7 +3325,8 @@
 +/* What iOS reads while it plays: when the ring last came to its start. It writes its own places behind that. */
 +struct status { uint64_t sample, host, seed, readHead, writeHead; };
 +
-+enum { kVolume = 1, kMute = 2, kSource = 3, kSteps = 70, kLowest = -58, kStream = 1 };
++enum { kVolume = 1, kMute = 2, kSource = 3, kInVolume = 4, kInMute = 5, kInSource = 6, kControls = 7,
++       kSteps = 70, kLowest = -58, kStream = 1, kInStream = 2 };
 +
 +/* CoreAudio looks for this name. */
 +class IOAudio2Device : public IOService {
@@ -3338,10 +3339,11 @@
 +    IOLock *lock;
 +    IOBufferMemoryDescriptor *page;
 +    IOMemoryDescriptor *samples;
++    IOBufferMemoryDescriptor *silence;                          /* what the microphone gives, until it has a driver */
 +    volatile struct status *state;
 +    int users;
 +    bool powered;
-+    uint32_t last, rounds, idle, level, muted, source, starts;
++    uint32_t last, rounds, idle, level, muted, starts, other[kControls];
 +    void turn(void);
 +    void loudness(void);
 +    void describe(void);
@@ -3633,20 +3635,21 @@
 +        level = value > kSteps ? kSteps : value;
 +    else if (id == kMute)
 +        muted = value != 0;
-+    else if (id == kSource)
-+        source = value;
-+    *now = id == kVolume ? level : id == kMute ? muted : source;
++    else if (id < kControls)
++        other[id] = value;
++    *now = id == kVolume ? level : id == kMute ? muted : id < kControls ? other[id] : 0;
 +    if (powered)
 +        loudness();
 +    IOLockUnlock(lock);
 +    if (lines++ < 60)
 +        SC6820i_log("audio: control %u set to %x", id, value);
-+    return id >= kVolume && id <= kSource ? kIOReturnSuccess : kIOReturnBadArgument;
++    return id >= kVolume && id < kControls ? kIOReturnSuccess : kIOReturnBadArgument;
 +}
 +
 +IOMemoryDescriptor *SC6820iAudio::memory(uint32_t type)
 +{
-+    return type == 0 ? (IOMemoryDescriptor *) page : type == 0x10000000 + kStream ? samples : NULL;
++    return type == 0 ? (IOMemoryDescriptor *) page : type == 0x10000000 + kStream ? samples :
++           type == 0x10000000 + kInStream ? (IOMemoryDescriptor *) silence : NULL;
 +}
 +
 +/* ---- the description: property lists with CoreAudio's names ---- */
@@ -3689,14 +3692,14 @@
 +    return d;
 +}
 +
-+static OSDictionary *controlled(uint32_t id, uint32_t kind, uint32_t base, uint32_t value)
++static OSDictionary *controlled(uint32_t id, uint32_t kind, uint32_t base, uint32_t value, bool in = false)
 +{
 +    OSDictionary *d = OSDictionary::withCapacity(12);
 +
 +    number(d, "control ID", id);
 +    number(d, "class", kind);
 +    number(d, "base class", base);
-+    number(d, "scope", 'outp');
++    number(d, "scope", in ? 'inpt' : 'outp');
 +    number(d, "element", 0);
 +    number(d, "variant", 0);
 +    put(d, "read only", OSBoolean::withBoolean(false));
@@ -3715,13 +3718,67 @@
 +    return a;
 +}
 +
++static OSArray *line(uint32_t id, uint32_t terminal)
++{
++    OSDictionary *stream = OSDictionary::withCapacity(8);
++
++    number(stream, "stream ID", id);
++    number(stream, "starting channel", 1);
++    number(stream, "terminal type", terminal);
++    number(stream, "buffer mapping options", kIOMapAnywhere);
++    put(stream, "current format", format(false));
++    put(stream, "available formats", list(format(true)));
++    return list(stream);
++}
++
++static OSDictionary *volume(uint32_t id, uint32_t value, bool in)
++{
++    OSDictionary *d = controlled(id, 'vlme', 'levl', value, in), *m = OSDictionary::withCapacity(4);
++
++    number(d, "minimum value", 0);
++    number(d, "maximum value", kSteps);
++    number(m, "start int value", 0);
++    number(m, "start db value", fixed(kLowest), 64);
++    number(m, "integer steps", kSteps);
++    number(m, "db per step", fixed(1), 64);
++    put(d, "range map", list(m));
++    return d;
++}
++
++struct choice { uint32_t value; const char *name; };
++
++static OSDictionary *chooser(uint32_t id, uint32_t value, const struct choice *from, uint32_t n, bool in)
++{
++    OSDictionary *d = controlled(id, 'dsrc', 'slct', value, in);
++    OSArray *items = OSArray::withCapacity(4);
++    uint32_t i;
++
++    put(d, "multi-selector", OSBoolean::withBoolean(false));
++    for (i = 0; i < n; i++) {
++        OSDictionary *w = OSDictionary::withCapacity(3);
++
++        number(w, "value", from[i].value);
++        put(w, "name", OSString::withCString(from[i].name));
++        number(w, "kind", 0);
++        items->setObject(w);
++        w->release();
++    }
++    put(d, "selectors", items);
++    return d;
++}
++
++static void add(OSArray *a, OSObject *one)
++{
++    a->setObject(one);
++    one->release();
++}
++
 +void SC6820iAudio::describe(void)
 +{
-+    static const struct { uint32_t value; const char *name; } where[] = {
++    static const struct choice out[] = {
 +        { 'ispk', "Speaker" }, { 'ircv', "Receiver" }, { 'hdpn', "Headphones" }, { 'spkr', "External" } };
-+    OSDictionary *stream = OSDictionary::withCapacity(8), *d;
-+    OSArray *controls, *items;
-+    uint32_t i;
++    static const struct choice in[] = { { 'imic', "Microphone" }, { 'emic', "Headset Microphone" } };
++    OSArray *a;
 +
 +    setProperty("device UID", "Codec");
 +    setProperty("device name", "Codec");
@@ -3731,58 +3788,28 @@
 +    setProperty("is private", kOSBooleanFalse);
 +    setProperty("is running", kOSBooleanFalse);
 +    setProperty("sample rate", fixed(kRate), 64);
-+    setProperty("input latency", 0ULL, 32);
++    setProperty("input latency", kBlock, 32);
 +    setProperty("output latency", kBlock, 32);
-+    setProperty("input safety offset", 0ULL, 32);
++    setProperty("input safety offset", 2 * kBlock, 32);
 +    setProperty("output safety offset", 2 * kBlock, 32);
 +    setProperty("io buffer frame size", kFrames, 32);
 +
-+    number(stream, "stream ID", kStream);
-+    number(stream, "starting channel", 1);
-+    number(stream, "terminal type", 'spkr');
-+    number(stream, "buffer mapping options", kIOMapAnywhere);
-+    put(stream, "current format", format(false));
-+    put(stream, "available formats", list(format(true)));
-+    items = list(stream);
-+    setProperty("output streams", items);
-+    items->release();
-+    items = OSArray::withCapacity(1);
-+    setProperty("input streams", items);
-+    items->release();
++    /* iOS refuses a device for calls and sounds that cannot listen. */
++    a = line(kStream, 'spkr');
++    setProperty("output streams", a);
++    a->release();
++    a = line(kInStream, 'micr');
++    setProperty("input streams", a);
++    a->release();
 +
-+    d = controlled(kVolume, 'vlme', 'levl', level);
-+    number(d, "minimum value", 0);
-+    number(d, "maximum value", kSteps);
-+    {
-+        OSDictionary *m = OSDictionary::withCapacity(4);
-+
-+        number(m, "start int value", 0);
-+        number(m, "start db value", fixed(kLowest), 64);
-+        number(m, "integer steps", kSteps);
-+        number(m, "db per step", fixed(1), 64);
-+        put(d, "range map", list(m));
-+    }
-+    controls = list(d);
-+    d = controlled(kMute, 'mute', 'togl', 0);
-+    controls->setObject(d);
-+    d->release();
-+    d = controlled(kSource, 'dsrc', 'slct', source);
-+    put(d, "multi-selector", OSBoolean::withBoolean(false));
-+    items = OSArray::withCapacity(4);
-+    for (i = 0; i < sizeof(where) / sizeof(where[0]); i++) {
-+        OSDictionary *w = OSDictionary::withCapacity(3);
-+
-+        number(w, "value", where[i].value);
-+        put(w, "name", OSString::withCString(where[i].name));
-+        number(w, "kind", 0);
-+        items->setObject(w);
-+        w->release();
-+    }
-+    put(d, "selectors", items);
-+    controls->setObject(d);
-+    d->release();
-+    setProperty("controls", controls);
-+    controls->release();
++    a = list(volume(kVolume, level, false));
++    add(a, controlled(kMute, 'mute', 'togl', 0));
++    add(a, chooser(kSource, other[kSource], out, sizeof(out) / sizeof(out[0]), false));
++    add(a, volume(kInVolume, other[kInVolume], true));
++    add(a, controlled(kInMute, 'mute', 'togl', 0, true));
++    add(a, chooser(kInSource, other[kInSource], in, sizeof(in) / sizeof(in[0]), true));
++    setProperty("controls", a);
++    a->release();
 +}
 +
 +bool SC6820iAudio::start(IOService *provider)
@@ -3804,13 +3831,17 @@
 +    nodes = ml_io_map(kNodes, PAGE_SIZE);
 +    lock = IOLockAlloc();
 +    page = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionOutIn | kIOMemoryKernelUserShared, PAGE_SIZE, PAGE_SIZE);
++    silence = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionOutIn | kIOMemoryKernelUserShared, 0x10000, PAGE_SIZE);
 +    samples = IOMemoryDescriptor::withPhysicalAddress(kRing, 0x10000, kIODirectionOutIn);
-+    if (!global || !ahb || !dma || !vbc || !digital || !ring || !nodes || !lock || !page || !samples)
++    if (!global || !ahb || !dma || !vbc || !digital || !ring || !nodes || !lock || !page || !samples || !silence)
 +        return false;
 +    state = (volatile struct status *) page->getBytesNoCopy();
 +    bzero((void *) state, PAGE_SIZE);
 +    level = 50;
-+    source = 'ispk';
++    other[kSource] = 'ispk';
++    other[kInVolume] = 50;
++    other[kInSource] = 'imic';
++    bzero(silence->getBytesNoCopy(), 0x10000);
 +    describe();
 +    setProperty("IOUserClientClass", "SC6820iAudioUserClient");
 +    if (kernel_thread_start(&SC6820iAudio::thread, this, &t) != KERN_SUCCESS)
