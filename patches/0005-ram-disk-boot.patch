@@ -4901,7 +4901,7 @@
 +#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
-@@ -0,0 +1,1128 @@
+@@ -0,0 +1,1141 @@
 +/*
 + * What iOS 6 needs to show something on the Samsung GT-S7262:
 + *
@@ -5652,6 +5652,7 @@
 +    mach_port_t port;
 +    OSAsyncReference64 whom;
 +    IOWorkLoop *loop;
++    uint64_t due;                                               /* when the next frame is, 0: from now */
 +    IOTimerEventSource *timer;
 +    uint64_t ticks;
 +    bool on;
@@ -5880,11 +5881,19 @@
 +{
 +    io_user_reference_t args[6];
 +    uint64_t now = mach_absolute_time(), period;
-+    AbsoluteTime between;
++    AbsoluteTime between, then;
 +    IOReturn r = kIOReturnNotOpen;
 +
 +    clock_interval_to_absolutetime_interval(16667, NSEC_PER_USEC, &between);
 +    period = AbsoluteTime_to_scalar(&between);
++    /* Frames are told by the time they were due, and the next one is counted from there: lateness does not add up. */
++    if (due && now >= due && now - due < period * 8) {
++        uint64_t missed = (now - due) / period;
++
++        ticks += missed;
++        now = due + missed * period;
++    }
++    due = now + period;
 +    ticks++;
 +    args[0] = (uint32_t) ticks;
 +    args[1] = (uint32_t) (ticks >> 32);
@@ -5897,8 +5906,10 @@
 +        r = sendAsyncResult64(whom, kIOReturnSuccess, args, 6);
 +        if (r && r != MACH_SEND_TIMED_OUT && r != MACH_SEND_NO_BUFFER)
 +            on = false;
-+        if (on)
-+            sender->setTimeoutUS(16667);
++        if (on) {
++            AbsoluteTime_to_scalar(&then) = due;
++            sender->wakeAtTime(then);
++        }
 +    }
 +    IOLockUnlock(lock);
 +}
@@ -5988,8 +5999,10 @@
 +        whom[0] = 0;
 +        setAsyncReference64(whom, port, (mach_vm_address_t) in[0], in[1]);
 +        on = in[0] != 0;
-+        if (on)
++        if (on) {
++            due = 0;
 +            timer->setTimeoutUS(16667);
++        }
 +        IOLockUnlock(lock);
 +        return kIOReturnSuccess;
 +    case 0x12:
