@@ -1990,7 +1990,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_mali.c
 +++ work/bsd/dev/sc6820i_mali.c
-@@ -0,0 +1,473 @@
+@@ -0,0 +1,482 @@
 +/*
 + * The graphics processor of the SC6820i: a Mali-400 with one geometry core and two pixel cores.
 + * Switched on and tried at the start: its version numbers, its address translation, and a whole screen filled with
@@ -2316,22 +2316,31 @@
 + * One triangle over the whole target that shows the source stretched. The geometry core sorts it into the bins
 + * once; after that each picture is work for the pixel cores only, as nothing but the source's address changes.
 + */
-+static int copy_setup(void)
++static void forget(void)
 +{
++    __asm__ volatile("dsb");
++    REG(gpu + L2 + 0x10) = 1;                   /* the cache of all cores: it also reads ahead */
++    (void) until(gpu + L2 + 8, 1, 0, 1000);
++}
++
++/* way 0: a rectangle from three corners, 1: a triangle twice as large, 2: that one without a clipping area */
++static int copy_setup(int way)
++{
++    const uint32_t m = way ? 2 : 1;
 +    static const uint32_t program[8] = { 0x000005E6, 0xF1003C20, 0, 0x39001000, 0x00000E4E, 0x000007CF, 0, 0 };
 +    const uint32_t state[16] = { 0, 0, 0xF03B1AD2, 0x0E, 0xFFFF0000, 7, 7, 0, 0xF007, (MEM + COPY_PROGRAM) | (program[0] & 0x1F), 1, 0,
 +                                 MEM + COPY_PICTURES, 0x4021, 0, MEM + COPY_FROM };
 +    /* The triangle is twice as wide and high as the screen's corner points say: the hardware makes a rectangle of it. */
-+    const uint32_t places[12] = { real(WIDTH), 0, 0, real(1), 0, 0, 0, real(1), 0, real(HEIGHT), 0, real(1) };
-+    const uint32_t from[8] = { real(SOURCE_WIDTH), 0, 0, 0, 0, real(SOURCE_HEIGHT), 0, 0 };
++    const uint32_t places[12] = { real(WIDTH * m), 0, 0, real(1), 0, 0, 0, real(1), 0, real(HEIGHT * m), 0, real(1) };
++    const uint32_t from[8] = { real(SOURCE_WIDTH * m), 0, 0, 0, 0, real(SOURCE_HEIGHT * m), 0, 0 };
 +    const uint32_t commands[][2] = {
 +        { 0x200, 0x1000010B }, { 1u << 28 | 1u << 16 | 1, 0x1000010C },
 +        { (WIDTH / 16 - 1) << 24 | (HEIGHT / 16 - 1) << 8, 0x10000109 }, { BINS_WIDE, 0x30000000 },
 +        { MEM + BIN_TABLE, 0x28000000 | (BINS_WIDE * BINS_HIGH - 1) | 1 },
 +        { 0, 0x10000107 }, { real(WIDTH), 0x10000108 }, { 0, 0x10000105 }, { real(HEIGHT), 0x10000106 },
-+        { (HEIGHT - 1) << 15, 0x70000000 | (WIDTH - 1) << 13 }, { 0, 0x1000010E }, { real(1), 0x1000010F },
++        { way == 2 ? 0 : (HEIGHT - 1) << 15, way == 2 ? 0x1000010A : 0x70000000 | (WIDTH - 1) << 13 }, { 0, 0x1000010E }, { real(1), 0x1000010F },
 +        { MEM + COPY, 0x80000000 | (MEM + COPY_PLACES) >> 4 }, { 0x200, 0x1000010B }, { 0, 0x1000010A },
-+        { MEM + COPY_ORDER, 0x10000101 }, { MEM + COPY_PLACES, 0x10000100 }, { 3u << 24, 0x00200000 | 0xF << 16 },
++        { MEM + COPY_ORDER, 0x10000101 }, { MEM + COPY_PLACES, 0x10000100 }, { 3u << 24, 0x00200000 | (way ? 4 : 0xF) << 16 },
 +        { 0, 0x50000000 } };
 +    uint32_t i, start, took;
 +
@@ -2365,7 +2374,7 @@
 +    REG(gpu + 0x0C) = MEM + COPY_COMMANDS + sizeof(commands);
 +    REG(gpu + 0x10) = MEM + HEAP;
 +    REG(gpu + 0x14) = MEM + HEAP + HEAP_BYTES;
-+    __asm__ volatile("dsb");
++    forget();
 +    REG(gpu + 0x20) = 1u << 4;
 +    start = (uint32_t) SC6820i_get_timebase();
 +    REG(gpu + 0x20) = 1u << 1;
@@ -2376,8 +2385,8 @@
 +                REG(mem + BINS + 8), REG(mem + BINS + 12));
 +    for (start = took = 0; start < BINS_WIDE * BINS_HIGH; start++)
 +        took += REG(mem + BINS + start * BIN_BYTES + 4) != 0xB0000000;
-+    SC6820i_log("mali: %u of %u bins have something in them", took, BINS_WIDE * BINS_HIGH);
-+    return (int) i;
++    SC6820i_log("mali: way %d: %u of %u bins have something in them", way, took, BINS_WIDE * BINS_HIGH);
++    return i && took;
 +}
 +
 +/* Stretches a test picture over the whole target, first by the nearest pixel, which can be checked exactly, then smoothly. */
@@ -2389,7 +2398,7 @@
 +    for (y = 0; y < SOURCE_HEIGHT; y++)
 +        for (x = 0; x < SOURCE_WIDTH; x++)
 +            from[y * SOURCE_WIDTH + x] = 0xFF000000 | (y & 0xFF) << 16 | (x & 0xFF) << 8 | (x >> 8 << 4 | y >> 8);
-+    if (!mmu_on(0) || !copy_setup())
++    if (!mmu_on(0) || (!copy_setup(0) && !copy_setup(1) && !copy_setup(2)))
 +        return;
 +    us = draw(0xFF000000, 2, COPIED);
 +    for (y = 0; y < HEIGHT; y++)
