@@ -3978,7 +3978,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,701 @@
+@@ -0,0 +1,702 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -4011,7 +4011,7 @@
 +enum { kGen1 = 0x18, kBusClock = 0x44, kSoftReset = 0x4C };
 +enum { kAnaClocks = 0x67C };
 +/* sound block */
-+enum { kBufferSize = 0x10, kInControl = 0x14, kOutControl = 0x18 };
++enum { kBufferSize = 0x10, kInControl = 0x14, kOutControl = 0x18, kDigitalGain = 0x44 };
 +/* converter, digital half */
 +enum { kTop = 0x00, kDacControl = 0x0C, kSdm0 = 0x10, kSdm1 = 0x14 };
 +/* converter and amplifier in the power chip */
@@ -4149,6 +4149,7 @@
 +        }
 +    }
 +    bits(vbc + kOutControl, BIT(10), 0);
++    bits(vbc + kDigitalGain, 0xFFFF, 0x9898);                   /* on, 0x18: the phone's own setting for this loudspeaker */
 +
 +    SC6820i_ana(kClocks, BIT(4), ~0u);
 +    SC6820i_ana(kClocks, BIT(3), ~0u);
@@ -4157,7 +4158,7 @@
 +    SC6820i_ana(kDac, BIT(7) | BIT(6), ~0u);
 +    SC6820i_ana(kDrive1, BIT(4), ~0u);
 +    SC6820i_ana(kPmu2, BIT(7), ~0u);
-+    SC6820i_ana(kSpeakerMix, 0x0F, ~0u);                        /* left and right: there is one loudspeaker */
++    SC6820i_ana(kSpeakerMix, 0x0F, 0x0C);                       /* left only: the sum of both is too much for loud sounds */
 +    loudness();
 +
 +    SC6820i_ana(kPmu6, 7 << 5, 5 << 5);                         /* the amplifier as the phone's settings have it */
@@ -4248,10 +4249,10 @@
 +                REG(vbc + kOutControl), REG(dma + 4), REG(dma + kDmaState), REG(dma + kDmaUser + 4), position());
 +}
 +
-+/* The amplifier has steps of about 3 dB; the vendor's setting for this loudspeaker is the loudest. */
++/* The amplifier has steps of about 3 dB; the phone's own setting for this loudspeaker, 8, is the loudest. */
 +void SC6820iAudio::loudness(void)
 +{
-+    int below = (int) kSteps - (int) level, gain = 10 - below / 4;
++    int below = (int) kSteps - (int) level, gain = 8 - below / 4;
 +    bool silent = muted || other[kDeepMute] || level == 0;
 +
 +    if (gain < 1)
@@ -4294,7 +4295,7 @@
 +        nanoseconds_to_absolutetime((uint64_t) begin + (uint64_t) rounds * kFrames * 1000000000ULL / kRate, &when);
 +        state->sample = (uint64_t) rounds * kFrames;
 +        state->host = AbsoluteTime_to_scalar(&when);
-+        if (rounds == 30 || rounds == 300)
++        if (rounds == 5 || rounds % 30 == 0)
 +            SC6820i_log("audio: after %u rounds the start moved by %d us", rounds, (int) ((begin - first) / 1000));
 +    }
 +    for (i = last; i != now; i = i + 1 == kFrames ? 0 : i + 1)
