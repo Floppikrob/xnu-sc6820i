@@ -6507,7 +6507,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,802 @@
+@@ -0,0 +1,821 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -7172,6 +7172,24 @@
 +
 +static SC6820iAudio *gAudio;
 +
++extern "C" vm_offset_t pmap_extract(pmap_t pmap, vm_offset_t virt);
++
++/* Memory that was given back must not be reachable any more, or the next owner of the address writes into the sound. */
++static void given_back(IOMemoryDescriptor *m)
++{
++    IOMemoryMap *map = m->map();
++    vm_offset_t at, before;
++
++    if (!map)
++        return;
++    at = (vm_offset_t) map->getVirtualAddress() + 0x5000;
++    (void) *(volatile uint32_t *) at;
++    before = pmap_extract(kernel_pmap, at);
++    map->release();
++    SC6820i_log("audio: the ring at %x was %x, given back %x: %s", (uint32_t) at, (uint32_t) before, (uint32_t) pmap_extract(kernel_pmap, at),
++                before && !pmap_extract(kernel_pmap, at) ? "ADDRESS IS FREE" : "STILL THERE");
++}
++
 +bool SC6820iAudio::start(IOService *provider)
 +{
 +    thread_t t;
@@ -7198,6 +7216,7 @@
 +        return false;
 +    state = (volatile struct status *) page->getBytesNoCopy();
 +    bzero((void *) state, PAGE_SIZE);
++    given_back(samples);
 +    level = 50;
 +    other[kSource] = 'ispk';
 +    other[kInVolume] = 50;
@@ -10704,16 +10723,49 @@
  
          /*
           * The work here is done, the PTE will now have new permissions. Flush the TLBs for the
-@@ -2968,7 +2994,7 @@
+@@ -2956,8 +2982,18 @@
+ 
+             *(uint32_t *) pte = 0;
+ 
+-            if (!pmap_valid_page(pa))
+-                goto EnterPte;
++            /* What was here decides whether there is something to take off the lists, not what comes. */
++            if (!pmap_valid_page(pai)) {
++                if (old_pvh_locked) {
++                    UNLOCK_PVH(pai);
++                    old_pvh_locked = FALSE;
++                }
++                if (pmap->pm_stats.resident_count >= 1) {
++                    pmap_ledger_debit(pmap, task_ledgers.phys_mem, PAGE_SIZE);
++                    OSAddAtomic(-1, &pmap->pm_stats.resident_count);
++                }
++                goto NewPage;
++            }
+ 
+             /*
+              * Set statistics and credit/debit internal pmap ledgers
+@@ -2968,10 +3004,10 @@
                  OSAddAtomic(-1, &pmap->pm_stats.resident_count);
              }
  
 -            if (phys_attribute_test(pa, PMAP_OSPTE_TYPE_WIRED)) {
-+            if (phys_attribute_test(pa, PMAP_OSPTE_TYPE_WIRED) && pmap->pm_stats.wired_count >= 1) {
++            if (phys_attribute_test(pai, PMAP_OSPTE_TYPE_WIRED) && pmap->pm_stats.wired_count >= 1) {
                  assert(pmap->pm_stats.wired_count >= 1);
                  OSAddAtomic(-1, &pmap->pm_stats.wired_count);
-                 phys_attribute_clear(pa, PMAP_OSPTE_TYPE_WIRED);
-@@ -3103,6 +3129,7 @@
+-                phys_attribute_clear(pa, PMAP_OSPTE_TYPE_WIRED);
++                phys_attribute_clear(pai, PMAP_OSPTE_TYPE_WIRED);
+             }
+ 
+             if (pv_h->pmap == PMAP_NULL) {
+@@ -2988,6 +3024,7 @@
+             }
+         }
+ 
++NewPage:
+         pai = pa;
+         pv_h = pai_to_pvh(pai);
+ 
+@@ -3103,6 +3140,7 @@
      template_pte |= pmap_get_cache_attributes(pa);
  
      *(uint32_t *) pte = template_pte;
@@ -10721,7 +10773,7 @@
  
      /* 
       * Unlock the pv. (if it is managed by us)
-@@ -3113,6 +3140,14 @@
+@@ -3113,6 +3151,14 @@
  
   enter_options_done:
      /*
@@ -10736,7 +10788,7 @@
       * Done, now invalidate the TLB for a single page.
       */
      pmap_flush_tlbs(pmap, va, va + PAGE_SIZE);
-@@ -3246,8 +3281,10 @@
+@@ -3246,8 +3292,10 @@
           */
          for (kva = vm_kernel_stext; kva < vm_kernel_etext; kva += PAGE_SIZE) {
              ptep = (pt_entry_t *)pmap_pte(kernel_pmap, (vm_map_offset_t) kva);
@@ -10748,7 +10800,7 @@
          }
      }
  
-@@ -3297,6 +3334,7 @@
+@@ -3297,6 +3345,7 @@
              dpte |= L2_ACCESS_APX;
          }
          *pte = dpte;
@@ -10756,8 +10808,24 @@
      }
  
      /*
-@@ -3373,7 +3411,8 @@
+@@ -3369,11 +3418,23 @@
+         /*
+          * If it isn't a managed page, don't update the pv_table.
+          */
+-        if (!pmap_valid_page(pai))
++        if (!pmap_valid_page(pai)) {
++            /*
++             * The entry itself has to go all the same: whatever the program put at this address next would
++             * have landed in the device's memory (iOS had its own buffers in the ring of the sound).
++             */
++            if (!is_sect) {
++                *cpte = 0;
++                PTE_CLEAN(cpte);
++                if (pmap != kernel_pmap && num_removed < pmap->pm_stats.resident_count)
++                    num_removed++;
++            }
              continue;
++        }
  
          num_removed++;
 -        if (phys_attribute_test(pai, PMAP_OSPTE_TYPE_WIRED)) {
@@ -10766,7 +10834,7 @@
              phys_attribute_clear(pai, PMAP_OSPTE_TYPE_WIRED);
              num_unwired++;
          }
-@@ -3382,6 +3421,7 @@
+@@ -3382,6 +3443,7 @@
           * Nuke the page table entry.
           */
          *cpte = 0;
@@ -10774,7 +10842,7 @@
  
          /*
           * Continue onwards if pmap isn't up yet.. (keep nuking pages!)
-@@ -3555,6 +3595,7 @@
+@@ -3555,6 +3617,7 @@
      our_pmap->pm_l1_phys = new_l1->phys_page << PAGE_SHIFT;
      our_pmap->pm_l1_virt = phys_to_virt(new_l1->phys_page << PAGE_SHIFT);
      bzero((void *)phys_to_virt(new_l1->phys_page << PAGE_SHIFT), PAGE_SIZE);
@@ -10782,7 +10850,7 @@
  
      /*
       * New pmaps have 4096 bytes of TTB area.
-@@ -3650,6 +3691,7 @@
+@@ -3650,6 +3713,7 @@
                   * Remove the mapping, collecting any modify bits.
                   */
                  *(pt_entry_t *) pte = 0;
@@ -10790,7 +10858,7 @@
                  pmap_flush_tlbs(pmap, vaddr, vaddr + PAGE_SIZE);
                  phys_attribute_clear(pn, PMAP_OSPTE_TYPE_REFERENCED | PMAP_OSPTE_TYPE_MODIFIED);
                  if (pmap->pm_stats.resident_count < 1)
-@@ -3684,6 +3726,7 @@
+@@ -3684,6 +3748,7 @@
                   * Write-protect.
                   */
                  *(pt_entry_t *) pte |= (L2_ACCESS_APX);
@@ -10798,7 +10866,7 @@
                  pmap_flush_tlbs(pmap, vaddr, vaddr + PAGE_SIZE);
              }
  
-@@ -3930,8 +3973,15 @@
+@@ -3930,8 +3995,15 @@
                       */
                      if (set_NX)
                          *spte |= L2_NX_BIT;
@@ -10815,7 +10883,7 @@
                      num_found++;
                  }
                  spte++;
-@@ -4041,6 +4091,7 @@
+@@ -4041,6 +4113,7 @@
           * Store the TTE.
           */
          *tte = target;
@@ -10823,7 +10891,7 @@
          vaddr += (_1MB);
      }
      PMAP_UNLOCK(grand);
-@@ -4091,6 +4142,7 @@
+@@ -4091,6 +4164,7 @@
          if (tte == 0)
              panic("pmap_unnest: no tte, grand %p vaddr 0x%llx\n", grand, vaddr);
          *tte = 0;
