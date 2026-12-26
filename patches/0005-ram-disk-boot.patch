@@ -4098,7 +4098,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_wlan.c
 +++ work/bsd/dev/sc6820i_wlan.c
-@@ -0,0 +1,851 @@
+@@ -0,0 +1,853 @@
 +/*
 + * The Wi-Fi interface en0: carries packets between the network code and the chip (sc6820i_wifi.c), and answers the
 + * requests with which iOS (wifid) looks for networks and joins them.
@@ -4603,6 +4603,7 @@
 +            w.want_join = 0;
 +            left |= w.joined;
 +            join_begin();
++            now = SC6820i_get_timebase();               /* it took a while; an old time would look like hours too late */
 +        }
 +        if (w.joining) {
 +            if (w.link && (!w.secret || w.keys == 6)) {
@@ -4624,6 +4625,7 @@
 +        if (w.want_scan && !w.scanning && !w.joining && w.power) {
 +            w.want_scan = 0;
 +            scan_begin();
++            now = SC6820i_get_timebase();
 +        }
 +        if (w.scanning && (w.scanned || now - w.since > 8000000)) {
 +            scan_end();
@@ -5561,7 +5563,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,755 @@
+@@ -0,0 +1,780 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -5605,8 +5607,11 @@
 +enum { kDmaConfig = 0x00, kDmaList = 0x08, kDmaSoftList = 0x0C, kDmaIntList = 0x40, kDmaIntBurst = 0x44, kDmaIntDone = 0x48,
 +       kDmaClrList = 0x70, kDmaClrBurst = 0x74, kDmaClrDone = 0x78, kDmaState = 0x84, kDmaUser = 0x98, kDmaOn = 0xC0, kDmaOff = 0xC4 };
 +
-+/* The ring: 100 blocks of 160 frames, two samples of 16 bits each. It lies above the pictures. */
-+enum { kRing = 0x9F600000, kNodes = 0x9F610000, kFrames = 16000, kBlock = 160, kFirstChannel = 4, kRate = 44100 };
++/*
++ * The ring: 100 blocks of 160 frames, two samples of 16 bits each. It lies above the pictures. iOS writes to it; from
++ * there the sound goes through the filter below into a second ring of the same size, which the mover plays.
++ */
++enum { kRing = 0x9F600000, kNodes = 0x9F610000, kPlayed = 0x9F620000, kAhead = 1600, kSafety = 2560, kFrames = 16000, kBlock = 160, kFirstChannel = 4, kRate = 44100 };
 +
 +struct node { uint32_t config, length, from, to, next, step, fromBlock, toBlock; };
 +
@@ -5626,7 +5631,7 @@
 +
 +class SC6820iAudio : public IOAudio2Device {
 +    OSDeclareDefaultStructors(SC6820iAudio);
-+    vm_offset_t global, ahb, dma, vbc, digital, ring, nodes;
++    vm_offset_t global, ahb, dma, vbc, digital, ring, nodes, output;
 +    IOLock *lock;
 +    IOBufferMemoryDescriptor *page;
 +    IOMemoryDescriptor *samples;
@@ -5636,10 +5641,11 @@
 +    bool powered;
 +    int64_t begin, first;                                       /* nanoseconds: when frame 0 was played */
 +    uint32_t last, rounds, idle, level, muted, starts, other[kControls];
-+    uint32_t loudest, atLimit, jumps, played, gaps, quiet, seen, cleared;                   /* of the sound itself, since it was last logged */
++    uint32_t loudest, atLimit, jumps, played, cleared;                   /* of the sound itself, since it was last logged */
 +    int before;
-+    uint8_t missed[(kFrames + 7) / 8];                          /* frames that were silent when the mover took them */
-+    uint32_t late, told;
++    uint32_t late, slow, filtered;                              /* filtered: how far the second ring is ready */
++    int32_t x1, x2, y1, y2, rest, gain;                         /* the filter's and the limiter's memory */
++    int soften(int x);
 +    void turn(void);
 +    void loudness(void);
 +    void describe(void);
@@ -5803,7 +5809,7 @@
 +        bits(dma + kDmaUser + n / 4 * 4, 0x1Fu << shift, (11 + i) << shift);
 +
 +        /* One step round the whole ring, then again. */
-+        struct node round = { 1u << 26 | 1u << 24 | kBlock * 2, kFrames * 2, kRing + 2 * i, kVBC + 4 * i,
++        struct node round = { 1u << 26 | 1u << 24 | kBlock * 2, kFrames * 2, kPlayed + 2 * i, kVBC + 4 * i,
 +                              kNodes + i * (uint32_t) sizeof(struct node), 4u << 16, 0, 0 };
 +        to = (volatile uint32_t *) (nodes + i * sizeof(struct node));
 +        for (k = 0; k < sizeof(round) / 4; k++)
@@ -5826,7 +5832,7 @@
 +/* The frame the mover takes next. */
 +uint32_t SC6820iAudio::position(void)
 +{
-+    uint32_t at = REG(dma + 0x400 + 0x20 * kFirstChannel + 8) - kRing;
++    uint32_t at = REG(dma + 0x400 + 0x20 * kFirstChannel + 8) - kPlayed;
 +
 +    return at < kFrames * 4 ? at / 4 : 0;
 +}
@@ -5856,10 +5862,32 @@
 +    bits(digital + kDacControl, BIT(14), silent ? BIT(14) : 0);
 +}
 +
++/*
++ * A loudspeaker as small as this cannot move as far as low notes want it to: at loud ringtones it was hoarse. So what
++ * lies below 500 Hz is taken away (12 dB per octave, numbers with 14 bits behind the point); it cannot be heard from
++ * it anyway. Peaks that the filter makes are not cut off, the sound becomes a little lower for a moment.
++ */
++int SC6820iAudio::soften(int x)
++{
++    int64_t s = (int64_t) 15579 * (x + x2) - (int64_t) 31158 * x1 + (int64_t) 31119 * y1 - (int64_t) 14814 * y2 + rest;
++    int32_t y = (int32_t) (s >> 14), size = y < 0 ? -y : y;
++
++    rest = (int32_t) (s & 16383);
++    x2 = x1;
++    x1 = x;
++    y2 = y1;
++    y1 = y;
++    if (size > 28000 && (int64_t) size * gain > (int64_t) 28000 << 15)
++        gain = (int32_t) (((int64_t) 28000 << 15) / size);
++    else if (gain < 1 << 15)
++        gain += (((1 << 15) - gain) >> 12) + 1;
++    return (int) ((int64_t) y * gain >> 15);
++}
++
 +/* Fifty times a second: notes when the ring came round, and clears what was played, so that nothing sounds twice. */
 +void SC6820iAudio::turn(void)
 +{
-+    volatile uint32_t *to = (volatile uint32_t *) ring;
++    volatile uint32_t *to = (volatile uint32_t *) ring, *play = (volatile uint32_t *) output;
 +    uint32_t now, i;
 +    uint64_t host, frames, ns;
 +    AbsoluteTime when;
@@ -5874,7 +5902,6 @@
 +     * The mover's place jumps by a block, 3.6 ms, so a single look at it says too late a time. The earliest start
 +     * that fits all looks is the right one; it may creep up slowly, as the two clocks need not agree exactly.
 +     */
-+    seen = now;
 +    if ((round = now < last))
 +        rounds++;
 +    AbsoluteTime_to_scalar(&when) = host;
@@ -5894,24 +5921,20 @@
 +        if (rounds == 5 || rounds % 30 == 0)
 +            SC6820i_log("audio: after %u rounds the start moved by %d us", rounds, (int) ((begin - first) / 1000));
 +    }
-+    for (i = last; i != now; i = i + 1 == kFrames ? 0 : i + 1) {
-+        int left = (int16_t) to[i], size = left < 0 ? -left : left, jump = left - before;
++    /*
++     * The next piece for the mover: up to 36 ms ahead of it. iOS has written that already, as it keeps 58 ms. What
++     * was taken is wiped, so that nothing sounds twice.
++     */
++    i = (filtered + kFrames - now) % kFrames;
++    if (i > kAhead) {                                           /* the mover has overtaken us */
++        slow++;
++        filtered = (now + kBlock) % kFrames;
++    }
++    for (; filtered != (now + kAhead) % kFrames; filtered = filtered + 1 == kFrames ? 0 : filtered + 1) {
++        uint32_t both = to[filtered];
++        int left = ((int16_t) both + (int16_t) (both >> 16)) / 2, size = left < 0 ? -left : left, jump = left - before;
 +
-+        /* A sound that stops for 8 to 2000 frames and goes on: iOS came too late with it, or we wiped it too early. */
-+        if (left) {
-+            if (quiet >= 8 && quiet < 2000) {
-+                gaps++;
-+                if (told < 60) {
-+                    told++;
-+                    SC6820i_log("audio: gap of %u frames before %u, round %u, looked at %u to %u, values %d then %d", quiet, i, rounds, last, now, before, left);
-+                }
-+            }
-+            quiet = 0;
-+            missed[i / 8] &= ~(1 << i % 8);
-+        } else {
-+            quiet++;
-+            missed[i / 8] |= 1 << i % 8;
-+        }
++        to[filtered] = 0;
 +        before = left;
 +        if (size) {
 +            played++;
@@ -5922,19 +5945,20 @@
 +            if (jump > 20000 || jump < -20000)
 +                jumps++;
 +        }
++        left = soften(left) & 0xFFFF;
++        play[filtered] = (uint32_t) left << 16 | (uint32_t) left;
 +    }
-+    /* Wiped only four blocks behind the mover: it may still be busy with the last ones. */
-+    for (now = (now + kFrames - 4 * kBlock) % kFrames; rounds + last > 4 * kBlock && cleared != now; cleared = cleared + 1 == kFrames ? 0 : cleared + 1)
-+    {
-+        if (to[cleared] && missed[cleared / 8] & 1 << cleared % 8)
-+            late++;                                             /* iOS wrote it after it should have sounded */
++    /* Four blocks behind the mover, which may still be busy with the last ones: what iOS wrote too late, and what was played. */
++    for (i = (now + kFrames - 4 * kBlock) % kFrames; rounds + now > 4 * kBlock && cleared != i; cleared = cleared + 1 == kFrames ? 0 : cleared + 1) {
++        if (to[cleared])
++            late++;
 +        to[cleared] = 0;
++        play[cleared] = 0;
 +    }
-+    now = seen;
 +    if (played >= 3 * kRate) {                                  /* a hoarse sound: is it so already when it comes? */
-+        SC6820i_log("audio: 3 s of sound: loudest %u, at the limit %u, jumps %u, gaps %u, late %u, volume %u of %u, amplifier %x", loudest, atLimit, jumps, gaps, late,
++        SC6820i_log("audio: 3 s of sound: loudest %u, at the limit %u, jumps %u, late %u, slow %u, volume %u of %u, amplifier %x", loudest, atLimit, jumps, late, slow,
 +                    level, (uint32_t) kSteps, SC6820i_ana(kGain3, 0, 0) >> 4);
-+        played = loudest = atLimit = jumps = gaps = late = told = 0;
++        played = loudest = atLimit = jumps = late = slow = 0;
 +    }
 +    __asm__ volatile("dsb");
 +    last = now;
@@ -5970,9 +5994,11 @@
 +        idle = 0;
 +        if (!powered) {
 +            for (i = 0; i < kFrames; i++)
-+                to[i] = 0;
++                to[i] = ((volatile uint32_t *) output)[i] = 0;
 +            __asm__ volatile("dsb");
-+            last = rounds = cleared = quiet = 0;
++            last = rounds = cleared = filtered = 0;
++            x1 = x2 = y1 = y2 = rest = before = 0;
++            gain = 1 << 15;
 +            begin = 0;
 +            power(true);
 +            state->seed++;
@@ -6155,7 +6181,7 @@
 +    setProperty("input latency", kBlock, 32);
 +    setProperty("output latency", kBlock, 32);
 +    setProperty("input safety offset", 2 * kBlock, 32);
-+    setProperty("output safety offset", 16 * kBlock, 32);       /* the mover reads a block ahead; the rest is for a busy processor */
++    setProperty("output safety offset", kSafety, 32);            /* the filter works ahead of the mover; the rest is for a busy processor */
 +    setProperty("io buffer frame size", kFrames, 32);
 +
 +    /* iOS refuses a device for calls and sounds that cannot listen. */
@@ -6197,11 +6223,12 @@
 +    digital = ml_io_map(kDigital, PAGE_SIZE);
 +    ring = ml_io_map(kRing, 0x10000);
 +    nodes = ml_io_map(kNodes, PAGE_SIZE);
++    output = ml_io_map(kPlayed, 0x10000);
 +    lock = IOLockAlloc();
 +    page = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionOutIn | kIOMemoryKernelUserShared, PAGE_SIZE, PAGE_SIZE);
 +    silence = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionOutIn | kIOMemoryKernelUserShared, 0x10000, PAGE_SIZE);
 +    samples = IOMemoryDescriptor::withPhysicalAddress(kRing, 0x10000, kIODirectionOutIn);
-+    if (!global || !ahb || !dma || !vbc || !digital || !ring || !nodes || !lock || !page || !samples || !silence)
++    if (!global || !ahb || !dma || !vbc || !digital || !ring || !nodes || !output || !lock || !page || !samples || !silence)
 +        return false;
 +    state = (volatile struct status *) page->getBytesNoCopy();
 +    bzero((void *) state, PAGE_SIZE);
@@ -9537,8 +9564,8 @@
 +        return (ARM_CACHEBIT_WB_WA_BUFFERED << 2) | (ARM_L2_4KB_TEX(ARM_L2_TEX_100 | ARM_CACHEBIT_WB_WA_BUFFERED));
 +
 +#ifdef BOARD_CONFIG_SC6820I
-+    /* The two frames of the screen and the ring of the sound: not cached, but written in bursts. */
-+    if (pn >= (0x9F200000 >> PAGE_SHIFT) && pn < (0x9F610000 >> PAGE_SHIFT))
++    /* The two frames of the screen and the rings of the sound: not cached, but written in bursts. */
++    if (pn >= (0x9F200000 >> PAGE_SHIFT) && pn < (0x9F630000 >> PAGE_SHIFT))
 +        return ARM_L2_4KB_TEX(ARM_L2_TEX_001);
 +#endif
  
