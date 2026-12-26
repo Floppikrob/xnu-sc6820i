@@ -7645,7 +7645,7 @@
 +#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
-@@ -0,0 +1,1144 @@
+@@ -0,0 +1,1164 @@
 +/*
 + * What iOS 6 needs to show something on the Samsung GT-S7262:
 + *
@@ -8536,6 +8536,26 @@
 +    t[2] = (uint32_t) SC6820i_get_timebase();
 +    drawing += t[1] - t[0];
 +    showing += t[2] - t[1];
++    {
++        /* How long each frame stood: something that moves should get a new one every 16.7 ms. */
++        static uint32_t before, late[4], worst;
++        uint32_t gap = t[2] - before;
++
++        before = t[2];
++        if (gap < 400000) {
++            late[0] += gap > 25000 && gap <= 42000;
++            late[1] += gap > 42000 && gap <= 75000;
++            late[2] += gap > 75000 && gap <= 150000;
++            late[3] += gap > 150000;
++            if (gap > worst)
++                worst = gap;
++        }
++        if (timed == 49) {
++            SC6820i_log("screen: frames that stood for two %u, up to four %u, up to nine %u, more %u, the longest %u ms", late[0], late[1],
++                        late[2], late[3], worst / 1000);
++            late[0] = late[1] = late[2] = late[3] = worst = 0;
++        }
++    }
 +    if (++timed == 50) {
 +        SC6820i_log("screen: 50 frames in %u ms, of it drawing %u us and showing %u us each", (t[2] - first) / 1000, drawing / 50,
 +                    showing / 50);
@@ -10955,16 +10975,18 @@
      }
 --- base4/osfmk/arm/trap.c
 +++ work/osfmk/arm/trap.c
-@@ -37,6 +37,8 @@
+@@ -37,6 +37,10 @@
  #include <mach_assert.h>
  #include <mach_kdp.h>
  #include <kern/thread.h>
 +#include <kern/task.h>
 +#include <kern/processor.h>
++#include <kern/host_statistics.h>
++#include <kern/processor_data.h>
  #include <kern/kalloc.h>
  #include <stdarg.h>
  #include <vm/vm_kern.h>
-@@ -161,6 +163,403 @@
+@@ -161,6 +165,416 @@
   * Handle prefetch and data aborts. (EXC_BAD_ACCESS IS NOT HERE YET)
   */
  static int __abort_count = 0;
@@ -11144,6 +11166,19 @@
 +
 +/* The same since the last line of the pulse: ticks, idle ones, and those of the programs with a low number. */
 +static uint32_t pulse_all, pulse_idle, pulse_kernel, pulse_by[128];
++
++/* Since the last call: page faults, those that wanted an empty page, those that copied one, and pages read in. */
++void SC6820i_faults(uint32_t *out)
++{
++    static uint32_t was[4];
++    vm_statistics64_t v = &PROCESSOR_DATA(current_processor(), vm_stat);
++    uint32_t now[4] = { (uint32_t) v->faults, (uint32_t) v->zero_fill_count, (uint32_t) v->cow_faults, (uint32_t) v->pageins }, i;
++
++    for (i = 0; i < 4; i++) {
++        out[i] = now[i] - was[i];
++        was[i] = now[i];
++    }
++}
 +
 +void SC6820i_busy(uint32_t *out)
 +{
@@ -11368,7 +11403,7 @@
  void sleh_abort(void *context, int reason)
  {
      uint32_t dfsr = 0, dfar = 0, ifsr = 0, ifar = 0, cpsr, exception_type =
-@@ -185,6 +584,10 @@
+@@ -185,6 +599,10 @@
          sleh_fatal_exception(arm_ctx, "sleh_abort: weird abort");
      }
  
@@ -11379,7 +11414,16 @@
      /*
       * We do not want anything entering sleh_abort recursively.
       */
-@@ -412,7 +815,7 @@
+@@ -371,6 +789,8 @@
+                  */
+                 assert(get_preemption_level() == 0);
+                 __abort_count--;
++                /* The registers are put away; fetching a page takes long enough for clock, touch and frames to come in between. */
++                ml_set_interrupts_enabled(TRUE);
+                 code =
+                     vm_fault(map, vm_map_trunc_page(arm_ctx->pc),
+                              (VM_PROT_EXECUTE | VM_PROT_READ), FALSE,
+@@ -412,7 +832,7 @@
                             arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
                             arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
                      printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -11388,7 +11432,16 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -471,7 +874,7 @@
+@@ -442,6 +862,8 @@
+                  */
+                 assert(get_preemption_level() == 0);
+                 __abort_count--;
++                /* The registers are put away; fetching a page takes long enough for clock, touch and frames to come in between. */
++                ml_set_interrupts_enabled(TRUE);
+                 code =
+                     vm_fault(map, vm_map_trunc_page(dfar),
+                              (dfsr & 0x800) ? (VM_PROT_READ | VM_PROT_WRITE)
+@@ -471,7 +893,7 @@
                             arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
                             arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
                      printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -11397,7 +11450,7 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -589,50 +992,20 @@
+@@ -589,50 +1011,20 @@
                        arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                        arm_ctx->pc, arm_ctx->cpsr);
      } else if (cpsr == 0x10) {
@@ -11407,10 +11460,13 @@
 -         * Get the current thread map. 
 -         */
 -        map = thread->map;
--
--        /*
++        vm_map_t map = thread->map;
+ 
+         /*
 -         * Get the current instruction. Do not let the pmaps change.
--         */
++         * VFP and NEON are off until a thread uses them. Turn them on and run
++         * the instruction again; if they were already on, it is really undefined.
+          */
 -        spl_t spl = splhigh();
 -        thumb_offset = (arm_ctx->cpsr & (1 << 5)) ? 1 : 0;
 -        copyin((uint8_t *) (arm_ctx->pc + thumb_offset), &instruction,
@@ -11418,17 +11474,14 @@
 -        splx(spl);
 -
 -        /* i should really fix this crap properly........ */
-+        vm_map_t map = thread->map;
- 
-         /*
--         * Check the instruction encoding to see if it's a coprocessor instruction.
-+         * VFP and NEON are off until a thread uses them. Turn them on and run
-+         * the instruction again; if they were already on, it is really undefined.
-          */
--        instruction = OSSwapInt32(instruction);
 +        if (!thread->machine.vfp_enable) {
 +            spl_t spl = splhigh();
  
+-        /*
+-         * Check the instruction encoding to see if it's a coprocessor instruction.
+-         */
+-        instruction = OSSwapInt32(instruction);
+-
 -        /*
 -         * dyld's faulting one. I really just need to redo all of the VFP detection
 -         * code, which will happen one day... I just hate myself for this.
@@ -11457,7 +11510,7 @@
              return;
          }
  
-@@ -651,7 +1024,7 @@
+@@ -651,7 +1043,7 @@
                 arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                 arm_ctx->pc, arm_ctx->cpsr);
          printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -12316,7 +12369,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +733,140 @@
+@@ -294,6 +733,143 @@
      return 0;
  }
  
@@ -12359,8 +12412,8 @@
 +    SC6820i_log("@ %u ms fed %u left %u mode %x", now, gFeeds, left, mode);
 +    {
 +        extern uint32_t SC6820i_disk_use[6], vm_page_free_count;
-+        extern void SC6820i_busy(uint32_t *out);
-+        uint32_t b[9], d[6], i;
++        extern void SC6820i_busy(uint32_t *out), SC6820i_faults(uint32_t *out);
++        uint32_t b[9], d[6], f[4], i;
 +
 +        SC6820i_busy(b);
 +        for (i = 0; i < 6; i++) {
@@ -12370,6 +12423,9 @@
 +        SC6820i_log("& ticks %u idle %u kernel %u; programs %u:%u %u:%u %u:%u; read %u, %u KB, %u ms; wrote %u, %u KB, %u ms; free %u pages",
 +                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], d[0], d[1] / 2, d[2] / 1000, d[3], d[4] / 2,
 +                    d[5] / 1000, vm_page_free_count);
++        SC6820i_faults(f);
++        if (f[0] > 100)
++            SC6820i_log("& faults %u: empty %u copied %u read %u", f[0], f[1], f[2], f[3]);
 +    }
 +}
 +
