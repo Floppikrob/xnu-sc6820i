@@ -2063,7 +2063,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_mali.c
 +++ work/bsd/dev/sc6820i_mali.c
-@@ -0,0 +1,1234 @@
+@@ -0,0 +1,1233 @@
 +/*
 + * The graphics processor of the SC6820i: a Mali-400 with one geometry core and two pixel cores.
 + * Switched on and tried at the start: its version numbers, its address translation, and a whole screen filled with
@@ -2085,7 +2085,6 @@
 +extern void IOSleep(unsigned ms);
 +extern void SC6820i_clean_all(void);
 +extern unsigned int pmap_find_phys(void *pmap, uint64_t va);
-+extern void *get_task_pmap(task_t t);
 +extern void *kernel_pmap;
 +
 +extern void delay(int us);
