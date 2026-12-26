@@ -13,6 +13,23 @@
  
  bsd/dev/unix_startup.c			standard
  
+--- base4/bsd/conf/param.c
++++ work/bsd/conf/param.c
+@@ -85,8 +85,14 @@
+ 
+ #define	NPROC (20 + 16 * MAXUSERS)
+ #define HNPROC 2500	/* based on thread_max */
++#ifdef BOARD_CONFIG_SC6820I
++/* 52 and 26 from the smallest size of system: Cydia could not start its helpers and left. */
++int	maxproc = 400;
++int	maxprocperuid = 300;
++#else
+ int	maxproc = NPROC;
+ int	maxprocperuid = NPROC/2;
++#endif
+ /*__private_extern__*/ int hard_maxproc = HNPROC;	/* hardcoded limit */
+ int nprocs = 0; /* XXX */
+ 
 --- base4/bsd/dev/arm/unix_signals.c
 +++ work/bsd/dev/arm/unix_signals.c
 @@ -174,6 +174,7 @@
@@ -2063,7 +2080,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_mali.c
 +++ work/bsd/dev/sc6820i_mali.c
-@@ -0,0 +1,1234 @@
+@@ -0,0 +1,1345 @@
 +/*
 + * The graphics processor of the SC6820i: a Mali-400 with one geometry core and two pixel cores.
 + * Switched on and tried at the start: its version numbers, its address translation, and a whole screen filled with
@@ -2593,7 +2610,7 @@
 +};
 +
 +static struct {
-+    int on;                                     /* tried and good */
++    int on, bytes, shifted;                     /* tried and good: all of it, pictures of one byte per dot, pictures at odd places */
 +    uint32_t at, row, width, height;            /* what is drawn on, as the Mali sees it */
 +    uint32_t user, map;                         /* the same as the program sees it */
 +    int n, pages, maps, left, top, right, bottom;
@@ -2739,8 +2756,8 @@
 +    const uint32_t x0 = two.left / 16, y0 = two.top / 16, x1 = (two.right + 15) / 16, y1 = (two.bottom + 15) / 16;
 +    const struct { uint16_t at; uint32_t value; } regs[] = {
 +        { 0x04, MEM + STATE }, { 0x0C, 2 }, { 0x10, 0xFFFFFF }, { 0x14, 0 }, { 0x18, 0 }, { 0x1C, 0 }, { 0x20, 0 }, { 0x24, 0 },
-+        { 0x28, two.width - 1 }, { 0x2C, two.height - 1 },
-+        { 0x34, 0 }, { 0x38, 0 }, { 0x3C, 0 }, { 0x40, 1 }, { 0x44, two.height * 2 - 1 }, { 0x48, 0x77 }, { 0x4C, 1 },
++        { 0x28, wide * 16 - 1 }, { 0x2C, (two.height + 15) / 16 * 16 - 1 },
++        { 0x34, 0 }, { 0x38, 0 }, { 0x3C, 0 }, { 0x40, 1 }, { 0x44, (two.height + 15) / 16 * 32 - 1 }, { 0x48, 0x77 }, { 0x4C, 1 },
 +        { 0x50, 1u << 28 | 1u << 16 | 1 }, { 0x54, 0xE0C }, { 0x58, 0x8888 },
 +        { 0x100, 2 }, { 0x104, two.at }, { 0x108, 3 }, { 0x10C, 0 }, { 0x110, 0 }, { 0x114, two.row / 8 }, { 0x118, 0 },
 +        { 0x11C, 0 }, { 0x120, 0 }, { 0x200, 0 }, { 0x300, 0 } };
@@ -2757,8 +2774,8 @@
 +    s.bottom = (int) y1 * 16;
 +    s.picture[0].at = two.at;
 +    s.picture[0].row = two.row;
-+    s.picture[0].width = two.width;
-+    s.picture[0].height = two.height;
++    s.picture[0].width = (two.width + 15) / 16 * 16;
++    s.picture[0].height = (two.height + 15) / 16 * 16;
 +    s.picture[0].format = 0x16;
 +    s.picture[0].whole = 1;
 +    for (i = 0; i < 4; i++) {
@@ -2905,6 +2922,70 @@
 +    return r ? (r - (8u << 23)) | (v < 0 ? 1u << 31 : 0) : 0;
 +}
 +
++/* The same number in 1/2^24ths, and back. For places in a picture, which go from 0 to 1. */
++static int fine(uint32_t f, int64_t *v)
++{
++    int e = (int) (f >> 23 & 0xFF) - 126;
++    int64_t n = (f & 0x7FFFFF) | 0x800000;
++
++    if (e > 8)
++        return 0;
++    n = e >= 0 ? n << e : e > -24 ? n >> -e : 0;
++    *v = f >> 31 ? -n : n;
++    return 1;
++}
++
++static uint32_t unfine(int64_t v)
++{
++    uint64_t n = (uint64_t) (v < 0 ? -v : v);
++    int top = 63;
++
++    if (!n)
++        return 0;
++    while (!(n >> top))
++        top--;
++    n = top > 23 ? n >> (top - 23) : n << (23 - top);
++    return (v < 0 ? 1u << 31 : 0) | (uint32_t) (top - 24 + 127) << 23 | ((uint32_t) n & 0x7FFFFF);
++}
++
++/*
++ * The Mali wants a picture to begin at a multiple of 64 bytes, and its rows one after the other in memory. So it is
++ * told of a picture that begins a few dots earlier, and the corners' places in it are moved by as much; one that is
++ * kept from its last row to its first is turned over.
++ */
++static int straighten(struct shape *s, int k)
++{
++    struct from *f = &s->picture[k];
++    const uint32_t each = f->format == 0x16 || f->format == 0x17 ? 4 : 1;
++    uint32_t extra, over = 0, wide, i;
++    int64_t u, v;
++
++    if ((int) f->row < 0) {
++        f->row = 0u - f->row;
++        f->at -= f->row * (f->height - 1);
++        over = 1;
++    }
++    extra = (f->at & 63) / each;
++    if (!extra && !over)
++        return !(f->at & 63);
++    wide = f->width + extra;
++    if ((f->at & (each - 1)) || !two.shifted || wide > 4096)
++        return 0;
++    for (i = 0; i < (uint32_t) s->corners; i++) {
++        if (!fine(s->corner[i].u[k], &u) || !fine(s->corner[i].v[k], &v))
++            return 0;
++        if (extra) {
++            u = u * f->width + ((int64_t) extra << 24);
++            s->corner[i].u[k] = unfine(u < 0 ? -(int64_t) ((uint64_t) -u / wide) : (int64_t) ((uint64_t) u / wide));
++        }
++        if (over)
++            s->corner[i].v[k] = unfine((1 << 24) - v);
++    }
++    f->at -= extra * each;
++    f->width = wide;
++    return 1;
++}
++
 +/* Lends the pages of a program to the Mali. Returns where it sees them, 0 if that does not work. */
 +static uint32_t lend(uint32_t user, uint32_t bytes, int write)
 +{
@@ -2968,9 +3049,13 @@
 +    if ((kind && !(bits & 1)) || (kind == 3 && !(bits & 2)))
 +        return refuse(2, kind | bits << 8);
 +    if (W(c, 0xB4) & 1) {
-+        if (W(c, 0xAC) - slide != 0x32D95DC5)
++        if (W(c, 0xAC) - slide == 0x32D95DB1) {     /* wipes, whatever the shape has */
++            s.kind = 0;
++            s.colour = 0;
++        } else if (W(c, 0xAC) - slide != 0x32D95DC5)
 +            return refuse(3, W(c, 0xAC) - slide);
-+        s.over = 1;
++        else
++            s.over = 1;
 +    }
 +#define R(o) W(r, (o) - 0x90)
 +    if (R(0x10C) != 32 || !R(0xFC) || (R(0x100) && (R(0x100) != R(0xFC) || R(0x108) != R(0x104))))
@@ -3018,8 +3103,16 @@
 +    if (s.bottom > h) s.bottom = h;
 +    if (s.left >= s.right || s.top >= s.bottom)
 +        return 1;                               /* nothing of it is seen */
-+    if ((s.right + 15) / 16 * 16 > w || (s.bottom + 15) / 16 * 16 > h)
++    /*
++     * The Mali writes squares of 16 dots. What such a square covers beyond the edge is written back as it was: that has
++     * to be the rest of the row, or below the last one the rest of its page, which belongs to nobody else.
++     */
++    if ((uint32_t) (s.right + 15) / 16 * 64 > row)
 +        return refuse(8, (uint32_t) w << 16 | h);
++    i = (uint32_t) (s.bottom + 15) / 16 * 16;
++    if (i > (uint32_t) h && ((base & 0xFFF) || (base + i * row - 1) >> 12 != (base + (uint32_t) h * row - 1) >> 12))
++        return refuse(8, (uint32_t) w << 16 | h);
++    kind = (uint32_t) s.kind;
 +    for (k = 0; k < (kind == 3 ? 2 : kind ? 1 : 0); k++) {
 +        const uint32_t *t = c + 1 + k * 12;
 +        uint32_t f;
@@ -3027,7 +3120,7 @@
 +        if (!t[0] || copyin(t[8], &f, 4))
 +            return refuse(9, 2);
 +        f -= slide;
-+        s.picture[k].format = f == 0x32D91715 ? 0x16 : f == 0x32D91F85 ? 0x17 : 0;
++        s.picture[k].format = f == 0x32D91715 ? 0x16 : f == 0x32D91F85 ? 0x17 : !two.bytes ? 0 : f == 0x32D938FD ? 0x0B : f == 0x32D942B9 ? 0x09 : 0;
 +        if (!s.picture[k].format)
 +            return refuse(4, f);
 +        s.picture[k].at = t[0];
@@ -3035,11 +3128,15 @@
 +        s.picture[k].width = t[2];
 +        s.picture[k].height = t[3];
 +        s.picture[k].smooth = (t[9] & 0xFFFF) != 0;
-+        if (!t[2] || !t[3] || t[2] > 4096 || t[3] > 4096 || t[1] < t[2] * 4 || t[1] > 0x7FFF)
++        if (!t[2] || !t[3] || t[2] > 4000 || t[3] > 4000)
 +            return refuse(7, t[2] << 16 | t[3]);
-+        if (t[0] & 63)
++        if (!straighten(&s, (int) k))
 +            return refuse(6, t[0] & 63);
-+        if (t[0] < base + (uint32_t) h * row && t[0] + t[1] * t[3] > base)
++        i = s.picture[k].format >= 0x16 ? 4 : 1;
++        if (s.picture[k].row < t[2] * i || s.picture[k].row > 0x7FFF)
++            return refuse(7, t[1]);
++        i = s.picture[k].at;
++        if (i < base + (uint32_t) h * row && i + s.picture[k].row * t[3] > base)
 +            return refuse(10, t[0]);            /* the target itself, with what has not been drawn yet */
 +    }
 +
@@ -3057,14 +3154,14 @@
 +        two.row = row;
 +        two.width = (uint32_t) w;
 +        two.height = (uint32_t) h;
-+        if (!(two.at = lend(base, (uint32_t) h * row, 1))) {
++        if (!(two.at = lend(base, (uint32_t) (h + 15) / 16 * 16 * row - ((h & 15) && (((base + (uint32_t) (h + 15) / 16 * 16 * row - 1) >> 12) != (base + (uint32_t) h * row - 1) >> 12) ? (uint32_t) (-h & 15) * row : 0), 1))) {
 +            two.n = 0;
 +            return refuse(9, 3);
 +        }
 +        begin2();
 +    }
 +    for (k = 0; k < (kind == 3 ? 2 : kind ? 1 : 0); k++)
-+        if (!(s.picture[k].at = lend(s.picture[k].at, s.picture[k].row * (s.picture[k].height - 1) + s.picture[k].width * 4, 0)))
++        if (!(s.picture[k].at = lend(s.picture[k].at, s.picture[k].row * (s.picture[k].height - 1) + s.picture[k].width * (s.picture[k].format >= 0x16 ? 4 : 1), 0)))
 +            return refuse(9, 4);
 +    if (s.left < two.left) two.left = s.left;
 +    if (s.top < two.top) two.top = s.top;
@@ -3121,10 +3218,13 @@
 +{
 +    static const struct { int kind, over, x, y, size; uint32_t colour; } t[] = {
 +        { 0, 0, 0, 0, 320, 0xFF204060 }, { 0, 1, 32, 32, 100, 0x80400010 }, { 1, 0, 200, 40, 64, 0 }, { 1, 1, 200, 120, 64, 0 },
-+        { 2, 1, 200, 200, 64, 0x80604020 }, { 3, 1, 40, 200, 64, 0xC0C08040 }, { 3, 0, 120, 200, 64, 0xFFFFFFFF } };
++        { 2, 1, 200, 200, 64, 0x80604020 }, { 3, 1, 40, 200, 64, 0xC0C08040 }, { 3, 0, 120, 200, 64, 0xFFFFFFFF },
++        { 1, 1, 136, 32, 64, 0 }, { 1, 0, 136, 100, 64, 0 }, { 1, 0, 40, 266, 32, 0 } };   /* one byte per dot; at an odd place; that upside down */
 +    volatile uint32_t *pic = (volatile uint32_t *) (mem + SOURCE), *mask = pic + 64 * 64, *out = (volatile uint32_t *) (mem + TARGET);
-+    uint32_t i, k, x, y, us = 0, bad = 0;
-+    int worst[8], round;
++    volatile uint32_t *odd = mask + 64 * 64 + 14;               /* 56 bytes behind a multiple of 64 */
++    volatile uint32_t *one = odd + 64 * 80 + 24;                /* rows of 80 bytes, 24 bytes behind one */
++    uint32_t i, k, x, y, us = 0, bad = 0, wrong[4] = { 0, 0, 0, 0 };
++    int worst[11], round;
 +    struct shape s;
 +
 +    for (i = 0; i < 64 * 64; i++) {
@@ -3133,18 +3233,22 @@
 +        k = x < 32 ? 255 : 255 - (x - 32) * 8;
 +        pic[i] = k << 24 | (y * 4 * k / 255) << 16 | (x * 4 * k / 255) << 8 | ((x ^ y) * 2 * k / 255);
 +        mask[i] = (y * 4) << 24;
++        odd[y * 80 + x] = pic[i];
++        if (x % 4 == 3)
++            one[y * 20 + x / 4] = ((x - 3) * 3 + y) | ((x - 2) * 3 + y) << 8 | ((x - 1) * 3 + y) << 16 | (x * 3 + y) << 24;
 +    }
 +    for (i = 0; i < 320 * 480; i++)
 +        out[i] = 0xFF000000 | i;
-+    for (i = 0; i < 8; i++)
++    for (i = 0; i < 11; i++)
 +        worst[i] = 0;
++    two.shifted = 1;
 +    for (round = 0; round < 2; round++) {
 +        two.at = MEM + TARGET;
 +        two.row = 320 * 4;
 +        two.width = 320;
 +        two.height = 480;
 +        begin2();
-+        for (i = round ? 3 : 0; i < (round ? 4 : 7); i++) {     /* the second time only one: the rest has to stay */
++        for (i = round ? 3 : 0; i < (round ? 4 : 10); i++) {     /* the second time only one: the rest has to stay */
 +            bzero(&s, sizeof(s));
 +            s.kind = t[i].kind;
 +            s.over = t[i].over;
@@ -3167,6 +3271,21 @@
 +                s.corner[k].u[0] = s.corner[k].u[1] = k == 1 || k == 2 ? 0x3F800000 : 0;
 +                s.corner[k].v[0] = s.corner[k].v[1] = k >= 2 ? 0x3F800000 : 0;
 +            }
++            if (i == 7) {
++                s.picture[0].at = MEM + SOURCE + (uint32_t) ((vm_offset_t) one - (vm_offset_t) pic);
++                s.picture[0].row = 80;
++                s.picture[0].format = 0x0B;
++            } else if (i >= 8) {
++                s.picture[0].at = MEM + SOURCE + (uint32_t) ((vm_offset_t) odd - (vm_offset_t) pic);
++                s.picture[0].row = 320;
++                s.picture[0].width = s.picture[0].height = (uint32_t) t[i].size;
++                if (i == 9) {
++                    s.picture[0].at += 320 * 31;
++                    s.picture[0].row = 0u - 320;
++                }
++            }
++            if (i >= 7 && !straighten(&s, 0))
++                SC6820i_log("mali: shapes: part %u cannot be made straight", i);
 +            if (s.left < two.left) two.left = s.left;
 +            if (s.top < two.top) two.top = s.top;
 +            if (s.right > two.right) two.right = s.right;
@@ -3184,12 +3303,16 @@
 +    }
 +    for (y = 0; y < 480; y++)
 +        for (x = 0; x < 320; x++) {
-+            uint32_t want = y < 320 ? t[0].colour : 0xFF000000 | (y * 320 + x), got = out[y * 320 + x], which = y < 320 ? 0 : 7;
++            uint32_t want = y < 320 ? t[0].colour : 0xFF000000 | (y * 320 + x), got = out[y * 320 + x], which = y < 320 ? 0 : 10;
 +
-+            for (i = 1; i < 7; i++)
++            for (i = 1; i < 10; i++)
 +                if (x >= (uint32_t) t[i].x && y >= (uint32_t) t[i].y && x < (uint32_t) (t[i].x + t[i].size) && y < (uint32_t) (t[i].y + t[i].size)) {
 +                    uint32_t at = (y - t[i].y) * 64 + x - t[i].x, c = t[i].kind ? pic[at] : t[i].colour;
 +
++                    if (i == 7)
++                        c = (((x - 136) * 3 + y - 32) & 0xFF) * 0x01010101u;
++                    if (i == 9)
++                        c = pic[(31 - (y - 266)) * 64 + x - 40];
 +                    if (t[i].kind >= 2)
 +                        c = times(c, t[i].colour);
 +                    if (t[i].kind == 3)
@@ -3202,11 +3325,16 @@
 +            k = (uint32_t) apart(want, got);
 +            if ((int) k > worst[which])
 +                worst[which] = (int) k;
-+            if (k > 4 && !bad++)
++            if (k > 4 && which >= 7 && which < 10)
++                wrong[which - 7]++;
++            else if (k > 4 && !bad++)
 +                SC6820i_log("mali: shapes: first wrong at %u %u: %x instead of %x", x, y, got, want);
 +        }
 +    SC6820i_log("mali: shapes: %u wrong, furthest off by part: %d %d %d %d %d %d %d, rest %d; one small shape in %u us", bad, worst[0],
-+                worst[1], worst[2], worst[3], worst[4], worst[5], worst[6], worst[7], us);
++                worst[1], worst[2], worst[3], worst[4], worst[5], worst[6], worst[10], us);
++    two.bytes = !wrong[0];
++    two.shifted = !wrong[1] && !wrong[2];
++    SC6820i_log("mali: shapes: one byte per dot: %u wrong, off by %d; at odd places %u, %d; upside down %u, %d", wrong[0], worst[7], wrong[1], worst[8], wrong[2], worst[9]);
 +    if (bad)
 +        return;
 +    for (i = 0; i < SPACE_TABLES * 1024; i++)
@@ -3300,7 +3428,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
-@@ -0,0 +1,475 @@
+@@ -0,0 +1,498 @@
 +/*
 + * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
 + * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
@@ -3499,7 +3627,7 @@
 +{
 +    static const uint16_t usage[KEYS] = { 0x40, 0x40, 0x40, 0xE9, 0xEA, 0x30 };
 +    static struct zt_state told;
-+    static uint32_t skip;
++    static uint32_t skip, quiet;
 +    struct hid_finger f[ZT_FINGERS];
 +    int i, changed = 0, moved = 0;
 +
@@ -3517,8 +3645,12 @@
 +        changed |= f[i].changed;
 +        moved |= b->down && (a->x != b->x || a->y != b->y);
 +    }
-+    if ((changed || (moved && skip++ % 2)) && SC6820i_hid_fingers(f))
++    /* A finger that rests is told of as well, ten times a second, as Apple's panels do: iOS waits for it when something is held. */
++    quiet++;
++    if ((changed || (moved && skip++ % 2) || (quiet >= 10 && (is->finger[0].down || is->finger[1].down))) && SC6820i_hid_fingers(f)) {
 +        bcopy(is->finger, told.finger, sizeof(told.finger));
++        quiet = 0;
++    }
 +    for (i = 0; i < KEYS; i++)
 +        if (((told.buttons ^ is->buttons) & (1u << i)) && SC6820i_hid_key(0x0C, usage[i], (is->buttons >> i) & 1))
 +            told.buttons ^= 1u << i;
@@ -3526,25 +3658,44 @@
 +
 +/*
 + * The panel loses a finger that moves fast for a moment, and one drag becomes
-+ * two. So a finger counts as lifted only after 60 ms without a sign of it.
++ * two. So a finger counts as lifted only after 60 ms without a sign of it; one
++ * that comes back far away is another touch, though. A finger that has rested is
++ * also lost at times: it gets 150 ms.
 + */
 +static void bridge(struct zt_state *is)
 +{
 +    static struct zt_finger last[ZT_FINGERS];
-+    static uint32_t gone[ZT_FINGERS], bridged;
++    static uint32_t gone[ZT_FINGERS], held[ZT_FINGERS], lost[ZT_FINGERS], bridged, shown;
++    static struct zt_finger first[ZT_FINGERS];
 +    int i;
 +
 +    for (i = 0; i < ZT_FINGERS; i++) {
-+        if (is->finger[i].down) {
++#define FAR(a, b, d) ((a).x > (b).x + (d) || (b).x > (a).x + (d) || (a).y > (b).y + (d) || (b).y > (a).y + (d))
++        if (is->finger[i].down && last[i].down && gone[i] && FAR(is->finger[i], last[i], 130)) {
++            is->finger[i].down = 0;                     /* lifted now; the new one comes with the next look */
++            last[i].down = 0;
++            gone[i] = 0;
++        } else if (is->finger[i].down) {
++            if (!last[i].down || FAR(is->finger[i], first[i], 16)) {
++                first[i] = is->finger[i];
++                held[i] = lost[i] = 0;
++            } else if (++held[i] == 60 && shown < 60) {
++                shown++;
++                printf("touch0: finger %d rests at %d,%d, lost %u times\n", i, is->finger[i].x, is->finger[i].y, lost[i]);
++            }
++            if (last[i].down && gone[i])
++                lost[i]++;
 +            if (last[i].down && gone[i] && ++bridged <= 40)
 +                printf("touch0: gap of %u polls, %d,%d to %d,%d\n", gone[i], last[i].x, last[i].y, is->finger[i].x,
 +                       is->finger[i].y);
 +            gone[i] = 0;
 +            last[i] = is->finger[i];
 +        } else if (last[i].down) {
-+            if (++gone[i] <= 5)
++            if (++gone[i] <= (held[i] > 40 ? 15u : 5u))
 +                is->finger[i] = last[i];
 +            else {
++                if (held[i] >= 60 && shown < 60)
++                    printf("touch0: finger %d rested %u ms\n", i, held[i] * 10);
 +                gone[i] = 0;
 +                last[i].down = 0;
 +            }
@@ -6356,7 +6507,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,780 @@
+@@ -0,0 +1,802 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -6404,7 +6555,7 @@
 + * The ring: 100 blocks of 160 frames, two samples of 16 bits each. It lies above the pictures. iOS writes to it; from
 + * there the sound goes through the filter below into a second ring of the same size, which the mover plays.
 + */
-+enum { kRing = 0x9F600000, kNodes = 0x9F610000, kPlayed = 0x9F620000, kAhead = 1600, kSafety = 2560, kFrames = 16000, kBlock = 160, kFirstChannel = 4, kRate = 44100 };
++enum { kRing = 0x9F600000, kNodes = 0x9F610000, kPlayed = 0x9F620000, kAhead = 1600, kSafety = 3840, kFrames = 16000, kBlock = 160, kFirstChannel = 4, kRate = 44100 };
 +
 +struct node { uint32_t config, length, from, to, next, step, fromBlock, toBlock; };
 +
@@ -6436,6 +6587,7 @@
 +    uint32_t last, rounds, idle, level, muted, starts, other[kControls];
 +    uint32_t loudest, atLimit, jumps, played, cleared;                   /* of the sound itself, since it was last logged */
 +    int before;
++    uint32_t odd, oddAt, oddShown;                              /* a look at a spoiled sound, for the log */
 +    uint32_t late, slow, filtered;                              /* filtered: how far the second ring is ready */
 +    int32_t x1, x2, y1, y2, rest, gain;                         /* the filter's and the limiter's memory */
 +    int soften(int x);
@@ -6735,11 +6887,32 @@
 +                loudest = size;
 +            if (size >= 32700)
 +                atLimit++;
-+            if (jump > 20000 || jump < -20000)
++            if (jump > 20000 || jump < -20000) {
 +                jumps++;
++                if (!odd++ || odd == 200) {
++                    oddAt = filtered;
++                    SC6820i_log("audio: a jump at %u, the mover at %u, round %u: from %d to %d", filtered, now, rounds, left - jump, left);
++                }
++            }
 +        }
 +        left = soften(left) & 0xFFFF;
 +        play[filtered] = (uint32_t) left << 16 | (uint32_t) left;
++    }
++    if (odd > 200 && oddShown < 3 && (now + kFrames - oddAt) % kFrames > kAhead + 600 && (now + kFrames - oddAt) % kFrames < kFrames / 2) {
++        /* what came late still lies in the ring: how long are its pieces? */
++        uint32_t piece[8] = { 0 }, n = 0, run = 0, k;
++
++        for (k = 0; k < 4000 && n < 8; k++) {
++            if (to[(now + kFrames - 4 * kBlock + kFrames - k) % kFrames])
++                run++;
++            else if (run) {
++                piece[n++] = run;
++                run = 0;
++            }
++        }
++        SC6820i_log("audio: late pieces of %u %u %u %u %u %u %u %u frames", piece[0], piece[1], piece[2], piece[3], piece[4], piece[5], piece[6], piece[7]);
++        oddShown++;
++        odd = 0;
 +    }
 +    /* Four blocks behind the mover, which may still be busy with the last ones: what iOS wrote too late, and what was played. */
 +    for (i = (now + kFrames - 4 * kBlock) % kFrames; rounds + now > 4 * kBlock && cleared != i; cleared = cleared + 1 == kFrames ? 0 : cleared + 1) {
