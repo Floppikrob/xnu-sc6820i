@@ -33,20 +33,23 @@ jobs:
           cd xnu-src
           for p in ../patches/*.patch; do [ -e "$p" ] || continue; echo "== $p"; patch -p1 < "$p"; done
       - name: Compile cache
+        if: runner.arch == 'ARM64'     # on Intel it would be compiled from its source for many minutes
         run: |
           HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install -q ccache 2>&1 | tail -1
           echo "CCACHE_DIR=$HOME/ccache" >> "$GITHUB_ENV"; echo "CCACHE_MAXSIZE=600M" >> "$GITHUB_ENV"
           echo "CCACHE_COMPILERCHECK=string:$(clang --version | head -1)" >> "$GITHUB_ENV"
           echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime" >> "$GITHUB_ENV"
       - uses: actions/cache/restore@v4
+        if: runner.arch == 'ARM64'
         with: { path: ~/ccache, key: "ccache-${{ inputs.runner }}-${{ github.run_id }}", restore-keys: "ccache-${{ inputs.runner }}-" }
       - name: Build
         run: |
           (bash rootfs/build.sh "$PWD/rootfs.img" && python3 tools/mkhfs.py testroot ios.img) > rootfs.log 2>&1 & P=$!
           bash build.sh xnu-src "$BOARD"; R=$?
           wait $P || { cat rootfs.log; exit 1; }
-          tail -5 rootfs.log; ccache -s | head -12; exit $R
+          tail -5 rootfs.log; if command -v ccache > /dev/null; then ccache -s | head -12; fi; exit $R
       - uses: actions/cache/save@v4
+        if: runner.arch == 'ARM64'
         with: { path: ~/ccache, key: "ccache-${{ inputs.runner }}-${{ github.run_id }}" }
       - name: Error summary
         if: always()
