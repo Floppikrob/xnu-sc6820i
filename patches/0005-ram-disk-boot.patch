@@ -141,7 +141,7 @@
 +            state->r[0] = SC6820i_mali_shape(state->r[0], state->r[1], state->r[2], (state->pc & ~0xFFFu) - 0x32DF3000u);
 +        else
 +            SC6820i_mali_finish();
-+        return;
++        thread_exception_return();      /* a call never comes back from here any other way */
 +    }
 +#endif
 +
@@ -2063,7 +2063,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_mali.c
 +++ work/bsd/dev/sc6820i_mali.c
-@@ -0,0 +1,1233 @@
+@@ -0,0 +1,1234 @@
 +/*
 + * The graphics processor of the SC6820i: a Mali-400 with one geometry core and two pixel cores.
 + * Switched on and tried at the start: its version numbers, its address translation, and a whole screen filled with
@@ -2084,6 +2084,7 @@
 +
 +extern void IOSleep(unsigned ms);
 +extern void SC6820i_clean_all(void);
++extern void SC6820i_flush_all(void);
 +extern unsigned int pmap_find_phys(void *pmap, uint64_t va);
 +extern void *kernel_pmap;
 +
@@ -2665,7 +2666,7 @@
 +        p[0] = 0x000205E8; p[1] = 0xF1003C20; p[2] = 0; p[3] = 0x39001000; p[4] = 0x03930E4E; p[5] = 0xF | c0; p[6] = c1; p[7] = c2;
 +        break;
 +    default:
-+        p[0] = 0x023205C8; p[1] = 0xF1043C20; p[2] = 0; p[3] = 0x39001001; p[4] = 0x23930FFE; p[5] = 0xF | c0; p[6] = c1; p[7] = c2;
++        p[0] = 0x023205C8; p[1] = 0xF1083C20; p[2] = 0; p[3] = 0x39001001; p[4] = 0x23930FFE; p[5] = 0xF | c0; p[6] = c1; p[7] = c2;
 +        p[8] = 0x000005E6; p[9] = 0xF1003C20; p[10] = 0; p[11] = 0x39001000; p[12] = 0x03908E4E; p[13] = 0xF;
 +    }
 +    for (i = 0; i < 16; i++) {
@@ -2847,7 +2848,7 @@
 +                (void) mmu_on((uint32_t) i);
 +            SC6820i_log("mali: the processor draws the shapes from now on");
 +        }
-+        SC6820i_clean_all();                    /* the processor may have read ahead what is new now */
++        SC6820i_flush_all();                    /* what the caches hold of it is old now */
 +        two.us += (uint32_t) SC6820i_get_timebase() - t;
 +        two.shapes += (uint32_t) two.n - 1;
 +        if (++two.runs % 200 == 0) {
@@ -11678,7 +11679,7 @@
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
      } else {
-@@ -248,25 +324,341 @@
+@@ -248,25 +324,385 @@
  static void adi_write(uint32_t off, uint32_t value)
  {
      int spin = 0x100000;
@@ -11947,6 +11948,50 @@
 +    irq_back(cpsr);
 +}
 +
++/* The same for the first cache alone, which also forgets everything. */
++static void l1_empty(void)
++{
++    uint32_t size, sets, ways, line, way_bit, s, w;
++
++    __asm__ volatile("mcr p15, 2, %0, c0, c0, 0" : : "r" (0));
++    __asm__ volatile("isb");
++    __asm__ volatile("mrc p15, 1, %0, c0, c0, 0" : "=r" (size));
++    line = (size & 7) + 4;
++    ways = (size >> 3 & 0x3FF) + 1;
++    sets = (size >> 13 & 0x7FFF) + 1;
++    way_bit = ways > 1 ? (uint32_t) __builtin_clz(ways - 1) : 0;
++    for (w = 0; w < ways; w++)
++        for (s = 0; s < sets; s++)
++            __asm__ volatile("mcr p15, 0, %0, c7, c14, 2" : : "r" (w << way_bit | s << line));
++    __asm__ volatile("dsb");
++}
++
++/*
++ * After the graphics processor has written to memory that programs read too: what the caches still hold of it is old.
++ * They write back what is new in them and forget everything. The first cache goes twice, as it may have fetched
++ * something old from the second in between. While the second one is at it, it fills no lines and passes writes
++ * straight on (0xF40), which its makers ask for with this operation.
++ */
++void SC6820i_flush_all(void)
++{
++    uint32_t cpsr = irq_off(), spin = 0x100000;
++
++    l1_empty();
++    if (gL2) {
++        REG(gL2 + 0xF40) = 3;
++        __asm__ volatile("dsb");
++        REG(gL2 + 0x7FC) = 0xFF;
++        while ((REG(gL2 + 0x7FC) & 0xFF) && --spin)
++            barrier();
++        REG(gL2 + 0x730) = 0;
++        __asm__ volatile("dsb");
++        REG(gL2 + 0xF40) = 0;
++        __asm__ volatile("dsb");
++        l1_empty();
++    }
++    irq_back(cpsr);
++}
++
 +/* Lets the processor rest a hundred times, each until the next clock tick. */
 +void SC6820i_rest_test(void)
 +{
@@ -12020,7 +12065,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +671,9 @@
+@@ -279,6 +715,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -12030,7 +12075,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +689,140 @@
+@@ -294,6 +733,140 @@
      return 0;
  }
  

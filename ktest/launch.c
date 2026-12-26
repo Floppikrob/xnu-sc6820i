@@ -241,6 +241,9 @@ __asm__(".text\n.arm\n.align 2\n_svc_long:\n push {r4-r8, lr}\n mov r8, #0x55\n 
         " rsbcs r0, r0, #0\n add sp, sp, #48\n pop {r4-r8, pc}\n");
 static void long_calls(void)
 {
+    /* The two calls of the drawing library (see unix_syscall()). There is no Mali here: a shape is to be refused, and both have to come back. */
+    int shape = sys(8, 0, 0, 0, 0, 0, 0, 0); check_r("a shape is left to the processor", shape, shape == 0);
+    sys(11, 0, 0, 0, 0, 0, 0, 0); check_r("finishing the shapes comes back", 0, 1);
     static u32 cv[8]; u32 t0[2], t1[2]; int r, ms;
     /* cv, waiters, woken (flag 1: none in the kernel), signals, mutex, its two words, flags, seconds (two words), nanoseconds */
     u32 wait[11] = { (u32)cv, 0x100, 1, 0, 0, 0, 0, 0, 0, 0, 200000000 }, signal[11] = { (u32)cv, 0x100, 1, 0, 0, 0, 0, 0, 0, 0, 0 };
