@@ -10561,6 +10561,24 @@
  }
 --- base4/osfmk/arm/pmap.c
 +++ work/osfmk/arm/pmap.c
+@@ -1111,7 +1111,7 @@
+     assert(pn != vm_page_fictitious_addr);
+ 
+     pv_h = pai_to_pvh(pn);
+-    pv_h->flags &= ~bits;
++    OSBitAndAtomic(~(UInt32) bits, (volatile UInt32 *) &pv_h->flags);
+ 
+     return;
+ }
+@@ -1138,7 +1138,7 @@
+     assert(pn != vm_page_fictitious_addr);
+ 
+     pv_h = pai_to_pvh(pn);
+-    pv_h->flags |= bits;
++    OSBitOrAtomic((UInt32) bits, (volatile UInt32 *) &pv_h->flags);
+ 
+     return;
+ }
 @@ -1179,9 +1179,15 @@
   * pmap_get_cache_attributes
   */
@@ -10681,7 +10699,68 @@
          return 0;
  
      /*
-@@ -2349,9 +2372,9 @@
+@@ -1668,9 +1691,51 @@
+  * Clears the referenced and modified bits as specified by the mask
+  * of the specified physical page.
+  */
++/*
++ * The processor does not note by itself that a page was written to. So a program gets a page writable only together
++ * with the mark "changed" (pmap_enter_options), and when the mark is taken away because the page has been saved, the
++ * programs may only read it again: the next write comes back here as a fault. Without this, what a program wrote to a
++ * mapped file it had read before never reached the disk.
++ */
++static void pmap_watch_writes(ppnum_t pn)
++{
++    pv_rooted_entry_t pv_h, pv_e;
++    pv_hashed_entry_t pvh_e;
++
++    if (!pmap_initialized || !pmap_valid_page(pn) || !phys_attribute_test(pn, PMAP_OSPTE_TYPE_MODIFIED))
++        return;
++    pv_h = pai_to_pvh(pn);
++    LOCK_PVH(pn);
++    if (pv_h->pmap != PMAP_NULL) {
++        pv_e = pv_h;
++        do {
++            pvh_e = (pv_hashed_entry_t) pv_e;
++            if (pv_e->pmap != kernel_pmap) {
++                pt_entry_t *pte = (pt_entry_t *) pmap_pte(pv_e->pmap, pv_e->va);
++
++                if (pte && (*pte & L2_ADDR_MASK) == (pn << PAGE_SHIFT) && !(*pte & L2_ACCESS_APX)) {
++                    *pte |= L2_ACCESS_APX;
++                    PTE_CLEAN(pte);
++                    pmap_flush_tlbs(pv_e->pmap, pv_e->va, pv_e->va + PAGE_SIZE);
++                }
++            }
++            pv_e = (pv_rooted_entry_t) queue_next(&pvh_e->qlink);
++        } while (pv_e != pv_h);
++    }
++    UNLOCK_PVH(pn);
++}
++
+ void pmap_clear_refmod(ppnum_t pn, unsigned int mask)
+ {
+-    phys_attribute_clear(pn, mask);
++    int bits = 0;
++
++    if (mask & VM_MEM_MODIFIED) {
++        pmap_watch_writes(pn);
++        bits |= PMAP_OSPTE_TYPE_MODIFIED;
++    }
++    if (mask & VM_MEM_REFERENCED)
++        bits |= PMAP_OSPTE_TYPE_REFERENCED;
++    phys_attribute_clear(pn, bits);
+ }
+ 
+ /**
+@@ -1812,6 +1877,7 @@
+  */
+ void pmap_clear_modify(ppnum_t pn)
+ {
++    pmap_watch_writes(pn);
+     phys_attribute_clear(pn, PMAP_OSPTE_TYPE_MODIFIED);
+ }
+ 
+@@ -2349,9 +2415,9 @@
      virt_begin = *__first_avail;
  
      /*
@@ -10693,7 +10772,7 @@
  
      /*
       * Set the available page amount. 
-@@ -2455,6 +2478,7 @@
+@@ -2455,6 +2521,7 @@
      assert((page->phys_page << PAGE_SHIFT) > gPhysBase);
      ctr = (page->phys_page) - (gPhysBase >> PAGE_SHIFT);
      bzero((void *)phys_to_virt(page->phys_page << PAGE_SHIFT), PAGE_SIZE);
@@ -10701,7 +10780,7 @@
      vm_page_insert(page, pmap->pm_obj, ctr);
  
      /*
-@@ -2725,6 +2749,7 @@
+@@ -2725,6 +2792,7 @@
               * Copy the old entries to the new area.
               */
              bcopy((void *) map->pm_l1_virt, (void *) phys_to_virt(pages->phys_page << PAGE_SHIFT), map->pm_l1_size);
@@ -10709,7 +10788,7 @@
  #if 1
              kprintf("pmap_expand_ttb: 0x%x => 0x%x\n", map->pm_l1_virt, phys_to_virt(pages->phys_page << PAGE_SHIFT));
  #endif
-@@ -2817,6 +2842,7 @@
+@@ -2817,6 +2885,7 @@
       * Overwrite the old L1 mapping in this region with a fresh L1 descriptor.
       */
      *tte = ((page->phys_page << PAGE_SHIFT) & L1_PTE_ADDR_MASK) | L1_TYPE_PTE;
@@ -10717,7 +10796,7 @@
  
      /*
       * Flush the TLBs since we updated the page tables.
-@@ -2852,7 +2878,7 @@
+@@ -2852,7 +2921,7 @@
      /*
       * Only low addresses are supported for user pmaps.
       */
@@ -10726,7 +10805,16 @@
          kprintf("pmap_enter_options: low address 0x%08X is invalid for pmap %p\n", va, pmap);
          return KERN_INVALID_ARGUMENT;
      }
-@@ -2919,14 +2945,14 @@
+@@ -2881,6 +2950,8 @@
+     /*
+      * If the old page already has a mapping, the caller might be changing protection flags.
+      */
++    if (pmap_initialized && pmap != kernel_pmap && (prot & VM_PROT_WRITE) && pmap_valid_page(pa))
++        phys_attribute_set(pa, PMAP_OSPTE_TYPE_MODIFIED);
+     uint32_t old_pte = (*(uint32_t *) pte);
+ 
+     /*
+@@ -2919,14 +2990,14 @@
                  OSAddAtomic(+1, &pmap->pm_stats.wired_count);
                  phys_attribute_set(pa, PMAP_OSPTE_TYPE_WIRED);
                  pmap_ledger_credit(pmap, task_ledgers.wired_mem, PAGE_SIZE);
@@ -10743,7 +10831,7 @@
  
          /*
           * The work here is done, the PTE will now have new permissions. Flush the TLBs for the
-@@ -2956,8 +2982,18 @@
+@@ -2956,8 +3027,18 @@
  
              *(uint32_t *) pte = 0;
  
@@ -10764,7 +10852,7 @@
  
              /*
               * Set statistics and credit/debit internal pmap ledgers
-@@ -2968,10 +3004,10 @@
+@@ -2968,10 +3049,10 @@
                  OSAddAtomic(-1, &pmap->pm_stats.resident_count);
              }
  
@@ -10777,7 +10865,7 @@
              }
  
              if (pv_h->pmap == PMAP_NULL) {
-@@ -2988,6 +3024,7 @@
+@@ -2988,6 +3069,7 @@
              }
          }
  
@@ -10785,7 +10873,7 @@
          pai = pa;
          pv_h = pai_to_pvh(pai);
  
-@@ -3103,6 +3140,7 @@
+@@ -3103,6 +3185,7 @@
      template_pte |= pmap_get_cache_attributes(pa);
  
      *(uint32_t *) pte = template_pte;
@@ -10793,22 +10881,32 @@
  
      /* 
       * Unlock the pv. (if it is managed by us)
-@@ -3113,6 +3151,14 @@
+@@ -3113,9 +3196,22 @@
  
   enter_options_done:
      /*
+-     * Done, now invalidate the TLB for a single page.
 +     * The page may hold new code: make it visible to instruction fetches.
-+     */
+      */
+-    pmap_flush_tlbs(pmap, va, va + PAGE_SIZE);
 +    if ((prot & VM_PROT_EXECUTE) && pmap != kernel_pmap && pmap_valid_page(pa)) {
 +        arm_dcache_wb_range(phys_to_virt(pa << PAGE_SHIFT), PAGE_SIZE);
 +        __asm__ volatile("mcr p15, 0, %0, c7, c5, 0\n mcr p15, 0, %0, c7, c5, 6\n dsb\n isb"::"r"(0):"memory");
 +    }
 +
 +    /*
-      * Done, now invalidate the TLB for a single page.
-      */
-     pmap_flush_tlbs(pmap, va, va + PAGE_SIZE);
-@@ -3246,8 +3292,10 @@
++     * Done, now invalidate the TLB for a single page. Where nothing was mapped before there is nothing to forget:
++     * the processor never remembers an address that led nowhere. Forgetting everything at each page fault made
++     * every program slow for a while afterwards.
++     */
++    if ((old_pte & L2_ADDR_MASK) == 0 && !(old_pte & 3))
++        __asm__ volatile("dsb\n isb":::"memory");
++    else
++        pmap_flush_tlbs(pmap, va, va + PAGE_SIZE);
+ 
+     if (pvh_e != PV_HASHED_ENTRY_NULL) {
+         PV_HASHED_FREE_LIST(pvh_e, pvh_e, 1);
+@@ -3246,8 +3342,10 @@
           */
          for (kva = vm_kernel_stext; kva < vm_kernel_etext; kva += PAGE_SIZE) {
              ptep = (pt_entry_t *)pmap_pte(kernel_pmap, (vm_map_offset_t) kva);
@@ -10820,7 +10918,7 @@
          }
      }
  
-@@ -3297,6 +3345,7 @@
+@@ -3297,6 +3395,7 @@
              dpte |= L2_ACCESS_APX;
          }
          *pte = dpte;
@@ -10828,7 +10926,7 @@
      }
  
      /*
-@@ -3369,11 +3418,23 @@
+@@ -3369,11 +3468,23 @@
          /*
           * If it isn't a managed page, don't update the pv_table.
           */
@@ -10854,7 +10952,7 @@
              phys_attribute_clear(pai, PMAP_OSPTE_TYPE_WIRED);
              num_unwired++;
          }
-@@ -3382,6 +3443,7 @@
+@@ -3382,6 +3493,7 @@
           * Nuke the page table entry.
           */
          *cpte = 0;
@@ -10862,7 +10960,7 @@
  
          /*
           * Continue onwards if pmap isn't up yet.. (keep nuking pages!)
-@@ -3555,6 +3617,7 @@
+@@ -3555,6 +3667,7 @@
      our_pmap->pm_l1_phys = new_l1->phys_page << PAGE_SHIFT;
      our_pmap->pm_l1_virt = phys_to_virt(new_l1->phys_page << PAGE_SHIFT);
      bzero((void *)phys_to_virt(new_l1->phys_page << PAGE_SHIFT), PAGE_SIZE);
@@ -10870,15 +10968,18 @@
  
      /*
       * New pmaps have 4096 bytes of TTB area.
-@@ -3650,6 +3713,7 @@
+@@ -3650,8 +3763,9 @@
                   * Remove the mapping, collecting any modify bits.
                   */
                  *(pt_entry_t *) pte = 0;
 +                PTE_CLEAN(pte);
                  pmap_flush_tlbs(pmap, vaddr, vaddr + PAGE_SIZE);
-                 phys_attribute_clear(pn, PMAP_OSPTE_TYPE_REFERENCED | PMAP_OSPTE_TYPE_MODIFIED);
+-                phys_attribute_clear(pn, PMAP_OSPTE_TYPE_REFERENCED | PMAP_OSPTE_TYPE_MODIFIED);
++                phys_attribute_clear(pn, PMAP_OSPTE_TYPE_REFERENCED);   /* "changed" stays: whoever asks next has to know */
                  if (pmap->pm_stats.resident_count < 1)
-@@ -3684,6 +3748,7 @@
+                     panic("pmap_page_protect: resident_count");
+                 assert(pmap->pm_stats.resident_count >= 1);
+@@ -3684,6 +3798,7 @@
                   * Write-protect.
                   */
                  *(pt_entry_t *) pte |= (L2_ACCESS_APX);
@@ -10886,7 +10987,24 @@
                  pmap_flush_tlbs(pmap, vaddr, vaddr + PAGE_SIZE);
              }
  
-@@ -3930,8 +3995,15 @@
+@@ -3920,9 +4035,13 @@
+                     /*
+                      * Make the PTE RO if necessary.
+                      */
+-                    if (prot & VM_PROT_WRITE)
+-                        *spte &= ~(L2_ACCESS_APX);
+-                    else
++                    if (prot & VM_PROT_WRITE) {
++                        ppnum_t page = (*spte & L2_ADDR_MASK) >> PAGE_SHIFT;
++
++                        /* A program's unchanged page stays read-only until it is really written to. */
++                        if (map == kernel_pmap || !pmap_valid_page(page) || phys_attribute_test(page, PMAP_OSPTE_TYPE_MODIFIED))
++                            *spte &= ~(L2_ACCESS_APX);
++                    } else
+                         *spte |= L2_ACCESS_APX;
+ 
+                     /*
+@@ -3930,8 +4049,15 @@
                       */
                      if (set_NX)
                          *spte |= L2_NX_BIT;
@@ -10903,7 +11021,7 @@
                      num_found++;
                  }
                  spte++;
-@@ -4041,6 +4113,7 @@
+@@ -4041,6 +4167,7 @@
           * Store the TTE.
           */
          *tte = target;
@@ -10911,7 +11029,7 @@
          vaddr += (_1MB);
      }
      PMAP_UNLOCK(grand);
-@@ -4091,6 +4164,7 @@
+@@ -4091,6 +4218,7 @@
          if (tte == 0)
              panic("pmap_unnest: no tte, grand %p vaddr 0x%llx\n", grand, vaddr);
          *tte = 0;

@@ -40,6 +40,30 @@ __attribute__((used)) void start_c(void)
     check_r("small pieces read back", r, ok);
     r = S3(4, fd, 0x10, 100); check_r("writing from a bad address", r, r == -14);
     sys(199, (u32)fd, 0, 0, 0, 0, 0, 0); r = S3(3, fd, 0x10, 100); check_r("reading to a bad address", r, r == -14); S1(6, fd);
+    {                                                                               /* a mapped file: read first, then changed; Cydia's list was lost that way */
+        enum { MAPPED = 12 }; volatile u32 *m, *own; u32 k, round, sum = 0;
+        r = fd = S3(5, "/test/mapped", 0x602, 0644);
+        for (i = 0, ok = r >= 0; i < MAPPED; i++) { fill(0x33334444, (u32)i); ok &= S3(4, fd, page, 4096) == 4096; }
+        S1(95, fd);
+        m = mmap_(0, MAPPED * 4096, 3, 1, fd, 0); own = mmap_(0, 4096, 3, 2, fd, 0);
+        check_r("a file is mapped twice", (int)m, ok && (u32)m < 0xFFFFF000u && (u32)own < 0xFFFFF000u);
+        for (round = 1; round <= 3; round++) {
+            for (k = 0; k < MAPPED * 1024; k++) sum += m[k];
+            for (k = 0; k < MAPPED; k++) m[k * 1024 + round] = round * 1000 + k;
+            r = S3(65, m, MAPPED * 4096, 0x10); check_r("its changes are sent to the disk", r, r == 0);
+        }
+        k = own[7]; own[7] = 0x55556666; ok = own[7] == 0x55556666 && k == m[7];
+        r = S3(65, m, MAPPED * 4096, 0x12); check_r("and the pages are forgotten", r, r == 0 && sum != 1);
+        S2(73, m, MAPPED * 4096); S1(6, fd);
+        fd = S3(5, "/test/mapped", 0, 0); S3(92, fd, 48, 1);
+        for (i = 0, r = 0; i < MAPPED; i++) {
+            if (S3(3, fd, page, 4096) != 4096) r |= 1;
+            for (round = 1; round <= 3; round++) { if (page[round] != round * 1000 + (u32)i) r |= 1 << round; page[round] = 0x33334444 ^ ((u32)i * 1024 + round) * 2654435761u; }
+            if (!holds(0x33334444, (u32)i)) r |= 16;
+        }
+        check_r("what was changed in memory is on the disk", r, r == 0); check_r("a private change stays private", 0, ok);
+        S1(6, fd); S2(73, own, 4096); S1(10, "/test/mapped");
+    }
     r = S1(10, "/test/gone"); check_r("a file is deleted", r, r == 0);
     r = remount(1); check_r("read-only again", r, r == 0);
     r = S3(5, "/test/new", 0x601, 0644); check_r("writing is refused again", r, r == -30);
