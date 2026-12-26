@@ -3940,9 +3940,9 @@
 +
 +void SC6820i_wifi_look(void)
 +{
-+    static const uint16_t pins[][2] = { { 0x1FC, 0x300 }, { 0x200, 0x180 }, { 0x204, 0x180 }, { 0x208, 0x180 }, { 0x20C, 0x180 }, { 0x210, 0x180 },
++    static const uint16_t pins[][2] = { { 0x150, 0x211 } /* the slow clock comes out here: without it the chip is silent */, { 0x1FC, 0x300 }, { 0x200, 0x180 }, { 0x204, 0x180 }, { 0x208, 0x180 }, { 0x20C, 0x180 }, { 0x210, 0x180 },
 +        /* The trace pins carry the chip's switches as ordinary lines, but the boot loader leaves them as they were at power-on. */
-+        { 0x2FC, 0x132 }, { 0x300, 0x130 }, { 0x304, 0x1B8 }, { 0x308, 0x131 }, { 0x30C, 0x132 }, { 0x310, 0x130 }, { 0x314, 0x114 } /* the slow clock */, { 0x318, 0x131 } };
++        { 0x2FC, 0x132 }, { 0x300, 0x130 }, { 0x304, 0x1B8 }, { 0x308, 0x131 }, { 0x30C, 0x132 }, { 0x310, 0x130 }, { 0x314, 0x114 }, { 0x318, 0x131 } };
 +    uint32_t i, a = 0, ocr = 0, card;
 +    int id[4];
 +
@@ -4656,7 +4656,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,730 @@
+@@ -0,0 +1,741 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -4731,7 +4731,7 @@
 +    bool powered;
 +    int64_t begin, first;                                       /* nanoseconds: when frame 0 was played */
 +    uint32_t last, rounds, idle, level, muted, starts, other[kControls];
-+    uint32_t loudest, atLimit, jumps, played;                   /* of the sound itself, since it was last logged */
++    uint32_t loudest, atLimit, jumps, played, gaps, quiet, seen, cleared;                   /* of the sound itself, since it was last logged */
 +    int before;
 +    void turn(void);
 +    void loudness(void);
@@ -4967,6 +4967,7 @@
 +     * The mover's place jumps by a block, 3.6 ms, so a single look at it says too late a time. The earliest start
 +     * that fits all looks is the right one; it may creep up slowly, as the two clocks need not agree exactly.
 +     */
++    seen = now;
 +    if ((round = now < last))
 +        rounds++;
 +    AbsoluteTime_to_scalar(&when) = host;
@@ -4989,7 +4990,13 @@
 +    for (i = last; i != now; i = i + 1 == kFrames ? 0 : i + 1) {
 +        int left = (int16_t) to[i], size = left < 0 ? -left : left, jump = left - before;
 +
-+        to[i] = 0;
++        /* A sound that stops for 8 to 2000 frames and goes on: iOS came too late with it, or we wiped it too early. */
++        if (left) {
++            if (quiet >= 8 && quiet < 2000)
++                gaps++;
++            quiet = 0;
++        } else
++            quiet++;
 +        before = left;
 +        if (size) {
 +            played++;
@@ -5001,10 +5008,14 @@
 +                jumps++;
 +        }
 +    }
++    /* Wiped only four blocks behind the mover: it may still be busy with the last ones. */
++    for (now = (now + kFrames - 4 * kBlock) % kFrames; rounds + last > 4 * kBlock && cleared != now; cleared = cleared + 1 == kFrames ? 0 : cleared + 1)
++        to[cleared] = 0;
++    now = seen;
 +    if (played >= 3 * kRate) {                                  /* a hoarse sound: is it so already when it comes? */
-+        SC6820i_log("audio: 3 s of sound: loudest %u, at the limit %u, jumps %u, volume %u of %u, amplifier %x", loudest, atLimit, jumps,
++        SC6820i_log("audio: 3 s of sound: loudest %u, at the limit %u, jumps %u, gaps %u, volume %u of %u, amplifier %x", loudest, atLimit, jumps, gaps,
 +                    level, (uint32_t) kSteps, SC6820i_ana(kGain3, 0, 0) >> 4);
-+        played = loudest = atLimit = jumps = 0;
++        played = loudest = atLimit = jumps = gaps = 0;
 +    }
 +    __asm__ volatile("dsb");
 +    last = now;
@@ -5042,7 +5053,7 @@
 +            for (i = 0; i < kFrames; i++)
 +                to[i] = 0;
 +            __asm__ volatile("dsb");
-+            last = rounds = 0;
++            last = rounds = cleared = quiet = 0;
 +            begin = 0;
 +            power(true);
 +            state->seed++;
@@ -5384,6 +5395,100 @@
 +    if (r)
 +        SC6820i_log("audio: command %u with %u numbers: %x", selector, a->scalarInputCount, r);
 +    return r;
++}
++
++#endif
+--- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBacklight.cpp
++++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBacklight.cpp
+@@ -0,0 +1,91 @@
++/*
++ * The light behind the screen. iOS looks for a service that says "backlight-control",
++ * reads from it how far the brightness goes, and sets "brightness" whenever the
++ * slider moves, the screen fades or goes dark. Fades come in as many small steps,
++ * so each value can be shown at once.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++
++extern "C" {
++void SC6820i_log(const char *fmt, ...);
++void SC6820i_backlight(uint32_t level);         /* 0: dark, up to 255 */
++}
++
++class AppleARMBacklight : public IOService {
++    OSDeclareDefaultStructors(AppleARMBacklight);
++    IOLock *lock;
++    uint32_t lines;
++    void tell(uint32_t value);
++ public:
++    virtual bool start(IOService *provider);
++    virtual IOReturn setProperties(OSObject *properties);
++};
++
++#define super IOService
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++enum { kDark = 0, kFull = 255, kFirst = 191 };
++
++static void number(OSDictionary *d, const char *name, uint32_t value)
++{
++    OSNumber *n = OSNumber::withNumber(value, 32);
++
++    if (n) {
++        d->setObject(name, n);
++        n->release();
++    }
++}
++
++void AppleARMBacklight::tell(uint32_t value)
++{
++    OSDictionary *all = OSDictionary::withCapacity(1), *one = OSDictionary::withCapacity(3);
++
++    if (all && one) {
++        number(one, "value", value);
++        number(one, "min", kDark);
++        number(one, "max", kFull);
++        all->setObject("brightness", one);
++        setProperty("IODisplayParameters", all);
++    }
++    if (one)
++        one->release();
++    if (all)
++        all->release();
++}
++
++bool AppleARMBacklight::start(IOService *provider)
++{
++    if (!super::start(provider) || !(lock = IOLockAlloc()))
++        return false;
++    setProperty("backlight-control", true);
++    tell(kFirst);
++    registerService();
++    return true;
++}
++
++IOReturn AppleARMBacklight::setProperties(OSObject *properties)
++{
++    OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++    OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("brightness")) : NULL;
++    uint32_t value;
++
++    if (!d)
++        return kIOReturnBadArgument;
++    if (!n)                                     /* the slider's place and the like: nothing to do for the lamp */
++        return kIOReturnSuccess;
++    value = n->unsigned32BitValue();
++    if (value > kFull)
++        value = (int32_t) value < 0 ? kDark : kFull;
++    IOLockLock(lock);
++    SC6820i_backlight(value);
++    tell(value);
++    if (lines++ < 100)
++        SC6820i_log("backlight: %u", value);
++    IOLockUnlock(lock);
++    return kIOReturnSuccess;
 +}
 +
 +#endif
@@ -7681,7 +7786,7 @@
          * messages the kernel after the in-kernel linker has been
 --- base4/iokit/KernelConfigTables.cpp
 +++ work/iokit/KernelConfigTables.cpp
-@@ -47,6 +47,91 @@
+@@ -47,6 +47,97 @@
  "     'IOProviderClass' = IOPlatformExpertDevice;"
  "     'IOProbeScore'    = 1000:32;"
  "   },"
@@ -7708,6 +7813,12 @@
 +"     'IOProviderClass' = IOResources;"
 +"     'IOResourceMatch' = IOKit;"
 +"     'IOMatchCategory' = AppleDiagnosticDataAccessReadOnly;"
++"   },"
++"   {"
++"     'IOClass'         = AppleARMBacklight;"
++"     'IOProviderClass' = IOResources;"
++"     'IOResourceMatch' = IOKit;"
++"     'IOMatchCategory' = AppleARMBacklight;"
 +"   },"
 +"   {"
 +"     'IOClass'         = SC6820iAudio;"
@@ -7813,7 +7924,7 @@
  //
 --- base4/iokit/conf/files.arm
 +++ work/iokit/conf/files.arm
-@@ -16,6 +16,14 @@
+@@ -16,6 +16,15 @@
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMNMI.cpp        optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMCHRPNVRAM.cpp  optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp         optional iokitcpp
@@ -7825,6 +7936,7 @@
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp      optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iNetworkStack.cpp optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iIdentity.cpp   optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBacklight.cpp  optional iokitcpp
  
  # libIOKit
  iokit/Kernel/IOSyncer.cpp                             optional iokitcpp
@@ -10223,7 +10335,7 @@
 +    SC6820i_display(SC6820I_FB_PHYS);
 +}
 +
-+/* 0..255; the lowest levels are kept visible. */
++/* 0 is dark; up to 255, the lowest levels are kept visible. */
 +void SC6820i_backlight(uint32_t level)
 +{
 +    static vm_offset_t pwm, greg, pin;
@@ -10237,7 +10349,7 @@
 +    }
 +    if (level > 255)
 +        level = 255;
-+    if (level < 20)
++    if (level && level < 20)
 +        level = 20;
 +    REG(greg + GREG_CLK_EN) |= (1 << 23) | (1 << 27);
 +    REG(pin + PIN_PWMA) |= 0x20;
