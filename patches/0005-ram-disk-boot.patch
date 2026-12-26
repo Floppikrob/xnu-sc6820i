@@ -4098,7 +4098,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_wlan.c
 +++ work/bsd/dev/sc6820i_wlan.c
-@@ -0,0 +1,858 @@
+@@ -0,0 +1,863 @@
 +/*
 + * The Wi-Fi interface en0: carries packets between the network code and the chip (sc6820i_wifi.c), and answers the
 + * requests with which iOS (wifid) looks for networks and joins them.
@@ -4796,6 +4796,11 @@
 +        return give(q, d, 20);
 +    case 51:
 +        return give(q, "GB", 3);
++    case 106:                                           /* our levels are dBm: lowest, highest, and the weakest of use */
++        put32(d + 4, (uint32_t) -100);
++        put32(d + 8, (uint32_t) -20);
++        put32(d + 12, (uint32_t) -95);
++        return give(q, d, 16);
 +    }
 +    return EOPNOTSUPP;
 +}
