@@ -1,6 +1,6 @@
 --- base4/bsd/conf/files
 +++ work/bsd/conf/files
-@@ -151,6 +151,11 @@
+@@ -151,6 +151,12 @@
  bsd/dev/random/YarrowCoreLib/src/yarrowUtils.c		standard
  
  bsd/dev/memdev.c			standard
@@ -8,6 +8,7 @@
 +bsd/dev/sc6820i_fb.c		standard
 +bsd/dev/sc6820i_mali.c		standard
 +bsd/dev/sc6820i_wifi.c		standard
++bsd/dev/sc6820i_wlan.c		standard
 +bsd/dev/sc6820i_touch.c		standard
  
  bsd/dev/unix_startup.c			standard
@@ -765,7 +766,7 @@
 +extern void SC6820i_l2_test(void);
 +extern int SC6820i_mali_on(uint32_t step);
 +extern void SC6820i_mali_test(void);
-+extern void SC6820i_wifi_look(void);
++extern void SC6820i_wlan_start(void);
 +extern void SC6820i_watchdog_set(uint32_t pairs);
 +extern void SC6820i_mali_off(void);
 +extern void SC6820i_log_profile(void);
@@ -959,7 +960,7 @@
 +        if (ticks % (disk_sim ? 8 : 80) == 0)      /* 750 KB each: seldom, or programs wait for the disk */
 +            log_picture(end >= PIC_COUNT ? ticks / (end / PIC_COUNT) : ticks / 120);
 +        if (ticks == 240 && !disk_sim && end != 8)      /* a minute in, when iOS is up */
-+            SC6820i_wifi_look();
++            SC6820i_wlan_start();
 +        if (ticks % 80 == 0 && ticks < 600 * 4)
 +            SC6820i_log_profile();
 +        if (ticks % 4 == 0 && ticks < 600 * 4)
@@ -3416,7 +3417,7 @@
 +#endif
 --- base4/bsd/dev/sc6820i_wifi.c
 +++ work/bsd/dev/sc6820i_wifi.c
-@@ -0,0 +1,628 @@
+@@ -0,0 +1,678 @@
 +/*
 + * The wireless chip of the Samsung GT-S7262, a BCM4330 on the second SDIO port. This much so far: power, clock,
 + * the first commands, the chip's number, its program, and the first questions to that. Every step goes to the log.
@@ -3437,7 +3438,13 @@
 +extern uint32_t SC6820i_ana(uint32_t off, uint32_t mask, uint32_t value);
 +extern vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t bytes);
 +extern void IOSleep(unsigned int ms);
-+void SC6820i_wifi_look(void);
++int SC6820i_wifi_look(uint8_t *mac);
++int SC6820i_wifi_take(void);
++int SC6820i_wifi_send(uint32_t len);
++uint8_t *SC6820i_wifi_frame(void);
++int SC6820i_wifi_command(uint32_t what, int set, const char *name, const void *data, uint32_t size, uint8_t *out, uint32_t max);
++extern void SC6820i_wlan_event(const uint8_t *p, uint32_t n);
++extern void SC6820i_wlan_input(const uint8_t *p, uint32_t n);
 +
 +#define REG(a)          (*(volatile uint32_t *) (a))
 +#define PORT_PHYS       0x20600000
@@ -3697,8 +3704,8 @@
 +}
 +
 +/*
-+ * One command to the firmware: set, or ask and get up to max bytes of an answer in out. A name, if there is one, goes
-+ * before the data.
++ * Frames, both ways through function 2: 4 bytes with the length and its opposite, 8 with a running number, the
++ * channel (0 questions, 1 events, 2 packets) and how far the chip is ready to listen, then the content.
 + */
 +#define DO_UP           2
 +#define DO_INFRA        20
@@ -3706,67 +3713,148 @@
 +#define DO_RESULTS      51
 +#define DO_GET_NAMED    262
 +#define DO_SET_NAMED    263
++#define FRAMES          0x200000F0u
 +static uint32_t frame[2112], asked;                     /* 8 KB and the headers */
++static uint8_t sent, room;                              /* number of the next frame, and the first the chip does not want yet */
++static uint8_t *answer;                                 /* where the answer to the last question goes */
++static uint32_t answer_max;
++static int answered, answer_error;
++
++/* A content of len bytes, 12 bytes into frame, goes out. */
++static int put_frame(uint32_t channel, uint32_t head, uint32_t len)
++{
++    uint32_t all = 12 + len, size = (all + 3) & ~3u;
++
++    if (size > 512)
++        size = (all + 511) & ~511u;                     /* whole pieces; what is behind the content is ignored */
++    if (size > sizeof(frame))
++        return 0;
++    frame[0] = all | ~all << 16;
++    frame[1] = sent | channel << 8 | head << 24;
++    frame[2] = 0;
++    sent++;
++    return look_at(PART_SDIO) && move(2, 0xA000, frame, size > 512 ? 512 : size, size > 512 ? size / 512 : 1, 1);
++}
++
++uint8_t *SC6820i_wifi_frame(void)
++{
++    return (uint8_t *) frame + 16;
++}
++
++/* A packet that was put to SC6820i_wifi_frame(). Returns 0 if the chip does not want one now, below 0 if it failed. */
++int SC6820i_wifi_send(uint32_t len)
++{
++    if ((uint8_t) (room - sent) == 0 || (uint8_t) (room - sent) >= 0x80)
++        return 0;
++    frame[3] = 0x20;                                    /* the second version of this header, nothing special */
++    return put_frame(2, 12, len + 4) ? 1 : -1;
++}
++
++/* Takes what the chip has and passes it on. Returns the number of frames, or -1. */
++int SC6820i_wifi_take(void)
++{
++    uint32_t i, n, off, at, k, got = 0;
++    uint8_t *f = (uint8_t *) frame;
++
++    i = chip_get(PART_SDIO + 0x20);
++    if (i == ~0u)
++        return -1;
++    if (!(i & FRAMES))
++        return 0;
++    (void) chip_put(PART_SDIO + 0x20, i & FRAMES);
++    if (i & 0x80) {
++        k = chip_get(PART_SDIO + 0x4C);
++        (void) chip_put(PART_SDIO + 0x40, 2);           /* read */
++        if (k & ~0x40000u)
++            SC6820i_log("wifi: message %x", k);
++    }
++    for (; got < 32; got++) {
++        if (!look_at(PART_SDIO))
++            return -1;
++        bzero(frame, 64);
++        if (!move(2, 0xA000, frame, 64, 1, 0))
++            return -1;
++        n = frame[0] & 0xFFFF;
++        if (!n || (n ^ (frame[0] >> 16)) != 0xFFFF)
++            break;
++        for (at = 64; at < n; at += k) {                /* the rest of it, as far as there is room */
++            uint32_t left = n - at, place = at;
++
++            if (at + 512 > sizeof(frame))
++                place = sizeof(frame) - 512;
++            k = left >= 1024 && at + (left & ~511u) <= sizeof(frame) ? left & ~511u : left > 512 ? 512 : (left + 3) & ~3u;
++            if (!move(2, 0xA000, frame + place / 4, k > 512 ? 512 : k, k > 512 ? k / 512 : 1, 0))
++                return -1;
++        }
++        off = f[7];
++        room = f[9];
++        if (off < 12 || off + 4 > n || n > sizeof(frame))
++            continue;
++        k = f[5] & 15;
++        if (k == 0) {
++            uint32_t *q = (uint32_t *) (f + (off & ~3u));
++
++            if (off + 16 > n || q[2] >> 16 != asked || answered)
++                continue;
++            answered = 1;
++            answer_error = q[2] & 1 ? (int) q[3] : 0;
++            if (!answer_error && answer_max)
++                bcopy(f + off + 16, answer, answer_max < sizeof(frame) - off - 16 ? answer_max : sizeof(frame) - off - 16);
++        } else {
++            at = off + 4 + f[off + 3] * 4u;             /* its own small header */
++            if (at < n && k == 1)
++                SC6820i_wlan_event(f + at, n - at);
++            else if (at < n && k == 2)
++                SC6820i_wlan_input(f + at, n - at);
++        }
++    }
++    return (int) got;
++}
++
++/*
++ * One command to the firmware: set, or ask and get up to max bytes of an answer in out. A name, if there is one, goes
++ * before the data.
++ */
 +static int command(uint32_t what, int set, const char *name, const void *data, uint32_t size, uint8_t *out, uint32_t max)
 +{
-+    uint32_t len = name ? (uint32_t) strlen(name) + 1 : 0, body = max > len + size ? max : len + size, all, send, i, tries;
++    uint32_t len = name ? (uint32_t) strlen(name) + 1 : 0, body = max > len + size ? max : len + size, tries;
 +    uint8_t *f = (uint8_t *) frame;
 +
 +    body = (body + 3) & ~3u;
-+    send = 12 + 16 + ((len + size + 3) & ~3u);          /* the room for the answer need not travel */
-+    all = send;
-+    if (send > 508 || body + 28 > sizeof(frame))
-+        return -1;
-+    bzero(frame, sizeof(frame));
-+    frame[0] = all | ~all << 16;
-+    f[4] = (uint8_t) asked;                             /* running number; channel 0: questions */
-+    f[7] = 12;
++    if (28 + len + size > 508 || body + 28 > sizeof(frame))
++        return -1;                                      /* only the question travels, not the room for the answer */
++    bzero(frame, 512);
 +    frame[3] = what;
 +    frame[4] = body;
-+    frame[5] = ++asked << 16 | (set ? 2 : 0);
++    asked = (asked + 1) & 0xFFFF;
++    frame[5] = asked << 16 | (set ? 2 : 0);
 +    if (len)
 +        bcopy(name, f + 28, len);
 +    if (size)
 +        bcopy(data, f + 28 + len, size);
-+    if (!look_at(PART_SDIO) || !move(2, 0xA000, frame, all, 1, 1))
++    answer = out;
++    answer_max = max;
++    answered = 0;
++    if (!put_frame(0, 12, 16 + ((len + size + 3) & ~3u)))
 +        return -2;
-+    for (tries = 0; tries < 200; tries++) {
-+        uint32_t n, off;
-+
-+        IOSleep(5);
-+        i = chip_get(PART_SDIO + 0x20);                 /* what the chip has to say */
-+        if (!(i & 0x200000F0))
-+            continue;
-+        (void) chip_put(PART_SDIO + 0x20, i & 0x200000F0);
-+        if (i & 0x80) {
-+            SC6820i_log("wifi: message %x", chip_get(PART_SDIO + 0x4C));
-+            (void) chip_put(PART_SDIO + 0x40, 2);       /* read */
-+        }
-+        (void) look_at(PART_SDIO);
-+        for (;;) {
-+            bzero(frame, sizeof(frame));
-+            if (!move(2, 0xA000, frame, 64, 1, 0))
-+                return -3;
-+            n = frame[0] & 0xFFFF;
-+            if (!n || (n ^ (frame[0] >> 16)) != 0xFFFF)
-+                break;
-+            for (i = 64; i < n; i += 64)                /* the rest of the frame, as far as there is room */
-+                if (!move(2, 0xA000, i + 64 <= sizeof(frame) ? frame + i / 4 : frame + sizeof(frame) / 4 - 16, 64, 1, 0))
-+                    return -3;
-+            off = f[7];
-+            SC6820i_log("wifi: a frame of %d bytes, channel %d", n, f[5] & 15);
-+            if ((f[5] & 15) || off + 16 > sizeof(frame) || *(uint32_t *) (f + (off & ~3u) + 8) >> 16 != asked)
-+                continue;
-+            if ((*(uint32_t *) (f + (off & ~3u) + 8)) & 1) {
-+                SC6820i_log("wifi: command %d refused: %d", what, *(int *) (f + (off & ~3u) + 12));
-+                return -4;
-+            }
-+            if (max)
-+                bcopy(f + off + 16, out, max < sizeof(frame) - off - 16 ? max : sizeof(frame) - off - 16);
-+            return 0;
-+        }
++    for (tries = 0; tries < 1000 && !answered; tries++) {
++        if (SC6820i_wifi_take() < 0)
++            return -3;
++        if (!answered)
++            IOSleep(tries < 5 ? 1 : 2);
 +    }
-+    return -5;
++    if (!answered)
++        return -5;
++    if (answer_error) {
++        SC6820i_log("wifi: command %d %s refused: %d", what, name ? name : "", answer_error);
++        return -4;
++    }
++    return 0;
++}
++
++int SC6820i_wifi_command(uint32_t what, int set, const char *name, const void *data, uint32_t size, uint8_t *out, uint32_t max)
++{
++    return command(what, set, name, data, size, out, max);
 +}
 +
 +static int question(const char *name, uint8_t *out, uint32_t max)
@@ -3774,61 +3862,18 @@
 +    return command(DO_GET_NAMED, 0, name, NULL, 0, out, max);
 +}
 +
-+/* Looks for networks and lists them. */
-+static void scan(void)
-+{
-+    uint32_t one = 1, size = 8000, n, i, at, k;
-+    uint8_t want[64], *all = (uint8_t *) kalloc(size);
-+    int e, tries;
-+
-+    if (!all)
-+        return;
-+    e = command(DO_UP, 1, NULL, NULL, 0, NULL, 0);
-+    SC6820i_log("wifi: up: %d, ordinary networks: %d", e, command(DO_INFRA, 1, NULL, &one, 4, NULL, 0));
-+    bzero(want, sizeof(want));                          /* any name */
-+    for (i = 36; i < 42; i++)
-+        want[i] = 0xFF;                                 /* any station */
-+    want[42] = 2;                                       /* any kind; want[43]: ask, not only listen */
-+    for (i = 44; i < 60; i++)
-+        want[i] = 0xFF;                                 /* times as usual; and all channels */
-+    e = command(DO_SCAN, 1, NULL, want, sizeof(want), NULL, 0);
-+    SC6820i_log("wifi: search: %d", e);
-+    for (tries = 0; tries < 10; tries++) {
-+        IOSleep(1000);
-+        bzero(all, size);
-+        e = command(DO_RESULTS, 0, NULL, &size, 4, all, size);
-+        if (!e)
-+            break;
-+    }
-+    n = *(uint32_t *) (all + 8);
-+    SC6820i_log("wifi: results: %d after %d s, %d networks in %d bytes, kind %d", e, tries + 1, n, *(uint32_t *) all, *(uint32_t *) (all + 4));
-+    for (i = 0, at = 12; !e && i < n && at + 128 <= size; i++) {
-+        uint8_t *b = all + at, name[33];
-+
-+        k = b[18] < 32 ? b[18] : 32;
-+        bcopy(b + 19, name, k);
-+        name[k] = 0;
-+        SC6820i_log("wifi: network '%s', channel %d, strength %d, capability %x", name, b[72], *(int16_t *) (b + 78), *(uint16_t *) (b + 16));
-+        k = *(uint32_t *) (b + 4);
-+        if (k < 128 || k > size - at)
-+            break;
-+        at += k;
-+    }
-+    kfree(all, 8000);
-+}
-+
 +/* Gives the chip its program and its settings and starts it. */
-+static void program(void)
++static int program(uint8_t *address)
 +{
 +    static const char dir[] = "/usr/local/share/firmware/";
-+    uint32_t room = MEMORY_BYTES, size = room, set = 4096, i, n, bad, v;
-+    uint8_t *mem = (uint8_t *) kalloc(room), *text = (uint8_t *) kalloc(4096), *back = (uint8_t *) kalloc(0x4000), mac[8];
++    uint32_t memory = MEMORY_BYTES, size = memory, set = 4096, i, n, bad, v;
++    uint8_t *mem = (uint8_t *) kalloc(memory), *text = (uint8_t *) kalloc(4096), *back = (uint8_t *) kalloc(0x4000), mac[8];
 +    static char ver[256], path[96];
-+    int e;
++    int e, ok = 0;
 +
 +    if (!mem || !text || !back)
 +        goto out;
-+    bzero(mem, room);
++    bzero(mem, memory);
 +    snprintf(path, sizeof(path), "%sbcm4330.bin", dir);
 +    if ((e = file_get(path, mem, &size))) {
 +        SC6820i_log("wifi: %s cannot be read: %d", path, e);
@@ -3853,16 +3898,16 @@
 +    text[n++] = 0;
 +    while (n & 3)
 +        text[n++] = 0;
-+    if (size + n + 4 > room)
++    if (size + n + 4 > memory)
 +        goto out;
-+    bcopy(text, mem + room - 4 - n, n);
-+    *(uint32_t *) (mem + room - 4) = (n / 4 & 0xFFFF) | ~(n / 4) << 16;
++    bcopy(text, mem + memory - 4 - n, n);
++    *(uint32_t *) (mem + memory - 4) = (n / 4 & 0xFFFF) | ~(n / 4) << 16;
 +
 +    part_stop(PART_ARM, 0);
 +    part_start(PART_RADIO, 0xC, 4);                     /* off and on again, with the rest of it kept quiet */
 +    part_start(PART_MEMORY, 0, 0);
 +    v = (uint32_t) SC6820i_get_timebase();
-+    if (!chip_memory(0, (uint32_t *) mem, (size + 63) & ~63u, 1) || !chip_memory((room - 4 - n) & ~63u, (uint32_t *) (mem + ((room - 4 - n) & ~63u)), room - ((room - 4 - n) & ~63u), 1))
++    if (!chip_memory(0, (uint32_t *) mem, (size + 63) & ~63u, 1) || !chip_memory((memory - 4 - n) & ~63u, (uint32_t *) (mem + ((memory - 4 - n) & ~63u)), memory - ((memory - 4 - n) & ~63u), 1))
 +        goto out;
 +    v = (uint32_t) SC6820i_get_timebase() - v;
 +    for (i = bad = 0; i < size; i += 0x4000) {
@@ -3901,15 +3946,18 @@
 +    bzero(mac, sizeof(mac));
 +    e = question("cur_etheraddr", mac, 6);
 +    SC6820i_log("wifi: address, %d: made by %x:%x:%x", e, mac[0], mac[1], mac[2]);
-+    if (!e)
-+        scan();
++    if (e)
++        goto out;
++    bcopy(mac, address, 6);
++    ok = 1;
 +out:
 +    if (mem)
-+        kfree(mem, room);
++        kfree(mem, memory);
 +    if (text)
 +        kfree(text, 4096);
 +    if (back)
 +        kfree(back, 0x4000);
++    return ok;
 +}
 +
 +static void power(int on)
@@ -3938,7 +3986,8 @@
 +        }
 +}
 +
-+void SC6820i_wifi_look(void)
++/* Wakes the chip. Returns 1 and its address if it runs; then it stays on. */
++int SC6820i_wifi_look(uint8_t *mac)
 +{
 +    static const uint16_t pins[][2] = { { 0x150, 0x211 } /* the slow clock comes out here: without it the chip is silent */, { 0x1FC, 0x300 }, { 0x200, 0x180 }, { 0x204, 0x180 }, { 0x208, 0x180 }, { 0x20C, 0x180 }, { 0x210, 0x180 },
 +        /* The trace pins carry the chip's switches as ordinary lines, but the boot loader leaves them as they were at power-on. */
@@ -3952,7 +4001,7 @@
 +    pin = ml_io_map(PIN_PHYS, PAGE_SIZE);
 +    gpio = ml_io_map(GPIO_PHYS, PAGE_SIZE);
 +    if (!port || !ahb || !greg || !pin || !gpio)
-+        return;
++        return 0;
 +    ahb += 0x200;
 +    SC6820i_log("wifi: before: supply %x %x, clocks %x %x %x %x, pins %x %x %x, switch %x %x %x", SC6820i_ana(LDO_SWITCH, 0, 0),
 +                SC6820i_ana(LDO_VOLTAGE, 0, 0), REG(ahb), REG(greg + GEN1), REG(greg + PLL_SCR), REG(greg + GEN5), REG(pin + 0x1FC),
@@ -4038,12 +4087,868 @@
 +    (void) byte_put(0, 0x110, 64);
 +    (void) byte_put(0, 0x111, 0);
 +    SC6820i_log("wifi: with four lines: number %x, memory part %x", chip_get(0x18000000), chip_get(PART_MEMORY));
-+    program();
++    if (program(mac))
++        return 1;
 +off:
-+    power(0);                                           /* until there is more to do with it */
++    power(0);
 +    change(ahb, PORT_CLOCK, 0);
++    return 0;
 +}
 +
++#endif /* BOARD_CONFIG_SC6820I */
+--- base4/bsd/dev/sc6820i_wlan.c
++++ work/bsd/dev/sc6820i_wlan.c
+@@ -0,0 +1,851 @@
++/*
++ * The Wi-Fi interface en0: carries packets between the network code and the chip (sc6820i_wifi.c), and answers the
++ * requests with which iOS (wifid) looks for networks and joins them.
++ *
++ * The chip's program does the work of the radio itself: it looks for networks, joins them and proves that it knows
++ * the password. iOS gives the key made of the password; it is neither kept nor written anywhere here.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++#ifndef WLAN_TEST
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kernel.h>
++#include <sys/proc.h>
++#include <sys/socket.h>
++#include <sys/sockio.h>
++#include <sys/mbuf.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/kern_event.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <net/if.h>
++#include <net/if_var.h>
++#include <net/if_dl.h>
++#include <net/if_types.h>
++#include <net/if_arp.h>
++#include <net/if_ether.h>
++#include <net/if_media.h>
++#include <net/ethernet.h>
++#include <net/bpf.h>
++#include <net/dlil.h>
++#include <net/kpi_interface.h>
++
++extern void SC6820i_log(const char *fmt, ...);
++extern uint64_t SC6820i_get_timebase(void);             /* microseconds */
++extern void IOSleep(unsigned int ms);
++extern int SC6820i_wifi_look(uint8_t *mac);
++extern int SC6820i_wifi_take(void);
++extern int SC6820i_wifi_send(uint32_t len);
++extern uint8_t *SC6820i_wifi_frame(void);
++extern int SC6820i_wifi_command(uint32_t what, int set, const char *name, const void *data, uint32_t size, uint8_t *out, uint32_t max);
++extern void SC6820i_wlan_publish(const uint8_t *mac);   /* the objects by which iOS finds it */
++#endif
++
++void SC6820i_wlan_event(const uint8_t *p, uint32_t n);
++void SC6820i_wlan_input(const uint8_t *p, uint32_t n);
++void SC6820i_wlan_start(void);
++
++/* What the chip's program understands. */
++#define C_UP            2
++#define C_DOWN          3
++#define C_INFRA         20
++#define C_AUTH          22
++#define C_JOIN          26
++#define C_KEY           45
++#define C_SCAN          50
++#define C_RESULTS       51
++#define C_LEAVE         52
++#define C_STRENGTH      127
++#define C_SET           263
++#define C_PASSWORD      268
++
++/* What it tells. */
++#define E_JOINED        0
++#define E_AUTH          3
++#define E_DEAUTH        5
++#define E_DEAUTH_IND    6
++#define E_ASSOC         7
++#define E_DISASSOC      11
++#define E_DISASSOC_IND  12
++#define E_LINK          16
++#define E_SCANNED       26
++#define E_KEYS          46
++
++#define LIST_BYTES      8000
++
++struct join {                                           /* as iOS sends it: struct apple80211_assoc_data */
++    uint32_t version;
++    uint16_t mode, lower, upper, pad;
++    uint32_t name_bytes;
++    uint8_t name[32], station[6], pad2[2];
++    struct { uint32_t version, bytes, kind; uint16_t flags, index; uint8_t data[32], rest[52]; } key;   /* 0x38 */
++    uint16_t ie_bytes;                                  /* 0x9C; kept as offsets below, the middle is not exact */
++    uint8_t ie[0x101], flags;
++} __attribute__((packed));
++#define JOIN_BYTES      0x1A0
++
++static struct {
++    int ready, power, link, joined, keys;               /* keys: how far the proof of the password is; 6 = done */
++    int want_scan, scanning, scanned, want_join, joining, want_leave, failed;
++    uint64_t since;                                     /* when the search or the joining began */
++    int secret;                                         /* the network has a password that the chip must prove */
++    uint32_t reason, result;                            /* result of the last joining: 0 not yet, 1 good */
++    uint8_t mac[6], station[6], name[32];
++    uint32_t name_bytes, channel;
++    uint16_t lower, upper;
++    uint8_t *list;                                      /* what the last search found */
++    uint32_t list_at, list_left;
++    uint8_t request[JOIN_BYTES];
++    uint32_t in, out, lost;
++} w;
++
++static uint16_t get16(const uint8_t *p) { return (uint16_t) (p[0] | p[1] << 8); }
++static uint32_t get32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t) p[3] << 24; }
++static uint32_t big32(const uint8_t *p) { return (uint32_t) p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
++static void put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t) v; p[1] = (uint8_t) (v >> 8); }
++static void put32(uint8_t *p, uint32_t v) { put16(p, v); put16(p + 2, v >> 16); }
++
++static int set_number(uint32_t what, uint32_t v)
++{
++    return SC6820i_wifi_command(what, 1, NULL, &v, 4, NULL, 0);
++}
++
++static int set_named(const char *name, uint32_t v)
++{
++    return SC6820i_wifi_command(C_SET, 1, name, &v, 4, NULL, 0);
++}
++
++/* Wakes the radio and says what is of interest. */
++static int radio_on(void)
++{
++    static const uint8_t what[] = { E_JOINED, E_AUTH, E_DEAUTH, E_DEAUTH_IND, E_ASSOC, E_DISASSOC, E_DISASSOC_IND, E_LINK, E_SCANNED, E_KEYS };
++    uint8_t mask[16];
++    uint32_t i;
++    int e[6];
++
++    bzero(mask, sizeof(mask));
++    for (i = 0; i < sizeof(what); i++)
++        mask[what[i] / 8] |= 1 << what[i] % 8;
++    e[0] = SC6820i_wifi_command(C_SET, 1, "event_msgs", mask, sizeof(mask), NULL, 0);
++    e[1] = set_named("bus:txglom", 0);                  /* one packet per frame */
++    e[2] = set_named("mpc", 0);                         /* the radio stays on without a network */
++    e[3] = set_named("allmulti", 1);
++    e[4] = SC6820i_wifi_command(C_UP, 1, NULL, NULL, 0, NULL, 0);
++    e[5] = set_number(C_INFRA, 1);
++    SC6820i_log("wlan: radio on: %d %d %d %d %d %d", e[0], e[1], e[2], e[3], e[4], e[5]);
++    return !e[4];
++}
++
++static void scan_begin(void)
++{
++    uint8_t want[64];
++    int i, e;
++
++    bzero(want, sizeof(want));                          /* any name */
++    for (i = 36; i < 42; i++)
++        want[i] = 0xFF;                                 /* any station */
++    want[42] = 2;                                       /* any kind; want[43] = 0: asks, does not only listen */
++    for (i = 44; i < 60; i++)
++        want[i] = 0xFF;                                 /* times as usual; and all channels */
++    e = SC6820i_wifi_command(C_SCAN, 1, NULL, want, sizeof(want), NULL, 0);
++    w.scanning = 1;
++    w.scanned = e != 0;
++    w.since = SC6820i_get_timebase();
++    if (e)
++        SC6820i_log("wlan: search refused: %d", e);
++}
++
++static void scan_end(void)
++{
++    uint32_t size = LIST_BYTES;
++    int e;
++
++    w.scanning = w.scanned = 0;
++    w.list_left = 0;
++    bzero(w.list, LIST_BYTES);
++    e = SC6820i_wifi_command(C_RESULTS, 0, NULL, &size, 4, w.list, LIST_BYTES);
++    if (!e) {
++        w.list_left = get32(w.list + 8);
++        w.list_at = 12;
++    }
++    SC6820i_log("wlan: search: %d, %d networks after %d ms", e, w.list_left, (int) (SC6820i_get_timebase() - w.since) / 1000);
++}
++
++/* One network of the list in the form iOS expects, without what follows it. Returns 0 at the end. */
++static int next_network(uint8_t *r, const uint8_t **ie, uint32_t *ie_bytes)
++{
++    const uint8_t *b = w.list + w.list_at;
++    uint32_t size, i, n;
++
++    if (!w.list_left || w.list_at + 128 > LIST_BYTES)
++        return 0;
++    size = get32(b + 4);
++    if (size < 128 || size > LIST_BYTES - w.list_at) {
++        w.list_left = 0;
++        return 0;
++    }
++    bzero(r, 0x8C);
++    put32(r, 1);
++    put32(r + 4, 1);
++    put32(r + 8, b[88] ? b[88] : b[72]);                /* channel */
++    put32(r + 12, 0x0A);                                /* 2.4 GHz, 20 MHz */
++    put16(r + 16, (uint32_t) (int8_t) b[80]);           /* noise */
++    put16(r + 18, get16(b + 78));                       /* strength */
++    put16(r + 20, get16(b + 14));
++    put16(r + 22, get16(b + 16));
++    bcopy(b + 8, r + 24, 6);
++    n = get32(b + 52);
++    if (n > 15)
++        n = 15;
++    r[30] = (uint8_t) n;
++    for (i = 0; i < n; i++)
++        put32(r + 32 + i * 4, (b[56 + i] & 0x7F) / 2);
++    n = b[18] < 32 ? b[18] : 32;
++    r[92] = (uint8_t) n;
++    bcopy(b + 19, r + 93, n);
++    i = get16(b + 116);
++    n = get32(b + 120);
++    if (i < 116 || i > size || n > size - i)
++        n = 0;
++    *ie = b + i;
++    *ie_bytes = n;
++    w.list_at += size;
++    w.list_left--;
++    return 1;
++}
++
++/* How a network enciphers, from its own description: 2 the older way, 4 the newer one. */
++static uint32_t cipher(uint8_t kind)
++{
++    return kind == 4 ? 4 : kind == 2 ? 2 : kind == 1 || kind == 5 ? 1 : 0;
++}
++
++static void join_begin(void)
++{
++    const uint8_t *q = w.request, *ie = q + 0x9E;
++    uint32_t kind = get32(q + 0x40), bytes = get32(q + 0x3C), ways = 0, wpa = 0, i;
++    uint8_t to[68];
++    int e[7];
++
++    w.joining = 1;
++    w.failed = w.joined = w.link = w.keys = 0;
++    w.result = w.reason = 0;
++    w.since = SC6820i_get_timebase();
++    w.lower = get16(q + 6);
++    w.upper = get16(q + 8);
++    w.name_bytes = get32(q + 12) < 32 ? get32(q + 12) : 32;
++    bcopy(q + 16, w.name, 32);
++    if (w.upper & 0x0A) {                               /* with a password: WPA or WPA2 */
++        wpa = w.upper & 8 ? 0x80 : 4;
++        if (ie[0] == 0x30)
++            ways = cipher(ie[7]) | cipher(ie[13]);
++        else if (ie[0] == 0xDD)
++            ways = cipher(ie[11]) | cipher(ie[17]);
++        if (!(ways & 6))
++            ways = 6;
++    } else if (kind == 1 || kind == 2)
++        ways = 1;
++    w.secret = wpa != 0;
++    bzero(e, sizeof(e));
++    (void) SC6820i_wifi_command(C_LEAVE, 1, NULL, NULL, 0, NULL, 0);
++    e[0] = set_number(C_INFRA, 1);
++    e[1] = set_number(C_AUTH, w.lower == 2);
++    e[2] = set_named("wsec", ways);
++    e[3] = set_named("wpa_auth", wpa);
++    e[4] = set_named("sup_wpa", wpa != 0);
++    if (wpa && kind == 6 && bytes == 32) {              /* the key goes over as 64 letters */
++        bzero(to, sizeof(to));
++        put16(to, 64);
++        put16(to + 2, 1);
++        for (i = 0; i < 64; i++) {
++            uint8_t h = q[0x48 + i / 2] >> (i & 1 ? 0 : 4) & 15;
++
++            to[4 + i] = h < 10 ? '0' + h : 'a' + h - 10;
++        }
++        e[5] = SC6820i_wifi_command(C_PASSWORD, 1, NULL, to, sizeof(to), NULL, 0);
++        bzero(to, sizeof(to));
++    } else if (ways == 1) {
++        static uint8_t key[164];
++
++        bzero(key, sizeof(key));
++        put32(key, get16(q + 0x46));
++        put32(key + 4, bytes < 32 ? bytes : 32);
++        bcopy(q + 0x48, key + 8, bytes < 32 ? bytes : 32);
++        put32(key + 112, bytes > 5 ? 3 : 1);
++        put32(key + 116, 2);                            /* the one to send with */
++        e[5] = SC6820i_wifi_command(C_KEY, 1, NULL, key, sizeof(key), NULL, 0);
++        bzero(key, sizeof(key));
++    }
++    bzero(w.request + 0x38, 0x64);
++    bzero(to, sizeof(to));
++    put32(to, w.name_bytes);
++    bcopy(w.name, to + 4, w.name_bytes);
++    e[6] = SC6820i_wifi_command(C_JOIN, 1, NULL, to, 36, NULL, 0);
++    SC6820i_log("wlan: joining: ways %x, kind %x, key %d of %d bytes: %d %d %d %d %d %d %d", ways, w.upper, kind, bytes,
++                e[0], e[1], e[2], e[3], e[4], e[5], e[6]);
++    if (e[6])
++        w.failed = 1;
++}
++
++/* What the chip tells; called while its frames are taken, so no question may be asked here. */
++void SC6820i_wlan_event(const uint8_t *p, uint32_t n)
++{
++    uint32_t kind, state, reason, flags;
++
++    if (n < 72 || p[12] != 0x88 || p[13] != 0x6C)
++        return;
++    flags = p[26] << 8 | p[27];
++    kind = big32(p + 28);
++    state = big32(p + 32);
++    reason = big32(p + 36);
++    if (kind != E_SCANNED)
++        SC6820i_log("wlan: event %d, state %d, reason %d, flags %x", kind, state, reason, flags);
++    switch (kind) {
++    case E_SCANNED:
++        w.scanned = 1;
++        break;
++    case E_JOINED:
++        if (state)
++            w.failed = 1;
++        break;
++    case E_LINK:
++        w.link = flags & 1;
++        if (w.link)
++            bcopy(p + 48, w.station, 6);
++        break;
++    case E_KEYS:
++        w.keys = (int) state;
++        if (state == 7)
++            w.failed = 1;
++        break;
++    case E_DEAUTH_IND:
++    case E_DISASSOC_IND:
++        w.reason = reason;
++        if (w.joining && w.link)
++            w.failed = 1;
++        w.link = 0;
++        break;
++    }
++}
++
++#ifndef WLAN_TEST
++/* ---- the interface ---- */
++
++#define SET_80211       0x802069C8u
++#define GET_80211       0xC02069C9u
++
++struct request {                                        /* struct apple80211req */
++    char name[16];
++    uint32_t type, value, bytes;
++    user32_addr_t data;
++};
++
++/* What iOS is told. */
++#define M_POWER         1
++#define M_NAME          2
++#define M_STATION       3
++#define M_LINK          4
++#define M_JOINED        9
++#define M_SCANNED       10
++
++#define QUEUE           64
++
++static ifnet_t ifp0;
++static lck_mtx_t *chip_lock, *queue_lock;
++static mbuf_t queue[QUEUE];
++static uint32_t queue_in, queue_out;
++static int packets;                                     /* taken in this round */
++
++static void tell(uint32_t code, const void *data, uint32_t n)
++{
++    struct kev_msg m;
++    char name[16];
++
++    bzero(&m, sizeof(m));
++    bzero(name, sizeof(name));
++    strlcpy(name, "en0", sizeof(name));
++    m.vendor_code = KEV_VENDOR_APPLE;
++    m.kev_class = KEV_IEEE80211_CLASS;
++    m.kev_subclass = 1;
++    m.event_code = code;
++    m.dv[0].data_ptr = name;
++    m.dv[0].data_length = sizeof(name);
++    m.dv[1].data_ptr = (void *) (uintptr_t) data;
++    m.dv[1].data_length = n;
++    (void) kev_post_msg(&m);
++}
++
++static void tell_link(int up)
++{
++    uint8_t d[20];
++
++    bzero(d, sizeof(d));
++    d[0] = !up;
++    if (up)
++        put32(d + 4, (uint32_t) -50);
++    else
++        put32(d + 16, w.reason);
++    (void) ifnet_set_flags(ifp0, up ? IFF_RUNNING : 0, IFF_RUNNING);
++    dlil_post_msg(ifp0, KEV_DL_SUBCLASS, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF, NULL, 0);
++    tell(M_NAME, NULL, 0);
++    tell(M_STATION, NULL, 0);
++    tell(M_LINK, d, sizeof(d));
++    SC6820i_log("wlan: %s after %d ms", up ? "joined" : "left", (int) (SC6820i_get_timebase() - w.since) / 1000);
++}
++
++void SC6820i_wlan_input(const uint8_t *p, uint32_t n)
++{
++    struct ifnet_stat_increment_param st;
++    unsigned int pieces = 1;
++    mbuf_t m;
++
++    if (!ifp0 || n < 14 || n > 1600)
++        return;
++    if (mbuf_allocpacket(MBUF_DONTWAIT, n + 2, &pieces, &m)) {
++        w.lost++;
++        return;
++    }
++    (void) mbuf_setdata(m, (uint8_t *) mbuf_data(m) + 2, n);    /* the addresses behind the header lie even */
++    mbuf_pkthdr_setlen(m, n);
++    bcopy(p, mbuf_data(m), n);
++    (void) mbuf_pkthdr_setrcvif(m, ifp0);
++    bpf_tap_in(ifp0, DLT_EN10MB, m, NULL, 0);
++    mbuf_pkthdr_setheader(m, mbuf_data(m));
++    (void) mbuf_setdata(m, (uint8_t *) mbuf_data(m) + 14, n - 14);
++    mbuf_pkthdr_setlen(m, n - 14);
++    bzero(&st, sizeof(st));
++    st.packets_in = 1;
++    st.bytes_in = n;
++    (void) ifnet_input(ifp0, m, &st);
++    w.in++;
++    packets++;
++}
++
++static errno_t output(ifnet_t ifp, mbuf_t m)
++{
++    int full;
++
++    lck_mtx_lock(queue_lock);
++    full = queue_in - queue_out >= QUEUE || !w.joined;
++    if (!full)
++        queue[queue_in++ % QUEUE] = m;
++    lck_mtx_unlock(queue_lock);
++    if (full) {
++        mbuf_freem(m);
++        w.lost++;
++        return ENOBUFS;
++    }
++    wakeup(&w);
++    return 0;
++}
++
++/* Gives the waiting packets to the chip. */
++static void send_all(void)
++{
++    for (;;) {
++        struct ifnet_stat_increment_param st;
++        uint32_t n = 0;
++        mbuf_t m = NULL;
++        int r = 1;
++
++        lck_mtx_lock(queue_lock);
++        if (queue_in != queue_out)
++            m = queue[queue_out % QUEUE];
++        lck_mtx_unlock(queue_lock);
++        if (!m)
++            return;
++        if (w.joined) {
++            n = (uint32_t) mbuf_pkthdr_len(m);
++            if (n >= 14 && n <= 1600 && !mbuf_copydata(m, 0, n, SC6820i_wifi_frame()))
++                r = SC6820i_wifi_send(n);
++            if (!r)
++                return;                                 /* it wants no more now */
++            if (r > 0) {
++                bpf_tap_out(ifp0, DLT_EN10MB, m, NULL, 0);
++                bzero(&st, sizeof(st));
++                st.packets_out = 1;
++                st.bytes_out = n;
++                (void) ifnet_stat_increment(ifp0, &st);
++                w.out++;
++                packets++;
++            } else
++                w.lost++;
++        }
++        lck_mtx_lock(queue_lock);
++        queue_out++;
++        lck_mtx_unlock(queue_lock);
++        mbuf_freem(m);
++    }
++}
++
++static void work(void)
++{
++    uint64_t busy = 0, looked = 0;
++    int quiet = 0;
++
++    for (;;) {
++        int scan_done = 0, join_done = 0, left = 0, r;
++        uint64_t now = SC6820i_get_timebase();
++
++        packets = 0;
++        lck_mtx_lock(chip_lock);
++        r = SC6820i_wifi_take();
++        if (r < 0 && quiet++ < 5)
++            SC6820i_log("wlan: the chip cannot be read");
++        if (w.want_leave) {
++            w.want_leave = 0;
++            left = w.joined;
++            w.joined = w.joining = w.link = 0;
++            (void) SC6820i_wifi_command(C_LEAVE, 1, NULL, NULL, 0, NULL, 0);
++        }
++        if (w.want_join && w.power) {
++            w.want_join = 0;
++            left |= w.joined;
++            join_begin();
++        }
++        if (w.joining) {
++            if (w.link && (!w.secret || w.keys == 6)) {
++                w.joining = 0;
++                w.joined = 1;
++                w.result = 1;
++                join_done = 1;
++            } else if (w.failed || now - w.since > 12000000) {
++                SC6820i_log("wlan: joining failed: link %d, keys %d, reason %d", w.link, w.keys, w.reason);
++                w.joining = 0;
++                w.result = 2;
++                join_done = 1;
++                (void) SC6820i_wifi_command(C_LEAVE, 1, NULL, NULL, 0, NULL, 0);
++            }
++        } else if (w.joined && !w.link) {
++            w.joined = 0;
++            left = 1;
++        }
++        if (w.want_scan && !w.scanning && !w.joining && w.power) {
++            w.want_scan = 0;
++            scan_begin();
++        }
++        if (w.scanning && (w.scanned || now - w.since > 8000000)) {
++            scan_end();
++            scan_done = 1;
++        }
++        send_all();
++        lck_mtx_unlock(chip_lock);
++        if (left)
++            tell_link(0);
++        if (join_done) {
++            uint32_t result = w.result;
++
++            tell(M_JOINED, &result, 4);
++            if (w.joined)
++                tell_link(1);
++        }
++        if (scan_done)
++            tell(M_SCANNED, NULL, 0);
++        if (packets || r > 0)
++            busy = now;
++        if (w.joined && now - looked > 30000000) {
++            looked = now;
++            SC6820i_log("wlan: packets in %d, out %d, lost %d", w.in, w.out, w.lost);
++        }
++        if (now - busy < 200000)
++            IOSleep(1);
++        else {
++            struct timespec ts = { 0, w.joined || w.joining || w.scanning ? 10000000 : 50000000 };
++
++            (void) msleep(&w, NULL, PZERO, "wlan", &ts);
++        }
++    }
++}
++
++static errno_t give(struct request *q, const void *data, uint32_t n)
++{
++    if (q->bytes > n)
++        q->bytes = n;
++    return copyout(data, CAST_USER_ADDR_T(q->data), q->bytes);
++}
++
++static errno_t answer_request(struct request *q)
++{
++    uint8_t d[0x8C];
++    const uint8_t *ie;
++    uint32_t n, i;
++    int e;
++
++    bzero(d, sizeof(d));
++    put32(d, 1);
++    switch (q->type) {
++    case 1:                                             /* name of the network */
++        if (!w.joined)
++            return ENXIO;
++        q->bytes = 32;
++        return give(q, w.name, w.name_bytes);
++    case 2:
++        put32(d + 4, w.lower);
++        put32(d + 8, w.upper);
++        return give(q, d, 12);
++    case 4:
++        put32(d + 4, 1);
++        put32(d + 8, w.channel ? w.channel : 1);
++        put32(d + 12, 0x0A);
++        return give(q, d, 16);
++    case 7:
++        put32(d + 4, 1);
++        put32(d + 8, 31);
++        return give(q, d, 12);
++    case 9:
++        return w.joined ? give(q, w.station, 6) : ENXIO;
++    case 11: {                                          /* the next network found */
++        uint8_t in[0x8C];
++        uint32_t room;
++
++        if (q->bytes < 0x8C || (e = copyin(CAST_USER_ADDR_T(q->data), in, sizeof(in))))
++            return EINVAL;
++        lck_mtx_lock(chip_lock);
++        if (!next_network(d, &ie, &n)) {
++            lck_mtx_unlock(chip_lock);
++            return EIO;                                 /* that was the last one */
++        }
++        room = get16(in + 0x86);
++        n = n < room ? n : room;
++        put16(d + 0x86, n);
++        put32(d + 0x88, get32(in + 0x88));
++        e = n && get32(in + 0x88) ? copyout(ie, CAST_USER_ADDR_T((user32_addr_t) get32(in + 0x88)), n) : 0;
++        lck_mtx_unlock(chip_lock);
++        return e ? e : give(q, d, 0x8C);
++    }
++    case 12:                                            /* WEP, TKIP, AES, network mode; WPA, WPA2; quality of service */
++        d[0] = 0x0B;
++        d[1] = 0x66;
++        d[2] = 0x01;
++        d[3] = 0;
++        return give(q, d, 5);
++    case 13:
++        q->value = w.joined ? 4 : w.scanning ? 1 : w.joining ? 3 : 0;
++        return 0;
++    case 14:
++        put32(d + 4, 1 | 4 | 8 | 0x10);                 /* b, g, n */
++        put32(d + 8, w.joined ? 0x10 : 1);
++        return give(q, d, 12);
++    case 15:
++        q->value = 1;                                   /* a station */
++        return 0;
++    case 16:
++    case 17: {
++        uint32_t v = (uint32_t) -90;
++
++        if (!w.joined)
++            return ENXIO;
++        if (q->type == 16) {
++            uint8_t s[12];
++
++            bzero(s, sizeof(s));
++            lck_mtx_lock(chip_lock);
++            e = SC6820i_wifi_command(C_STRENGTH, 0, NULL, s, 12, s, 12);
++            lck_mtx_unlock(chip_lock);
++            v = e ? (uint32_t) -60 : get32(s);
++        }
++        put32(d + 4, 1);
++        put32(d + 8, 0);
++        put32(d + 12, v);
++        put32(d + 28, v);
++        return give(q, d, 0x34);
++    }
++    case 19:
++        put32(d + 4, 1);
++        put32(d + 8, (uint32_t) w.power);
++        return give(q, d, 24);
++    case 21:
++        q->value = w.result;
++        return 0;
++    case 27: {
++        uint8_t *c = _MALLOC(0x608, M_TEMP, M_WAITOK | M_ZERO);
++
++        if (!c)
++            return ENOMEM;
++        put32(c, 1);
++        put32(c + 4, 13);
++        for (i = 0; i < 13; i++) {
++            put32(c + 8 + i * 12, 1);
++            put32(c + 12 + i * 12, i + 1);
++            put32(c + 16 + i * 12, 0x0A);
++        }
++        e = give(q, c, 0x608);
++        _FREE(c, M_TEMP);
++        return e;
++    }
++    case 29:
++        put32(d + 4, w.reason);
++        bcopy(w.station, d + 8, 6);
++        return give(q, d, 16);
++    case 43:
++        return give(q, "SC6820i 1.0", 12);
++    case 44:
++        return give(q, "BCM4330 B2", 11);
++    case 49:
++        put32(d + 4, w.out);
++        put32(d + 8, w.lost);
++        put32(d + 12, w.in);
++        return give(q, d, 20);
++    case 51:
++        return give(q, "GB", 3);
++    }
++    return EOPNOTSUPP;
++}
++
++static errno_t take_request(struct request *q)
++{
++    uint8_t d[24];
++
++    switch (q->type) {
++    case 10:                                            /* look for networks */
++        w.want_scan = 1;
++        wakeup(&w);
++        return 0;
++    case 19:
++        if (q->bytes < sizeof(d) || copyin(CAST_USER_ADDR_T(q->data), d, sizeof(d)))
++            return EINVAL;
++        w.power = get32(d + 8) != 0;
++        if (!w.power)
++            w.want_leave = 1;
++        tell(M_POWER, NULL, 0);
++        wakeup(&w);
++        return 0;
++    case 20: {
++        errno_t e;
++
++        if (q->bytes != JOIN_BYTES)
++            return EINVAL;
++        lck_mtx_lock(chip_lock);
++        e = copyin(CAST_USER_ADDR_T(q->data), w.request, JOIN_BYTES);
++        w.result = 0;
++        w.want_join = !e;
++        lck_mtx_unlock(chip_lock);
++        wakeup(&w);
++        return e;
++    }
++    case 22:
++        w.want_leave = 1;
++        w.want_join = 0;
++        wakeup(&w);
++        return 0;
++    }
++    return EOPNOTSUPP;
++}
++
++static errno_t control(ifnet_t ifp, unsigned long cmd, void *data)
++{
++    static uint32_t told[2][6];                         /* unknown requests, each written once */
++    struct request *q = data;
++    errno_t e;
++
++    switch ((uint32_t) cmd) {
++    case SET_80211:
++    case GET_80211:
++        e = (uint32_t) cmd == GET_80211 ? answer_request(q) : take_request(q);
++        if (q->type < 192 && !(told[cmd == GET_80211][q->type / 32] & 1u << q->type % 32)) {
++            told[cmd == GET_80211][q->type / 32] |= 1u << q->type % 32;
++            SC6820i_log("wlan: %s %d with %d bytes: %d", cmd == GET_80211 ? "asked" : "set", q->type, q->bytes, e);
++        }
++        return e;
++    case SIOCGIFMEDIA32: {
++        struct ifmediareq32 *m = data;
++        int one = IFM_IEEE80211 | IFM_AUTO, room = m->ifm_count;
++
++        m->ifm_current = m->ifm_active = one;
++        m->ifm_mask = 0;
++        m->ifm_status = IFM_AVALID | (w.joined ? IFM_ACTIVE : 0);
++        m->ifm_count = 1;
++        return room > 0 && m->ifmu_ulist ? copyout(&one, CAST_USER_ADDR_T(m->ifmu_ulist), sizeof(one)) : 0;
++    }
++    case SIOCSIFMEDIA:
++    case SIOCSIFFLAGS:
++    case SIOCADDMULTI:
++    case SIOCDELMULTI:
++        return 0;
++    case SIOCSIFMTU:
++        return ifnet_set_mtu(ifp, ((struct ifreq *) data)->ifr_mtu);
++    }
++    return EOPNOTSUPP;
++}
++
++static errno_t tap(ifnet_t ifp, bpf_tap_mode mode, bpf_packet_func f)
++{
++    return 0;                                           /* the packets are shown to listeners in any case */
++}
++
++static int interface_make(void)
++{
++    struct ifnet_init_params p;
++    struct sockaddr_dl a;
++    int e;
++
++    bzero(&p, sizeof(p));
++    p.uniqueid = "sc6820i-wlan";
++    p.uniqueid_len = 12;
++    p.name = "en";
++    p.unit = 0;
++    p.family = IFNET_FAMILY_ETHERNET;
++    p.type = IFT_ETHER;
++    p.output = output;
++    p.demux = ether_demux;
++    p.add_proto = ether_add_proto;
++    p.del_proto = ether_del_proto;
++    p.check_multi = ether_check_multi;
++    p.framer = ether_frameout;
++    p.ioctl = control;
++    p.set_bpf_tap = tap;
++    p.broadcast_addr = etherbroadcastaddr;
++    p.broadcast_len = ETHER_ADDR_LEN;
++    if ((e = ifnet_allocate(&p, &ifp0)))
++        return e;
++    (void) ifnet_set_offload(ifp0, 0);
++    (void) ifnet_set_addrlen(ifp0, ETHER_ADDR_LEN);
++    (void) ifnet_set_hdrlen(ifp0, ETHER_HDR_LEN);
++    (void) ifnet_set_mtu(ifp0, ETHERMTU);
++    (void) ifnet_set_baudrate(ifp0, 54000000);
++    (void) ifnet_set_flags(ifp0, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX | IFF_NOTRAILERS, 0xFFFF);
++    bzero(&a, sizeof(a));
++    a.sdl_len = sizeof(a);
++    a.sdl_family = AF_LINK;
++    a.sdl_type = IFT_ETHER;
++    a.sdl_alen = ETHER_ADDR_LEN;
++    bcopy(w.mac, a.sdl_data, ETHER_ADDR_LEN);
++    if ((e = ifnet_attach(ifp0, &a))) {
++        (void) ifnet_release(ifp0);
++        ifp0 = NULL;
++        return e;
++    }
++    bpfattach(ifp0, DLT_EN10MB, sizeof(struct ether_header));
++    return 0;
++}
++
++static void main_thread(__unused void *p, __unused wait_result_t r)
++{
++    lck_grp_t *g;
++    int e;
++
++    w.list = _MALLOC(LIST_BYTES, M_TEMP, M_WAITOK | M_ZERO);
++    g = lck_grp_alloc_init("wlan", LCK_GRP_ATTR_NULL);
++    chip_lock = lck_mtx_alloc_init(g, LCK_ATTR_NULL);
++    queue_lock = lck_mtx_alloc_init(g, LCK_ATTR_NULL);
++    if (w.list && g && chip_lock && queue_lock && SC6820i_wifi_look(w.mac) && radio_on()) {
++        w.power = 1;
++        e = interface_make();
++        SC6820i_log("wlan: interface en0: %d", e);
++        if (!e) {
++            SC6820i_wlan_publish(w.mac);
++            work();
++        }
++    }
++    thread_terminate(current_thread());
++}
++
++void SC6820i_wlan_start(void)
++{
++    thread_t t;
++
++    if (kernel_thread_start(main_thread, NULL, &t) == KERN_SUCCESS)
++        thread_deallocate(t);
++}
++#endif
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/kern/kern_exec.c
 +++ work/bsd/kern/kern_exec.c
@@ -7550,14 +8455,14 @@
 +#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iNetworkStack.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iNetworkStack.cpp
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,128 @@
 +/*
 + * The object that iOS asks for the names of network interfaces (en0 ...).
 + *
 + * configd opens IONetworkStack before it publishes its list of interfaces, and
 + * every program that wants the list waits until then: without this object,
-+ * Settings > General > About never opened. There are no interfaces yet, so
-+ * there is nothing to name.
++ * Settings > General > About never opened. The Wi-Fi interface is published
++ * with its name, so there is nothing to name.
 + */
 +#ifdef BOARD_CONFIG_SC6820I
 +
@@ -7615,6 +8520,67 @@
 +IOReturn IONetworkStackUserClient::setProperties(OSObject *properties)
 +{
 +    return kIOReturnNoDevice;
++}
++
++/*
++ * The Wi-Fi interface as iOS looks for it: configd takes every IONetworkInterface for a network, wifid waits for an
++ * IO80211Interface below an IO80211Controller. The work itself is done in bsd/dev/sc6820i_wlan.c.
++ */
++#define PLAIN(name, base)                           \
++    class name : public base {                      \
++        OSDeclareDefaultStructors(name);            \
++    };                                              \
++    OSDefineMetaClassAndStructors(name, base);
++
++PLAIN(IONetworkController, IOService)
++PLAIN(IOEthernetController, IONetworkController)
++PLAIN(IO80211Controller, IOEthernetController)
++PLAIN(IONetworkInterface, IOService)
++PLAIN(IOEthernetInterface, IONetworkInterface)
++
++class IO80211Interface : public IOEthernetInterface {
++    OSDeclareDefaultStructors(IO80211Interface);
++ public:
++    virtual IOReturn setProperties(OSObject *properties);
++};
++OSDefineMetaClassAndStructors(IO80211Interface, IOEthernetInterface);
++
++/* wifid's wishes for roaming and for waking up: taken, but there is nothing behind them. */
++IOReturn IO80211Interface::setProperties(OSObject *properties)
++{
++    return kIOReturnSuccess;
++}
++
++extern "C" void SC6820i_wlan_publish(const uint8_t *mac)
++{
++    IO80211Controller *c = new IO80211Controller;
++    IO80211Interface *i = new IO80211Interface;
++    IOService *all = IOService::getResourceService();
++    OSData *address = OSData::withBytes(mac, 6);
++
++    if (!c || !i || !address || !c->init() || !i->init() || !c->attach(all) || !c->start(all) || !i->attach(c) || !i->start(c)) {
++        SC6820i_log("wlan: iOS cannot be told");
++        return;
++    }
++    c->setProperty("IOMACAddress", address);
++    c->setProperty("IOVendor", "Broadcom");
++    c->setProperty("IOModel", "BCM4330");
++    c->setProperty("IOMaxPacketSize", 1514ULL, 32);
++    i->setProperty("BSD Name", "en0");
++    i->setProperty("IOInterfaceNamePrefix", "en");
++    i->setProperty("IOInterfaceUnit", 0ULL, 32);
++    i->setProperty("IOInterfaceType", 6ULL, 8);
++    i->setProperty("IOInterfaceState", 1ULL, 32);
++    i->setProperty("IOMediaAddressLength", 6ULL, 8);
++    i->setProperty("IOMediaHeaderLength", 14ULL, 8);
++    i->setProperty("IOMaxTransferUnit", 1500ULL, 32);
++    i->setProperty("IOLocation", "");
++    i->setProperty("IOBuiltin", kOSBooleanTrue);
++    i->setProperty("IOPrimaryInterface", kOSBooleanTrue);
++    c->registerService();
++    i->registerService();
++    address->release();
++    SC6820i_log("wlan: iOS can find it");
 +}
 +
 +#endif

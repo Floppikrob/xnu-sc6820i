@@ -67,6 +67,7 @@ jobs:
             xnu-src/BUILD/obj/*/osfmk/RELEASE/assym.s
           retention-days: 7
   tests:
+    needs: build
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 15
     env: { XNU_COMMIT: 707bfdc4e9a46e3612e53994fffc64542d3f7e72 }
