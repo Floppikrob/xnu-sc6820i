@@ -127,7 +127,28 @@
  /*
   * Function:	unix_syscall
   *
-@@ -161,23 +235,21 @@
+@@ -144,6 +218,20 @@
+     state->cpsr &= ~(1 << 29);  /* C-bit IIRC, turn this into a Define */
+     code = state->r[12];
+ 
++#ifdef BOARD_CONFIG_SC6820I
++    /* Two old numbers nobody uses: the drawing library hands a shape to the Mali, or wants all of them done. */
++    if (code == 8 || code == 11) {
++        extern uint32_t SC6820i_mali_shape(uint32_t job, uint32_t poly, uint32_t colour, uint32_t slide);
++        extern void SC6820i_mali_finish(void);
++
++        if (code == 8)
++            state->r[0] = SC6820i_mali_shape(state->r[0], state->r[1], state->r[2], (state->pc & ~0xFFFu) - 0x32DF3000u);
++        else
++            SC6820i_mali_finish();
++        return;
++    }
++#endif
++
+     /*
+      * Delayed binding of thread credential to process credential, if we
+      * are not running with an explicitly set thread credential.
+@@ -161,23 +249,21 @@
          shift_args = TRUE;
      }
  
@@ -166,7 +187,7 @@
      }
  
      /*
-@@ -187,10 +259,24 @@
+@@ -187,10 +273,24 @@
      uthread->uu_rval[0] = 0;
      uthread->uu_rval[1] = 0;
  
@@ -192,7 +213,7 @@
  #if 0
      kprintf("SYSCALL: %s (%d, routine %p), args %p, return %x (%x, %x) pc 0x%08x\n", syscallnames[code >= NUM_SYSENT ? 63 : code], code, callp->sy_call, (void *) uthread->uu_arg, error, uthread->uu_rval[0], uthread->uu_rval[1], state->pc);
  #endif
-@@ -203,7 +289,9 @@
+@@ -203,7 +303,9 @@
          state->cpsr |= (1 << 29);  /* C-bit IIRC, turn this into a Define */
  
      if (error == ERESTART) {
@@ -203,7 +224,7 @@
      } else if(error != EJUSTRETURN) {
          if(error) {
              state->r[0] = error;
-@@ -283,9 +371,12 @@
+@@ -283,9 +385,12 @@
      AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
  
      if (error == ERESTART) {
@@ -2042,7 +2063,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_mali.c
 +++ work/bsd/dev/sc6820i_mali.c
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,1234 @@
 +/*
 + * The graphics processor of the SC6820i: a Mali-400 with one geometry core and two pixel cores.
 + * Switched on and tried at the start: its version numbers, its address translation, and a whole screen filled with
@@ -2058,10 +2079,13 @@
 +#include <machine/machine_routines.h>
 +#include <mach/vm_param.h>
 +#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/task.h>
 +
 +extern void IOSleep(unsigned ms);
 +extern void SC6820i_clean_all(void);
 +extern unsigned int pmap_find_phys(void *pmap, uint64_t va);
++extern void *get_task_pmap(task_t t);
 +extern void *kernel_pmap;
 +
 +extern void delay(int us);
@@ -2496,7 +2520,7 @@
 + * Shows a picture of 320x480 on a frame of the screen, stretched. Its pages are lent to the Mali where they are.
 + * Returns 0 if it did not work: then the processor has to do it.
 + */
-+int SC6820i_mali_show(const uint32_t *picture, uint32_t frame)
++static int show(const uint32_t *picture, uint32_t frame)
 +{
 +    vm_offset_t from = (vm_offset_t) picture, page = from & ~(vm_offset_t) PAGE_MASK;
 +    uint32_t i, n = (uint32_t) ((from & PAGE_MASK) + SOURCE_WIDTH * SOURCE_HEIGHT * 4 + PAGE_MASK) / PAGE_SIZE, t0, t1, us;
@@ -2532,6 +2556,680 @@
 +        clean_us = shown_us = 0;
 +    }
 +    return 1;
++}
++
++
++/*
++ * What iOS draws: its picture is made of convex shapes, each with a colour, a picture or both, and laid over what is
++ * there already. The renderer of iOS hands them over one by one (SC6820i_mali_shape(), called by a small addition to
++ * its drawing library); they are kept until the picture is needed, then the Mali draws them all at once. Whatever is
++ * not understood here is refused, and the processor draws it as before.
++ */
++#define SPACE           0x20000000              /* where the Mali sees the programs' memory */
++#define SPACE_TABLES    16
++#define TABLES2         0x370000
++#define LIST2(n)        (0x380000 + (n) * 0x4000)
++#define TABLE2          0x388000
++#define COMMANDS2       0x389000
++#define BINS2           0x390000
++#define SHAPES          0x3B0000
++#define SHAPE_BYTES     0x280
++#define MOST_SHAPES     256
++#define MOST_CORNERS    8
++#define S_PROGRAM       0x40
++#define S_PICTURE       0x80
++#define S_PICTURES      0x100
++#define S_PLACES        0x140
++#define S_FROM          0x1C0
++#define S_ORDER         0x240
++
++struct from { uint32_t at, row, width, height; int format, smooth, whole; };    /* whole: places in pixels, not in parts */
++struct shape {
++    int kind, over, corners;                    /* kind: 0 a colour, 1 a picture, 2 a picture times a colour, 3 that times a mask */
++    uint32_t colour;
++    int left, top, right, bottom;
++    struct from picture[2];
++    struct { uint32_t x, y, u[2], v[2]; } corner[MOST_CORNERS];
++};
++
++static struct {
++    int on;                                     /* tried and good */
++    uint32_t at, row, width, height;            /* what is drawn on, as the Mali sees it */
++    uint32_t user, map;                         /* the same as the program sees it */
++    int n, pages, maps, left, top, right, bottom;
++    struct { uint32_t page, pages, at; } mapped[64];
++    uint32_t command;
++    uint32_t runs, shapes, us, refused[16], asked, told, why_value[16];
++    lck_mtx_t *lock;
++} two;
++
++static void command2(uint32_t a, uint32_t b)
++{
++    REG(mem + COMMANDS2 + two.command * 8) = a;
++    REG(mem + COMMANDS2 + two.command * 8 + 4) = b;
++    two.command++;
++}
++
++static uint32_t half(uint32_t v)                /* v / 255 as a number of 16 bits */
++{
++    uint32_t k = 1, m;
++
++    if (!v || v == 255)
++        return v ? 0x3C00 : 0;
++    while ((v << k) < 255)
++        k++;
++    m = ((v << k) * 1024 + 127) / 255 - 1024;
++    return ((15 - k) << 10) + m;
++}
++
++static void picture2(uint32_t at, const struct from *f)
++{
++    union { struct picture p; uint32_t w[16]; } d;
++    uint32_t i;
++
++    bzero(&d, sizeof(d));
++    d.p.format = f->format;
++    d.p.stride = f->row;
++    d.p.has_stride = 1;
++    d.p.unnorm_coords = f->whole;
++    d.p.sampler_dim = 1;
++    d.p.min_nearest = d.p.mag_nearest = !f->smooth;
++    d.p.wrap_s = d.p.wrap_t = d.p.wrap_r = 1;
++    d.p.width = f->width;
++    d.p.height = f->height;
++    d.p.depth = 1;
++    d.p.address = f->at >> 6;
++    for (i = 0; i < 16; i++)
++        REG(mem + at + i * 4) = d.w[i];
++}
++
++/* Writes one shape for the Mali. The caller has looked that everything fits. */
++static void put_shape(const struct shape *s)
++{
++    const uint32_t me = SHAPES + two.n * SHAPE_BYTES, pictures = s->kind == 0 ? 0 : s->kind == 3 ? 2 : 1;
++    const uint32_t r = half(s->colour >> 16 & 0xFF), g = half(s->colour >> 8 & 0xFF), b = half(s->colour & 0xFF), a = half(s->colour >> 24);
++    const uint32_t c0 = r << 11 | g << 27, c1 = g >> 5 | b << 11 | a << 27, c2 = a >> 5;
++    static const uint32_t words[4] = { 5, 6, 8, 14 };
++    uint32_t p[14], i, k;
++    const uint32_t state[16] = { 0, 0, s->over ? 0xFC8BC2D2 : 0xFC3B1AD2, 0x0E, 0xFFFF0000, 7, 7, 0, 0xF007,
++                                 (MEM + me + S_PROGRAM) | (s->kind == 0 ? 5 : s->kind == 1 ? 6 : 8), 9, 0,
++                                 pictures ? MEM + me + S_PICTURES : 0, pictures ? pictures << 14 | 0x22 : 2, 0, MEM + me + S_FROM };
++
++    switch (s->kind) {
++    case 0:
++        p[0] = 0x00020425; p[1] = 0x00000E4C; p[2] = 0x7CF | c0; p[3] = c1; p[4] = c2;
++        break;
++    case 1:
++        p[0] = 0x000005E6; p[1] = 0xF1003C20; p[2] = 0; p[3] = 0x39001000; p[4] = 0xE4E; p[5] = 0x7CF;
++        break;
++    case 2:
++        p[0] = 0x000205E8; p[1] = 0xF1003C20; p[2] = 0; p[3] = 0x39001000; p[4] = 0x03930E4E; p[5] = 0xF | c0; p[6] = c1; p[7] = c2;
++        break;
++    default:
++        p[0] = 0x023205C8; p[1] = 0xF1043C20; p[2] = 0; p[3] = 0x39001001; p[4] = 0x23930FFE; p[5] = 0xF | c0; p[6] = c1; p[7] = c2;
++        p[8] = 0x000005E6; p[9] = 0xF1003C20; p[10] = 0; p[11] = 0x39001000; p[12] = 0x03908E4E; p[13] = 0xF;
++    }
++    for (i = 0; i < 16; i++) {
++        REG(mem + me + i * 4) = state[i];
++        REG(mem + me + S_PROGRAM + i * 4) = i < words[s->kind] ? p[i] : 0;
++    }
++    for (i = 0; i < pictures; i++) {
++        picture2(me + S_PICTURE + i * 64, &s->picture[i]);
++        REG(mem + me + S_PICTURES + i * 4) = MEM + me + S_PICTURE + i * 64;
++    }
++    for (i = 0; i < (uint32_t) s->corners; i++) {
++        REG(mem + me + S_PLACES + i * 16) = s->corner[i].x;
++        REG(mem + me + S_PLACES + i * 16 + 4) = s->corner[i].y;
++        REG(mem + me + S_PLACES + i * 16 + 8) = 0;
++        REG(mem + me + S_PLACES + i * 16 + 12) = 0x3F800000;
++        for (k = 0; k < 2; k++) {
++            REG(mem + me + S_FROM + i * 16 + k * 8) = s->corner[i].u[k];
++            REG(mem + me + S_FROM + i * 16 + k * 8 + 4) = s->corner[i].v[k];
++        }
++    }
++    for (i = 0; i < 6; i++) {                   /* a fan: corners 0 1 2, 0 2 3, ...; written as words */
++        uint32_t w = 0;
++
++        for (k = 0; k < 4; k++) {
++            uint32_t at = i * 4 + k, t = at / 3, c = at % 3 ? t + at % 3 : 0;
++
++            w |= (c < (uint32_t) s->corners ? c : 0) << k * 8;
++        }
++        REG(mem + me + S_ORDER + i * 4) = w;
++    }
++    command2((uint32_t) s->left << 30 | (uint32_t) (s->bottom - 1) << 15 | s->top, 0x70000000 | (uint32_t) (s->right - 1) << 13 | s->left >> 2);
++    command2(MEM + me, 0x80000000 | (MEM + me + S_PLACES) >> 4);
++    command2(0x200, 0x1000010B);
++    command2(0, 0x1000010A);
++    command2(MEM + me + S_ORDER, 0x10000101);
++    command2(MEM + me + S_PLACES, 0x10000100);
++    command2((uint32_t) (s->corners - 2) * 3 << 24, 0x00200000 | 4 << 16);
++    two.n++;
++}
++
++/* What is there already comes first, as a picture of itself. Its commands are written once the region is known. */
++static void begin2(void)
++{
++    const uint32_t wide = (two.width + 15) / 16, high = (two.height + 15) / 16, bw = (wide + 1) / 2, bh = (high + 1) / 2;
++    uint32_t i;
++
++    two.command = 0;
++    two.n = 1;
++    two.left = two.top = 1 << 20;
++    two.right = two.bottom = 0;
++    command2(0x200, 0x1000010B);
++    command2(1u << 28 | 1u << 16 | 1, 0x1000010C);
++    command2((wide - 1) << 24 | (high - 1) << 8, 0x10000109);
++    command2(bw, 0x30000000);
++    command2(MEM + TABLE2, 0x28000000 | (bw * bh - 1) | 1);
++    command2(0, 0x10000107);
++    command2(real(two.width), 0x10000108);
++    command2(0, 0x10000105);
++    command2(real(two.height), 0x10000106);
++    command2(0, 0x1000010E);
++    command2(real(1), 0x1000010F);
++    for (i = 0; i < bw * bh; i++)
++        REG(mem + TABLE2 + i * 4) = MEM + BINS2 + i * BIN_BYTES;
++    two.command += 7;                           /* room for shape 0 */
++}
++
++static int draw2(void)
++{
++    const uint32_t wide = (two.width + 15) / 16, bw = (wide + 1) / 2;
++    const uint32_t x0 = two.left / 16, y0 = two.top / 16, x1 = (two.right + 15) / 16, y1 = (two.bottom + 15) / 16;
++    const struct { uint16_t at; uint32_t value; } regs[] = {
++        { 0x04, MEM + STATE }, { 0x0C, 2 }, { 0x10, 0xFFFFFF }, { 0x14, 0 }, { 0x18, 0 }, { 0x1C, 0 }, { 0x20, 0 }, { 0x24, 0 },
++        { 0x28, two.width - 1 }, { 0x2C, two.height - 1 },
++        { 0x34, 0 }, { 0x38, 0 }, { 0x3C, 0 }, { 0x40, 1 }, { 0x44, two.height * 2 - 1 }, { 0x48, 0x77 }, { 0x4C, 1 },
++        { 0x50, 1u << 28 | 1u << 16 | 1 }, { 0x54, 0xE0C }, { 0x58, 0x8888 },
++        { 0x100, 2 }, { 0x104, two.at }, { 0x108, 3 }, { 0x10C, 0 }, { 0x110, 0 }, { 0x114, two.row / 8 }, { 0x118, 0 },
++        { 0x11C, 0 }, { 0x120, 0 }, { 0x200, 0 }, { 0x300, 0 } };
++    uint32_t at[2] = { 0, 0 }, x, y, i, k, end = two.command, n = two.n;
++    struct shape s;
++    int good;
++
++    bzero(&s, sizeof(s));                       /* shape 0: what is there already */
++    s.kind = 1;
++    s.corners = 4;
++    s.left = (int) x0 * 16;
++    s.top = (int) y0 * 16;
++    s.right = (int) x1 * 16;
++    s.bottom = (int) y1 * 16;
++    s.picture[0].at = two.at;
++    s.picture[0].row = two.row;
++    s.picture[0].width = two.width;
++    s.picture[0].height = two.height;
++    s.picture[0].format = 0x16;
++    s.picture[0].whole = 1;
++    for (i = 0; i < 4; i++) {
++        s.corner[i].x = s.corner[i].u[0] = real((uint32_t) (i == 1 || i == 2 ? s.right : s.left));
++        s.corner[i].y = s.corner[i].v[0] = real((uint32_t) (i >= 2 ? s.bottom : s.top));
++    }
++    two.n = 0;
++    two.command = 11;
++    put_shape(&s);
++    two.n = (int) n;
++    two.command = end;
++    command2(0, 0x50000000);
++
++    for (y = y0; y < y1; y++)
++        for (x = x0; x < x1; x++) {
++            uint32_t bin = MEM + BINS2 + ((y / 2) * bw + x / 2) * BIN_BYTES;
++
++            k = (x + y) & 1;
++            REG(mem + LIST2(k) + at[k]) = 0;
++            REG(mem + LIST2(k) + at[k] + 4) = 0xB8000000 | x | y << 8;
++            REG(mem + LIST2(k) + at[k] + 8) = 0xE0000002 | ((bin >> 3) & ~0xE0000003u);
++            REG(mem + LIST2(k) + at[k] + 12) = 0xB0000000;
++            at[k] += 16;
++        }
++    for (k = 0; k < 2; k++) {
++        REG(mem + LIST2(k) + at[k]) = 0;
++        REG(mem + LIST2(k) + at[k] + 4) = 0xBC000000;
++        REG(mem + LIST2(k) + at[k] + 8) = REG(mem + LIST2(k) + at[k] + 12) = 0;
++    }
++    __asm__ volatile("dsb");
++    for (k = 0; k < 3; k++)
++        REG(gpu + MMU(k) + 8) = 4;
++    REG(gpu + 0x2C) = 0;
++    REG(gpu + 0x28) = ~0u;
++    REG(gpu + 0x20) = 1u << 10;
++    if (!until(gpu + 0x24, 1u << 19, 1u << 19, 10000))
++        return 0;
++    REG(gpu + 0x28) = ~0u;
++    REG(gpu) = REG(gpu + 4) = 0;
++    REG(gpu + 0x08) = MEM + COMMANDS2;
++    REG(gpu + 0x0C) = MEM + COMMANDS2 + two.command * 8;
++    REG(gpu + 0x10) = MEM + HEAP;
++    REG(gpu + 0x14) = MEM + HEAP + HEAP_BYTES;
++    forget();
++    REG(gpu + 0x20) = 1u << 4;
++    REG(gpu + 0x20) = 1u << 1;
++    if (!until(gpu + 0x24, 2, 2, 100000)) {
++        SC6820i_log("mali: shapes not sorted: events %x state %x, translation %x at %x", REG(gpu + 0x24), REG(gpu + 0x68),
++                    REG(gpu + MMU(0) + 4), REG(gpu + MMU(0) + 0x0C));
++        return 0;
++    }
++    for (k = 0; k < 2; k++) {
++        vm_offset_t p = gpu + PP(k);
++
++        if (!pp_reset(k))
++            return 0;
++        for (i = 0; i < sizeof(regs) / sizeof(regs[0]); i++)
++            REG(p + regs[i].at) = regs[i].value;
++        REG(p) = MEM + LIST2(k);
++        REG(p + 0x30) = MEM + STACK;
++    }
++    forget();
++    __asm__ volatile("dsb");
++    for (k = 0; k < 2; k++)
++        REG(gpu + PP(k) + 0x100C) = 1u << 6;
++    for (good = 1, k = 0; k < 2; k++) {
++        good &= until(gpu + PP(k) + 0x1020, 1, 1, 100000);
++        good &= !(REG(gpu + PP(k) + 0x1020) & 0xF18);
++    }
++    if (!good)
++        SC6820i_log("mali: shapes not drawn: events %x %x, translation %x at %x, %x at %x", REG(gpu + PP(0) + 0x1020), REG(gpu + PP(1) + 0x1020),
++                    REG(gpu + MMU(1) + 4), REG(gpu + MMU(1) + 0x0C), REG(gpu + MMU(2) + 4), REG(gpu + MMU(2) + 0x0C));
++    return good;
++}
++
++/* Draws what has been kept. */
++static void finish2(void)
++{
++    uint32_t t = (uint32_t) SC6820i_get_timebase();
++    int i;
++
++    if (two.n > 1) {
++        SC6820i_clean_all();
++        if (!draw2()) {
++            two.on = 0;
++            for (i = 0; i < 3; i++)
++                (void) mmu_on((uint32_t) i);
++            SC6820i_log("mali: the processor draws the shapes from now on");
++        }
++        SC6820i_clean_all();                    /* the processor may have read ahead what is new now */
++        two.us += (uint32_t) SC6820i_get_timebase() - t;
++        two.shapes += (uint32_t) two.n - 1;
++        if (++two.runs % 200 == 0) {
++            uint32_t *r = two.refused;
++
++            SC6820i_log("mali: 200 drawings of %u shapes, on average %u us; refused of %u: view %u kind %u mixing %u format %u colours %u place %u size %u edge %u memory %u target %u corners %u",
++                        two.shapes, two.us / 200, two.asked, r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]);
++            two.shapes = two.us = two.asked = 0;
++            bzero(r, sizeof(two.refused));
++        }
++    }
++    two.n = two.pages = two.maps = 0;
++    two.at = two.user = 0;
++}
++
++void SC6820i_mali_finish(void)
++{
++    if (!two.on)
++        return;
++    lck_mtx_lock(two.lock);
++    finish2();
++    lck_mtx_unlock(two.lock);
++}
++
++/* ---- from the renderer's own words ---- */
++
++static uint32_t refuse(uint32_t why, uint32_t value)
++{
++    two.refused[why]++;
++    if (!(two.told & 1u << why) || (two.why_value[why] != value && two.refused[why] % 512 == 1)) {
++        two.told |= 1u << why;
++        two.why_value[why] = value;
++        SC6820i_log("mali: shape refused, reason %u: %x", why, value);
++    }
++    return 0;
++}
++
++/* A number of 32 bits as 1/256ths. */
++static int parts(uint32_t f, int *v)
++{
++    int e = (int) (f >> 23 & 0xFF) - 127, shift = 15 - e, n;
++
++    if (e > 11)
++        return 0;
++    n = shift > 24 ? 0 : (int) (((f & 0x7FFFFF) | 0x800000) + (1u << (shift - 1))) >> shift;
++    *v = f >> 31 ? -n : n;
++    return 1;
++}
++
++static uint32_t unparts(int v)
++{
++    uint32_t r = real((uint32_t) (v < 0 ? -v : v));
++
++    return r ? (r - (8u << 23)) | (v < 0 ? 1u << 31 : 0) : 0;
++}
++
++/* Lends the pages of a program to the Mali. Returns where it sees them, 0 if that does not work. */
++static uint32_t lend(uint32_t user, uint32_t bytes, int write)
++{
++    void *map = get_task_pmap(current_task());
++    uint32_t page = user >> 12, pages = ((user & 0xFFF) + bytes + 0xFFF) >> 12, i, p, first = (uint32_t) two.pages;
++
++    for (i = 0; i < (uint32_t) two.maps; i++)
++        if (two.mapped[i].page <= page && two.mapped[i].page + two.mapped[i].pages >= page + pages)
++            return two.mapped[i].at + ((page - two.mapped[i].page) << 12) + (user & 0xFFF);
++    if (two.maps >= 64 || first + pages > SPACE_TABLES * 1024)
++        return 0;
++    for (i = 0; i < pages; i++) {
++        if (!(p = pmap_find_phys(map, (uint64_t) (page + i) << 12)) || write) {
++            uint8_t c;                          /* fetches it if it has to be; to write on, its own copy of it */
++
++            if (copyin((user_addr_t) (page + i) << 12, &c, 1) || (write && copyout(&c, (user_addr_t) (page + i) << 12, 1)))
++                return 0;
++            if (!(p = pmap_find_phys(map, (uint64_t) (page + i) << 12)))
++                return 0;
++        }
++        REG(mem + TABLES2 + (first + i) * 4) = p << 12 | (write ? 7 : 3);
++    }
++    two.mapped[two.maps].page = page;
++    two.mapped[two.maps].pages = pages;
++    two.mapped[two.maps++].at = SPACE + (first << 12);
++    two.pages += (int) pages;
++    return SPACE + (first << 12) + (user & 0xFFF);
++}
++
++#define W(a, o) ((a)[(o) / 4])
++
++/*
++ * job: the renderer's description of what to draw (what is drawn on, clipping, pictures, mixing), poly: the corners.
++ * slide: how far the library is moved from the place it was made for. Returns 1 if the shape is taken.
++ */
++static uint32_t shape2(uint32_t job, uint32_t poly, uint32_t colour, uint32_t slide)
++{
++    uint32_t c[0xB8 / 4], r[0xC0 / 4], st[0xD0 / 4], v[4 + MOST_CORNERS * 20], i, k, n, kind, bits, base, row;
++    int x0, y0, w, h, lo[2] = { 1 << 24, 1 << 24 }, hi[2] = { -(1 << 24), -(1 << 24) };
++    struct shape s;
++
++    if (copyin(job, c, sizeof(c)) || copyin(W(c, 0) + 0x90, r, sizeof(r)) || copyin(poly, v, 16))
++        return refuse(9, 0);
++    if (copyin(W(c, 0) + 4, &i, 4) || copyin(i, st, sizeof(st)))
++        return refuse(9, 1);
++    n = v[0];
++    if (n < 3 || n > MOST_CORNERS || copyin(poly + 16, v + 4, n * 80))
++        return refuse(11, n);
++    kind = W(st, 8) & 0xFF;
++    if (kind > 3)
++        return refuse(2, kind);
++    if (v[1] & 4)
++        return refuse(1, v[1]);
++    if ((v[1] & 0xF0) && kind != 1)
++        return refuse(5, v[1]);
++    bzero(&s, sizeof(s));
++    s.kind = (int) kind;
++    s.corners = (int) n;
++    s.colour = colour;
++    bits = W(c, 0xA8);
++    if ((kind && !(bits & 1)) || (kind == 3 && !(bits & 2)))
++        return refuse(2, kind | bits << 8);
++    if (W(c, 0xB4) & 1) {
++        if (W(c, 0xAC) - slide != 0x32D95DC5)
++            return refuse(3, W(c, 0xAC) - slide);
++        s.over = 1;
++    }
++#define R(o) W(r, (o) - 0x90)
++    if (R(0x10C) != 32 || !R(0xFC) || (R(0x100) && (R(0x100) != R(0xFC) || R(0x108) != R(0x104))))
++        return refuse(10, R(0x10C));
++    base = R(0xFC);
++    row = R(0x104);
++    x0 = (int) R(0x114);
++    y0 = (int) R(0x11C);
++    w = (int) R(0x118) - x0;
++    h = (int) R(0x120) - y0;
++    if (w < 16 || h < 16 || w > 480 || h > 800 || (w + 31) / 32 * ((h + 31) / 32) > 256 || (int) row < w * 4 || row > 0x7FF8)
++        return refuse(7, (uint32_t) w << 16 | (h & 0xFFFF));
++    if ((base & 63) || (row & 7))
++        return refuse(6, (base & 63) << 16 | (row & 7));
++    s.left = (int) W(c, 0x94) - x0;
++    s.top = (int) W(c, 0x98) - y0;
++    s.right = (int) W(c, 0x9C) - x0;
++    s.bottom = (int) W(c, 0xA0) - y0;
++    for (i = 0; i < n; i++) {
++        const uint32_t *q = v + 4 + i * 20;
++        int x, y;
++
++        if (!parts(q[0], &x) || !parts(q[1], &y))
++            return refuse(6, q[0]);
++        x -= x0 * 256;
++        y -= y0 * 256;
++        if (x < lo[0]) lo[0] = x;
++        if (x > hi[0]) hi[0] = x;
++        if (y < lo[1]) lo[1] = y;
++        if (y > hi[1]) hi[1] = y;
++        s.corner[i].x = unparts(x);
++        s.corner[i].y = unparts(y);
++        for (k = 0; k < 2; k++) {
++            s.corner[i].u[k] = q[8 + k * 2];
++            s.corner[i].v[k] = q[9 + k * 2];
++        }
++    }
++    if (s.left < lo[0] >> 8) s.left = lo[0] >> 8;
++    if (s.top < lo[1] >> 8) s.top = lo[1] >> 8;
++    if (s.right > (hi[0] + 255) >> 8) s.right = (hi[0] + 255) >> 8;
++    if (s.bottom > (hi[1] + 255) >> 8) s.bottom = (hi[1] + 255) >> 8;
++    if (s.left < 0) s.left = 0;
++    if (s.top < 0) s.top = 0;
++    if (s.right > w) s.right = w;
++    if (s.bottom > h) s.bottom = h;
++    if (s.left >= s.right || s.top >= s.bottom)
++        return 1;                               /* nothing of it is seen */
++    if ((s.right + 15) / 16 * 16 > w || (s.bottom + 15) / 16 * 16 > h)
++        return refuse(8, (uint32_t) w << 16 | h);
++    for (k = 0; k < (kind == 3 ? 2 : kind ? 1 : 0); k++) {
++        const uint32_t *t = c + 1 + k * 12;
++        uint32_t f;
++
++        if (!t[0] || copyin(t[8], &f, 4))
++            return refuse(9, 2);
++        f -= slide;
++        s.picture[k].format = f == 0x32D91715 ? 0x16 : f == 0x32D91F85 ? 0x17 : 0;
++        if (!s.picture[k].format)
++            return refuse(4, f);
++        s.picture[k].at = t[0];
++        s.picture[k].row = t[1];
++        s.picture[k].width = t[2];
++        s.picture[k].height = t[3];
++        s.picture[k].smooth = (t[9] & 0xFFFF) != 0;
++        if (!t[2] || !t[3] || t[2] > 4096 || t[3] > 4096 || t[1] < t[2] * 4 || t[1] > 0x7FFF)
++            return refuse(7, t[2] << 16 | t[3]);
++        if (t[0] & 63)
++            return refuse(6, t[0] & 63);
++        if (t[0] < base + (uint32_t) h * row && t[0] + t[1] * t[3] > base)
++            return refuse(10, t[0]);            /* the target itself, with what has not been drawn yet */
++    }
++
++    if (two.n > 1 && (two.user != base || two.map != (uint32_t) (uintptr_t) current_task() || two.width != (uint32_t) w ||
++                      two.height != (uint32_t) h || two.row != row))
++        finish2();
++    if (two.n >= MOST_SHAPES || two.maps > 60 || two.pages > (SPACE_TABLES - 5) * 1024)
++        finish2();
++    if (!two.on)
++        return 0;
++    if (two.n < 2) {
++        two.pages = two.maps = 0;
++        two.user = base;
++        two.map = (uint32_t) (uintptr_t) current_task();
++        two.row = row;
++        two.width = (uint32_t) w;
++        two.height = (uint32_t) h;
++        if (!(two.at = lend(base, (uint32_t) h * row, 1))) {
++            two.n = 0;
++            return refuse(9, 3);
++        }
++        begin2();
++    }
++    for (k = 0; k < (kind == 3 ? 2 : kind ? 1 : 0); k++)
++        if (!(s.picture[k].at = lend(s.picture[k].at, s.picture[k].row * (s.picture[k].height - 1) + s.picture[k].width * 4, 0)))
++            return refuse(9, 4);
++    if (s.left < two.left) two.left = s.left;
++    if (s.top < two.top) two.top = s.top;
++    if (s.right > two.right) two.right = s.right;
++    if (s.bottom > two.bottom) two.bottom = s.bottom;
++    put_shape(&s);
++    return 1;
++}
++
++uint32_t SC6820i_mali_shape(uint32_t job, uint32_t poly, uint32_t colour, uint32_t slide)
++{
++    uint32_t r;
++
++    if (!two.on)
++        return 0;
++    lck_mtx_lock(two.lock);
++    two.asked++;
++    r = shape2(job, poly, colour, slide);
++    if (!r)
++        finish2();                              /* the processor goes on from what is there */
++    lck_mtx_unlock(two.lock);
++    return r;
++}
++
++/* ---- the trial at the start ---- */
++
++static int apart(uint32_t a, uint32_t b)
++{
++    int i, d, m = 0;
++
++    for (i = 0; i < 32; i += 8) {
++        d = (int) (a >> i & 0xFF) - (int) (b >> i & 0xFF);
++        if (d < 0) d = -d;
++        if (d > m) m = d;
++    }
++    return m;
++}
++
++static uint32_t times(uint32_t a, uint32_t b)
++{
++    uint32_t i, r = 0;
++
++    for (i = 0; i < 32; i += 8)
++        r |= ((a >> i & 0xFF) * (b >> i & 0xFF) + 127) / 255 << i;
++    return r;
++}
++
++static uint32_t mix(uint32_t under, uint32_t top)
++{
++    return top + times(under, (255 - (top >> 24)) * 0x01010101u);
++}
++
++static void trial2(void)
++{
++    static const struct { int kind, over, x, y, size; uint32_t colour; } t[] = {
++        { 0, 0, 0, 0, 320, 0xFF204060 }, { 0, 1, 32, 32, 100, 0x80400010 }, { 1, 0, 200, 40, 64, 0 }, { 1, 1, 200, 120, 64, 0 },
++        { 2, 1, 200, 200, 64, 0x80604020 }, { 3, 1, 40, 200, 64, 0xC0C08040 }, { 3, 0, 120, 200, 64, 0xFFFFFFFF } };
++    volatile uint32_t *pic = (volatile uint32_t *) (mem + SOURCE), *mask = pic + 64 * 64, *out = (volatile uint32_t *) (mem + TARGET);
++    uint32_t i, k, x, y, us = 0, bad = 0;
++    int worst[8], round;
++    struct shape s;
++
++    for (i = 0; i < 64 * 64; i++) {
++        x = i % 64;
++        y = i / 64;
++        k = x < 32 ? 255 : 255 - (x - 32) * 8;
++        pic[i] = k << 24 | (y * 4 * k / 255) << 16 | (x * 4 * k / 255) << 8 | ((x ^ y) * 2 * k / 255);
++        mask[i] = (y * 4) << 24;
++    }
++    for (i = 0; i < 320 * 480; i++)
++        out[i] = 0xFF000000 | i;
++    for (i = 0; i < 8; i++)
++        worst[i] = 0;
++    for (round = 0; round < 2; round++) {
++        two.at = MEM + TARGET;
++        two.row = 320 * 4;
++        two.width = 320;
++        two.height = 480;
++        begin2();
++        for (i = round ? 3 : 0; i < (round ? 4 : 7); i++) {     /* the second time only one: the rest has to stay */
++            bzero(&s, sizeof(s));
++            s.kind = t[i].kind;
++            s.over = t[i].over;
++            s.corners = 4;
++            s.colour = t[i].colour;
++            s.left = t[i].x;
++            s.top = t[i].y;
++            s.right = t[i].x + t[i].size;
++            s.bottom = t[i].y + t[i].size;
++            for (k = 0; k < 2; k++) {
++                s.picture[k].at = MEM + SOURCE + k * 64 * 64 * 4;
++                s.picture[k].row = 256;
++                s.picture[k].width = s.picture[k].height = 64;
++                s.picture[k].format = 0x16;
++                s.picture[k].smooth = 1;
++            }
++            for (k = 0; k < 4; k++) {
++                s.corner[k].x = real((uint32_t) (k == 1 || k == 2 ? s.right : s.left));
++                s.corner[k].y = real((uint32_t) (k >= 2 ? s.bottom : s.top));
++                s.corner[k].u[0] = s.corner[k].u[1] = k == 1 || k == 2 ? 0x3F800000 : 0;
++                s.corner[k].v[0] = s.corner[k].v[1] = k >= 2 ? 0x3F800000 : 0;
++            }
++            if (s.left < two.left) two.left = s.left;
++            if (s.top < two.top) two.top = s.top;
++            if (s.right > two.right) two.right = s.right;
++            if (s.bottom > two.bottom) two.bottom = s.bottom;
++            put_shape(&s);
++        }
++        us = (uint32_t) SC6820i_get_timebase();
++        if (!draw2()) {
++            SC6820i_log("mali: shapes: the trial did not finish");
++            two.n = 0;
++            return;
++        }
++        us = (uint32_t) SC6820i_get_timebase() - us;
++        two.n = 0;
++    }
++    for (y = 0; y < 480; y++)
++        for (x = 0; x < 320; x++) {
++            uint32_t want = y < 320 ? t[0].colour : 0xFF000000 | (y * 320 + x), got = out[y * 320 + x], which = y < 320 ? 0 : 7;
++
++            for (i = 1; i < 7; i++)
++                if (x >= (uint32_t) t[i].x && y >= (uint32_t) t[i].y && x < (uint32_t) (t[i].x + t[i].size) && y < (uint32_t) (t[i].y + t[i].size)) {
++                    uint32_t at = (y - t[i].y) * 64 + x - t[i].x, c = t[i].kind ? pic[at] : t[i].colour;
++
++                    if (t[i].kind >= 2)
++                        c = times(c, t[i].colour);
++                    if (t[i].kind == 3)
++                        c = times(c, (mask[at] >> 24) * 0x01010101u);
++                    want = t[i].over ? mix(want, c) : c;
++                    if (i == 3)
++                        want = mix(want, c);    /* drawn twice */
++                    which = i;
++                }
++            k = (uint32_t) apart(want, got);
++            if ((int) k > worst[which])
++                worst[which] = (int) k;
++            if (k > 4 && !bad++)
++                SC6820i_log("mali: shapes: first wrong at %u %u: %x instead of %x", x, y, got, want);
++        }
++    SC6820i_log("mali: shapes: %u wrong, furthest off by part: %d %d %d %d %d %d %d, rest %d; one small shape in %u us", bad, worst[0],
++                worst[1], worst[2], worst[3], worst[4], worst[5], worst[6], worst[7], us);
++    if (bad)
++        return;
++    for (i = 0; i < SPACE_TABLES * 1024; i++)
++        REG(mem + TABLES2 + i * 4) = 0;
++    for (i = 0; i < SPACE_TABLES; i++)
++        REG(mem + DIR + ((SPACE >> 22) + i) * 4) = (MEM + TABLES2 + i * 0x1000) | 1;
++    __asm__ volatile("dsb");
++    two.lock = lck_mtx_alloc_init(lck_grp_alloc_init("mali", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
++    two.on = two.lock != NULL;
++    SC6820i_log("mali: shapes: %s", two.on ? "the Mali draws them" : "no lock");
++}
++
++int SC6820i_mali_show(const uint32_t *picture, uint32_t frame)
++{
++    int r;
++
++    if (!two.on)
++        return show(picture, frame);
++    lck_mtx_lock(two.lock);
++    finish2();
++    r = show(picture, frame);
++    lck_mtx_unlock(two.lock);
++    return r;
 +}
 +
 +static uint32_t wrong(uint32_t colour, uint32_t *first)
@@ -2595,6 +3293,8 @@
 +        }
 +    }
 +    copy_test();
++    if (ready)
++        trial2();
 +}
 +
 +#endif /* BOARD_CONFIG_SC6820I */
@@ -4098,7 +4798,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_wlan.c
 +++ work/bsd/dev/sc6820i_wlan.c
-@@ -0,0 +1,863 @@
+@@ -0,0 +1,946 @@
 +/*
 + * The Wi-Fi interface en0: carries packets between the network code and the chip (sc6820i_wifi.c), and answers the
 + * requests with which iOS (wifid) looks for networks and joins them.
@@ -4149,6 +4849,7 @@
 +/* What the chip's program understands. */
 +#define C_UP            2
 +#define C_DOWN          3
++#define C_RATE          12
 +#define C_INFRA         20
 +#define C_AUTH          22
 +#define C_JOIN          26
@@ -4197,6 +4898,8 @@
 +    uint8_t *list;                                      /* what the last search found */
 +    uint32_t list_at, list_left;
 +    uint8_t request[JOIN_BYTES];
++    uint8_t now[0x8C], now_ie[1024];                    /* the network it is in, described as in the list */
++    uint32_t now_bytes;
 +    uint32_t in, out, lost;
 +} w;
 +
@@ -4313,6 +5016,55 @@
 +    w.list_at += size;
 +    w.list_left--;
 +    return 1;
++}
++
++/* Keeps the description of the network it is in: iOS asks for it and believes to be in none without an answer. */
++static void remember(void)
++{
++    uint32_t at = w.list_at, left = w.list_left, n;
++    uint8_t r[0x8C];
++    const uint8_t *ie;
++
++    if (w.list && get32(w.list + 8) <= 256) {
++        w.list_at = 12;
++        w.list_left = get32(w.list + 8);
++        while (next_network(r, &ie, &n))
++            if (!bcmp(r + 24, w.station, 6)) {
++                w.now_bytes = n < sizeof(w.now_ie) ? n : 0;
++                bcopy(ie, w.now_ie, w.now_bytes);
++                bcopy(r, w.now, sizeof(r));
++                /* A network that hides its name is still known by it here. */
++                w.now[92] = (uint8_t) w.name_bytes;
++                bzero(w.now + 93, 32);
++                bcopy(w.name, w.now + 93, w.name_bytes);
++                w.channel = get32(r + 8);
++                break;
++            }
++    }
++    w.list_at = at;
++    w.list_left = left;
++}
++
++/* The same from what iOS sent for joining, until a search has found the network. */
++static void remember_wish(void)
++{
++    const uint8_t *q = w.request;
++    uint32_t n = get16(q + 0x9C);
++
++    bzero(w.now, sizeof(w.now));
++    put32(w.now, 1);
++    put32(w.now + 4, 1);
++    put32(w.now + 8, w.channel ? w.channel : 1);
++    put32(w.now + 12, 0x0A);
++    put16(w.now + 16, (uint32_t) -92);
++    put16(w.now + 18, (uint32_t) -60);
++    put16(w.now + 20, 100);
++    put16(w.now + 22, w.secret ? 0x11 : 1);
++    bcopy(w.station, w.now + 24, 6);
++    w.now[92] = (uint8_t) w.name_bytes;
++    bcopy(w.name, w.now + 93, w.name_bytes);
++    w.now_bytes = n <= 0x101 ? n : 0;
++    bcopy(q + 0x9E, w.now_ie, w.now_bytes);
 +}
 +
 +/* How a network enciphers, from its own description: 2 the older way, 4 the newer one. */
@@ -4608,6 +5360,8 @@
 +        if (w.joining) {
 +            if (w.link && (!w.secret || w.keys == 6)) {
 +                w.joining = 0;
++                remember_wish();
++                remember();
 +                w.joined = 1;
 +                w.result = 1;
 +                join_done = 1;
@@ -4629,6 +5383,8 @@
 +        }
 +        if (w.scanning && (w.scanned || now - w.since > 8000000)) {
 +            scan_end();
++            if (w.joined)
++                remember();
 +            scan_done = 1;
 +        }
 +        send_all();
@@ -4695,6 +5451,17 @@
 +        put32(d + 4, 1);
 +        put32(d + 8, 31);
 +        return give(q, d, 12);
++    case 8: {                                           /* how fast, in millions of bits */
++        uint32_t v = 0;
++
++        if (!w.joined)
++            return ENXIO;
++        lck_mtx_lock(chip_lock);
++        e = SC6820i_wifi_command(C_RATE, 0, NULL, &v, 4, (uint8_t *) &v, 4);
++        lck_mtx_unlock(chip_lock);
++        q->value = e || v > 600 ? 54 : v / 2;
++        return 0;
++    }
 +    case 9:
 +        return w.joined ? give(q, w.station, 6) : ENXIO;
 +    case 11: {                                          /* the next network found */
@@ -4796,6 +5563,22 @@
 +        return give(q, d, 20);
 +    case 51:
 +        return give(q, "GB", 3);
++    case 103: {                                         /* the network it is in */
++        uint8_t in[0x8C];
++
++        if (!w.joined)
++            return ENXIO;
++        if (q->bytes < 0x8C || copyin(CAST_USER_ADDR_T(q->data), in, sizeof(in)))
++            return EINVAL;
++        lck_mtx_lock(chip_lock);
++        n = w.now_bytes < get16(in + 0x86) ? w.now_bytes : get16(in + 0x86);
++        bcopy(w.now, d, sizeof(d));
++        put16(d + 0x86, n);
++        put32(d + 0x88, get32(in + 0x88));
++        e = n && get32(in + 0x88) ? copyout(w.now_ie, CAST_USER_ADDR_T((user32_addr_t) get32(in + 0x88)), n) : 0;
++        lck_mtx_unlock(chip_lock);
++        return e ? e : give(q, d, 0x8C);
++    }
 +    case 106:                                           /* our levels are dBm: lowest, highest, and the weakest of use */
 +        put32(d + 4, (uint32_t) -100);
 +        put32(d + 8, (uint32_t) -20);
@@ -6670,7 +7453,7 @@
 +#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
-@@ -0,0 +1,1141 @@
+@@ -0,0 +1,1144 @@
 +/*
 + * What iOS 6 needs to show something on the Samsung GT-S7262:
 + *
@@ -6699,6 +7482,7 @@
 +void SC6820i_log(const char *fmt, ...);
 +int SC6820i_screen_take(void);
 +void SC6820i_screen_show(const uint32_t *canvas, const uint32_t *keep);
++void SC6820i_mali_finish(void);
 +uint64_t SC6820i_get_timebase(void);
 +}
 +
@@ -7317,6 +8101,8 @@
 +    if (!(e = find((uint32_t) first)))
 +        return kIOReturnNotFound;
 +    s = e->surface;
++    if (selector >= 2 && selector <= 5)
++        SC6820i_mali_finish();      /* somebody wants to look at it or to draw on it */
 +    switch (selector) {
 +    case 1:
 +        if (!--e->count)
