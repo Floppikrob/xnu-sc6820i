@@ -330,7 +330,7 @@ static void run_line(char *s)
 #define JOBS "/System/Library/LaunchDaemons"
 static void set_up(void)
 {
-    static const char *const job[] = { "mediaserverd", "assetsd", "calaccessd", "mediaremoted", "vibrationmanagerd" };
+    static const char *const job[] = { "mediaserverd", "assetsd", "calaccessd", "mediaremoted", "vibrationmanagerd", "wifid" };
     static const char zone[] = "/private/var/db/timezone/localtime", old[] = "/usr/share/zoneinfo/US/Pacific";
     char from[96], to[96];
     const char *s;

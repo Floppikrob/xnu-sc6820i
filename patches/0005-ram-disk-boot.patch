@@ -959,7 +959,7 @@
 +        SC6820i_log_stall();
 +        if (ticks % (disk_sim ? 8 : 80) == 0)      /* 750 KB each: seldom, or programs wait for the disk */
 +            log_picture(end >= PIC_COUNT ? ticks / (end / PIC_COUNT) : ticks / 120);
-+        if (ticks == 240 && !disk_sim && end != 8)      /* a minute in, when iOS is up */
++        if (ticks == 60 && !disk_sim && end != 8)       /* 15 s in: the volume is there */
 +            SC6820i_wlan_start();
 +        if (ticks % 80 == 0 && ticks < 600 * 4)
 +            SC6820i_log_profile();
@@ -5561,7 +5561,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,741 @@
+@@ -0,0 +1,755 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -5638,6 +5638,8 @@
 +    uint32_t last, rounds, idle, level, muted, starts, other[kControls];
 +    uint32_t loudest, atLimit, jumps, played, gaps, quiet, seen, cleared;                   /* of the sound itself, since it was last logged */
 +    int before;
++    uint8_t missed[(kFrames + 7) / 8];                          /* frames that were silent when the mover took them */
++    uint32_t late, told;
 +    void turn(void);
 +    void loudness(void);
 +    void describe(void);
@@ -5897,11 +5899,19 @@
 +
 +        /* A sound that stops for 8 to 2000 frames and goes on: iOS came too late with it, or we wiped it too early. */
 +        if (left) {
-+            if (quiet >= 8 && quiet < 2000)
++            if (quiet >= 8 && quiet < 2000) {
 +                gaps++;
++                if (told < 60) {
++                    told++;
++                    SC6820i_log("audio: gap of %u frames before %u, round %u, looked at %u to %u, values %d then %d", quiet, i, rounds, last, now, before, left);
++                }
++            }
 +            quiet = 0;
-+        } else
++            missed[i / 8] &= ~(1 << i % 8);
++        } else {
 +            quiet++;
++            missed[i / 8] |= 1 << i % 8;
++        }
 +        before = left;
 +        if (size) {
 +            played++;
@@ -5915,12 +5925,16 @@
 +    }
 +    /* Wiped only four blocks behind the mover: it may still be busy with the last ones. */
 +    for (now = (now + kFrames - 4 * kBlock) % kFrames; rounds + last > 4 * kBlock && cleared != now; cleared = cleared + 1 == kFrames ? 0 : cleared + 1)
++    {
++        if (to[cleared] && missed[cleared / 8] & 1 << cleared % 8)
++            late++;                                             /* iOS wrote it after it should have sounded */
 +        to[cleared] = 0;
++    }
 +    now = seen;
 +    if (played >= 3 * kRate) {                                  /* a hoarse sound: is it so already when it comes? */
-+        SC6820i_log("audio: 3 s of sound: loudest %u, at the limit %u, jumps %u, gaps %u, volume %u of %u, amplifier %x", loudest, atLimit, jumps, gaps,
++        SC6820i_log("audio: 3 s of sound: loudest %u, at the limit %u, jumps %u, gaps %u, late %u, volume %u of %u, amplifier %x", loudest, atLimit, jumps, gaps, late,
 +                    level, (uint32_t) kSteps, SC6820i_ana(kGain3, 0, 0) >> 4);
-+        played = loudest = atLimit = jumps = gaps = 0;
++        played = loudest = atLimit = jumps = gaps = late = told = 0;
 +    }
 +    __asm__ volatile("dsb");
 +    last = now;
@@ -6141,7 +6155,7 @@
 +    setProperty("input latency", kBlock, 32);
 +    setProperty("output latency", kBlock, 32);
 +    setProperty("input safety offset", 2 * kBlock, 32);
-+    setProperty("output safety offset", 6 * kBlock, 32);       /* the mover reads a block ahead; the rest is for a busy processor */
++    setProperty("output safety offset", 16 * kBlock, 32);       /* the mover reads a block ahead; the rest is for a busy processor */
 +    setProperty("io buffer frame size", kFrames, 32);
 +
 +    /* iOS refuses a device for calls and sounds that cannot listen. */
@@ -11185,7 +11199,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +689,143 @@
+@@ -294,6 +689,140 @@
      return 0;
  }
  
@@ -11301,29 +11315,26 @@
 +    SC6820i_display(SC6820I_FB_PHYS);
 +}
 +
-+/* 0 is dark; up to 255, the lowest levels are kept visible. */
++/*
++ * 0 is dark; up to 255. The panel drives its lamp itself: it is told how bright with one of its commands (0x51), sent
++ * on the wires that carry the picture. The steps are those of the vendor's kernel, 8 at the least and 186 at the most.
++ */
 +void SC6820i_backlight(uint32_t level)
 +{
-+    static vm_offset_t pwm, greg, pin;
++    static vm_offset_t dsi;
++    uint32_t value, spin = 100000;
 +
 +    if (gQemu)
 +        return;
-+    if (!pwm) {
-+        greg = ml_io_map(SC6820I_GREG_PHYS, PAGE_SIZE);
-+        pin = ml_io_map(SC6820I_PIN_PHYS, PAGE_SIZE);
-+        pwm = ml_io_map(SC6820I_PWM_PHYS, PAGE_SIZE) + 0x40;
-+    }
++    if (!dsi)
++        dsi = ml_io_map(SC6820I_DSI_PHYS, PAGE_SIZE);
 +    if (level > 255)
 +        level = 255;
-+    if (level && level < 20)
-+        level = 20;
-+    REG(greg + GREG_CLK_EN) |= (1 << 23) | (1 << 27);
-+    REG(pin + PIN_PWMA) |= 0x20;
-+    REG(pwm + 0x00) = 8;
-+    REG(pwm + 0x04) = ((level * 24 / 32) << 8) | 0xFF;
-+    REG(pwm + 0x0C) = 0xFFFF;
-+    REG(pwm + 0x10) = 0xFFFF;
-+    REG(pwm + 0x00) |= 0x108;
++    value = level == 0 ? 0 : level <= 20 ? 8 : level < 160 ? 8 + (level - 20) * 3 / 5 : 91 + (level - 160);
++    while ((REG(dsi + DSI_CMD_STATUS) & DSI_CMD_FULL) && --spin)
++        ;
++    if (spin)
++        REG(dsi + DSI_GEN_HEADER) = value << 16 | 0x51 << 8 | 0x23;     /* a short message with two bytes */
 +}
 +
  void SC6820i_framebuffer_init(void)
@@ -11331,7 +11342,7 @@
      PE_state.video.v_baseAddr = SC6820I_FB_PHYS;
 --- base4/pexpert/arm/pe_sc6820i.h
 +++ work/pexpert/arm/pe_sc6820i.h
-@@ -53,6 +53,27 @@
+@@ -53,6 +53,31 @@
  #define WDG_CTRL                0x48
  #define WDG_LOCK                0x60
  #define ANA_CLOCK_ENABLE        0x600
@@ -11352,6 +11363,10 @@
 +
 +/* Backlight: PWM 0, its clock gates in the global registers, its pin */
 +#define SC6820I_PWM_PHYS        0x48000000
++#define SC6820I_DSI_PHYS        0x60100000
++#define DSI_GEN_HEADER          0x34
++#define DSI_CMD_STATUS          0x3C
++#define DSI_CMD_FULL            (1 << 1)
 +#define SC6820I_GREG_PHYS       0x4B000000
 +#define SC6820I_PIN_PHYS        0x4C000000
 +#define GREG_CLK_EN             0x74
