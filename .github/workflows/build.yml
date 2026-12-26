@@ -7,7 +7,7 @@ on:
         default: sc6820i
       runner:
         description: GitHub runner label
-        default: macos-15-intel
+        default: macos-15
 permissions:
   contents: read
 jobs:
@@ -26,6 +26,52 @@ jobs:
           xcrun -sdk iphoneos --show-sdk-path
           echo 'int f(int x){return x+1;}' > t.c
           clang -arch armv7 -mthumb -c t.c -o t.o && file t.o || echo "armv7 compile FAILED"
+      - name: Fetch source
+        run: |
+          curl -sSfL "https://codeload.github.com/darwin-on-arm/xnu/tar.gz/$XNU_COMMIT" | tar xz
+          mv "xnu-$XNU_COMMIT" xnu-src
+          cd xnu-src
+          for p in ../patches/*.patch; do [ -e "$p" ] || continue; echo "== $p"; patch -p1 < "$p"; done
+      - name: Compile cache
+        run: |
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install -q ccache 2>&1 | tail -1
+          echo "CCACHE_DIR=$HOME/ccache" >> "$GITHUB_ENV"; echo "CCACHE_MAXSIZE=600M" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPILERCHECK=string:$(clang --version | head -1)" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@v4
+        with: { path: ~/ccache, key: "ccache-${{ inputs.runner }}-${{ github.run_id }}", restore-keys: "ccache-${{ inputs.runner }}-" }
+      - name: Build
+        run: |
+          (bash rootfs/build.sh "$PWD/rootfs.img" && python3 tools/mkhfs.py testroot ios.img) > rootfs.log 2>&1 & P=$!
+          bash build.sh xnu-src "$BOARD"; R=$?
+          wait $P || { cat rootfs.log; exit 1; }
+          tail -5 rootfs.log; ccache -s | head -12; exit $R
+      - uses: actions/cache/save@v4
+        with: { path: ~/ccache, key: "ccache-${{ inputs.runner }}-${{ github.run_id }}" }
+      - name: Error summary
+        if: always()
+        run: |
+          sed "s#$PWD/xnu-src/*##g" build.log | grep -E 'error:|fatal:|\*\*\*|Undefined symbols' | sort | uniq -c | sort -rn | head -80 || true
+          find xnu-src/BUILD -name 'mach_kernel*' -exec ls -l {} \; || true
+          echo "objects: $(find xnu-src/BUILD -name '*.o' | wc -l)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: |
+            build.log
+            rootfs.img
+            ios.img
+            testroot/sbin/launchd
+            xnu-src/BUILD/obj/*/mach_kernel*
+            xnu-src/BUILD/obj/*/osfmk/RELEASE/assym.s
+          retention-days: 7
+  tests:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    env: { XNU_COMMIT: 707bfdc4e9a46e3612e53994fffc64542d3f7e72 }
+    steps:
+      - uses: actions/checkout@v4
       - name: Fetch source
         run: |
           curl -sSfL "https://codeload.github.com/darwin-on-arm/xnu/tar.gz/$XNU_COMMIT" | tar xz
@@ -52,24 +98,6 @@ jobs:
             /sbin/fsck_hfs -fn "$D"; mkdir -p mnt; sudo mount -t hfs -r "$D" mnt; ls mnt | head
             [ $v = ios ] && S=testroot || S=many; diff -r --no-dereference "$S" mnt -x .fseventsd; echo "$v: contents equal"; sudo umount mnt; hdiutil detach -quiet "$D"
           done
-      - name: Build
-        run: bash build.sh xnu-src "$BOARD"
-      - name: Error summary
-        if: always()
-        run: |
-          sed "s#$PWD/xnu-src/*##g" build.log | grep -E 'error:|fatal:|\*\*\*|Undefined symbols' | sort | uniq -c | sort -rn | head -80 || true
-          find xnu-src/BUILD -name 'mach_kernel*' -exec ls -l {} \; || true
-          echo "objects: $(find xnu-src/BUILD -name '*.o' | wc -l)"
       - uses: actions/upload-artifact@v4
         if: always()
-        with:
-          name: build-log
-          path: |
-            build.log
-            rootfs.img
-            ios.img
-            testroot/sbin/launchd
-            uitest/*.png
-            xnu-src/BUILD/obj/*/mach_kernel*
-            xnu-src/BUILD/obj/*/osfmk/RELEASE/assym.s
-          retention-days: 7
+        with: { name: tests, path: "uitest/*.png", retention-days: 7 }

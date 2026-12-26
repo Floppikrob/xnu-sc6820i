@@ -38,7 +38,7 @@ WAITS = ('_assert_wait_deadline', '_assert_wait_timeout', '_IOSleep', '_delay_fo
 def watch(secs):
     """Report aborts and panics, then the last timed waits (QEMU has no SC6820i timer, so those never end)."""
     g = G(); g.cmd('?'); bp = {}
-    for n in ('_sleh_abort', '_sleh_undef', '_panic', '_panic_context') + WAITS:
+    for n in ('_sleh_abort', '_sleh_undef', '_panic', '_panic_context', '_SC6820i_halt_restart') + WAITS:
         if n in k.S: bp[k.S[n][0]] = (n, 2 if k.S[n][1] else 4); g.cmd('Z0,%x,%d' % (k.S[n][0], bp[k.S[n][0]][1]))
         else: print('no symbol', n)
     end = time.time() + secs; bad = 0; seen = {}; stacks = {}; hits = {}
@@ -48,6 +48,7 @@ def watch(secs):
             print('no more stops, looking where it is')
             break
         r = g.regs(); f, size = bp.get(r[15], ('?', 2))
+        if f == '_SC6820i_halt_restart': print('== the system restarts: all is done'); g.cmd('z0,%x,%d' % (r[15], size)); break
         if f in ('_IOKitInitializeTime', '__ZN9IOService14doServiceMatchEm'): stacks[f + ' %x' % (r[13] >> 14)] = r[13]
         if f in WAITS:
             key = (f, r[14], r[7]); seen[key] = seen.get(key, 0) + 1
