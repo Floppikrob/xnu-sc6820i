@@ -4098,7 +4098,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_wlan.c
 +++ work/bsd/dev/sc6820i_wlan.c
-@@ -0,0 +1,853 @@
+@@ -0,0 +1,858 @@
 +/*
 + * The Wi-Fi interface en0: carries packets between the network code and the chip (sc6820i_wifi.c), and answers the
 + * requests with which iOS (wifid) looks for networks and joins them.
@@ -4698,6 +4698,7 @@
 +    case 9:
 +        return w.joined ? give(q, w.station, 6) : ENXIO;
 +    case 11: {                                          /* the next network found */
++        static int given;
 +        uint8_t in[0x8C];
 +        uint32_t room;
 +
@@ -4706,6 +4707,9 @@
 +        lck_mtx_lock(chip_lock);
 +        if (!next_network(d, &ie, &n)) {
 +            lck_mtx_unlock(chip_lock);
++            if (given)
++                SC6820i_log("wlan: iOS took %d networks", given);
++            given = 0;
 +            return EIO;                                 /* that was the last one */
 +        }
 +        room = get16(in + 0x86);
@@ -4714,6 +4718,7 @@
 +        put32(d + 0x88, get32(in + 0x88));
 +        e = n && get32(in + 0x88) ? copyout(ie, CAST_USER_ADDR_T((user32_addr_t) get32(in + 0x88)), n) : 0;
 +        lck_mtx_unlock(chip_lock);
++        given++;
 +        return e ? e : give(q, d, 0x8C);
 +    }
 +    case 12:                                            /* WEP, TKIP, AES, network mode; WPA, WPA2; quality of service */
@@ -10529,7 +10534,7 @@
  void cnputc_unbuffered(char c) {
 --- base4/osfmk/ipc/mach_msg.c
 +++ work/osfmk/ipc/mach_msg.c
-@@ -110,6 +110,34 @@
+@@ -110,6 +110,43 @@
  
  #include <sys/kdebug.h>
  
@@ -10546,6 +10551,15 @@
 +	char text[161];
 +	uint32_t at, n, i;
 +
++	/* What wifid tells its clients: only which message and how long its parts are. */
++	if (!strncmp(name, "wifid", 6) && (m[0] & MACH_MSGH_BITS_COMPLEX) && size >= 40 && m[5] != 118) {
++		static int told;
++
++		if (told < 400) {
++			told++;
++			SC6820i_log("wifid sends %d: %d parts, %d and %d bytes", m[5], m[6], m[8], m[6] > 1 && size >= 52 ? m[11] : 0);
++		}
++	}
 +	if (m[5] != 118 || !(m[0] & MACH_MSGH_BITS_COMPLEX) || size < 40 || m[6] != 1)
 +		return;
 +	for (at = 0; at < m[8] && at < 1600; at += n) {
@@ -10564,7 +10578,7 @@
  
  #ifndef offsetof
  #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
-@@ -329,11 +357,31 @@
+@@ -329,11 +366,31 @@
  		}
  		goto out;
  	}
@@ -10596,7 +10610,7 @@
  	return mr;
  }
  
-@@ -418,8 +466,25 @@
+@@ -418,8 +475,25 @@
  		if (mr != MACH_MSG_SUCCESS)
  			return mr;
  
@@ -10622,7 +10636,7 @@
  			ipc_kmsg_free(kmsg);
  			return mr;
  		}
-@@ -487,11 +552,16 @@
+@@ -487,11 +561,16 @@
  mach_msg_trap(
  	struct mach_msg_overwrite_trap_args *args)
  {
