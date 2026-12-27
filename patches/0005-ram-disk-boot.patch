@@ -10423,7 +10423,7 @@
 +        return;
 +    }
 +    /* A little faster or slower, so that three blocks are left when this round's samples are taken. */
-+    most = ((int32_t) caught - (int32_t) (until - made) - kBehind) / 4;
++    most = ((int32_t) caught - (int32_t) (until - made) - (int32_t) kBehind) / 4;    /* kBehind itself has no sign */
 +    step = kEarStep + (most > 400 ? 400 : most < -400 ? -400 : most);
 +    earBehind = caught;
 +    for (; made < until; made++) {
