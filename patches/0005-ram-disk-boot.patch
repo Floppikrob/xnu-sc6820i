@@ -1,6 +1,6 @@
 --- base4/bsd/conf/files
 +++ work/bsd/conf/files
-@@ -151,6 +151,13 @@
+@@ -151,6 +151,14 @@
  bsd/dev/random/YarrowCoreLib/src/yarrowUtils.c		standard
  
  bsd/dev/memdev.c			standard
@@ -8,6 +8,7 @@
 +bsd/dev/sc6820i_fb.c		standard
 +bsd/dev/sc6820i_mali.c		standard
 +bsd/dev/sc6820i_wifi.c		standard
++bsd/dev/sc6820i_bt.c		standard
 +bsd/dev/sc6820i_wlan.c		standard
 +bsd/dev/sc6820i_touch.c		standard
 +bsd/dev/sc6820i_usb.c		standard
@@ -256,6 +257,402 @@
              state->r[0] = error;
          } else { /* Not error. */
              switch(callp->sy_return_type) {
+--- base4/bsd/dev/sc6820i_bt.c
++++ work/bsd/dev/sc6820i_bt.c
+@@ -0,0 +1,393 @@
++/*
++ * Bluetooth of the Samsung GT-S7262: the same BCM4330 as the Wi-Fi, but on the first serial port. iOS's own
++ * programs do everything above the port: BlueTool loads the chip's program, BTServer is the Bluetooth itself.
++ * They want a kernel socket "com.apple.uart.bluetooth" that carries the bytes and the port's settings, and
++ * three files: while one of btreset, btwake or btpoweroff is open, that line is pulled.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/kernel.h>
++#include <sys/kern_control.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/sysctl.h>
++#include <sys/ttycom.h>
++#include <sys/termios.h>
++#include <miscfs/devfs/devfs.h>
++#include <libkern/libkern.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++
++extern void SC6820i_log(const char *fmt, ...);
++extern uint64_t SC6820i_get_timebase(void);
++extern vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t bytes);
++extern void SC6820i_interrupt_enable(uint32_t id), SC6820i_interrupt_disable(uint32_t id);
++extern void IOSleep(unsigned int ms);
++void SC6820i_bt_start(void);
++void SC6820i_bt_interrupt(void);
++
++#define REG(a)          (*(volatile uint32_t *) (a))
++#define PORT_PHYS       0x43000000
++#define PORT_IRQ        34
++#define GREG_PHYS       0x4B000000
++#define PIN_PHYS        0x4C000000
++#define GPIO_PHYS       0x4A000000
++#define GEN0            0x08            /* bit 20: the port's clock, bits 20-22 also lead its CTS pin */
++#define SOFT_RESET      0x4C
++#define CLKDLY          0x5C            /* bits 20-21: its source, 2 = 48 MHz */
++#define GEN5            0x7C            /* bits 0-2: its divider */
++/* Samsung counts these lines from 16 */
++#define POWER_LINE      (190 - 16)
++#define RESET_LINE      (194 - 16)
++#define WAKE_LINE       (51 - 16)
++
++#define TXD             0x00
++#define RXD             0x04
++#define STS0            0x08
++#define STS1            0x0C            /* bits 15:8 bytes to send, 7:0 bytes received */
++#define IEN             0x10
++#define ICLR            0x14
++#define CTL0            0x18
++#define CTL1            0x1C
++#define CTL2            0x20
++#define CLKD0           0x24
++#define CLKD1           0x28
++#define INT_RX          (1u << 0)
++#define INT_TX          (1u << 1)
++#define INT_BREAK       (1u << 7)
++#define INT_TIMEOUT     (1u << 13)
++#define FLOW            (0x40 | 1u << 7 | 1u << 8)
++#define SOURCE_HZ       48000000u
++#define FIFO            128u
++
++/* The settings as a 32 bit program sees them */
++struct settings { uint32_t iflag, oflag, cflag, lflag; uint8_t cc[20]; uint32_t ispeed, ospeed; };
++#define GET_SETTINGS    0x402C7413
++#define PUT_SETTINGS    0x802C7414
++#define PUT_SETTINGS_W  0x802C7415
++#define PUT_SETTINGS_F  0x802C7416
++
++#define RING            0x8000u         /* both rings; a power of two */
++static uint8_t in_ring[RING], out_ring[RING];
++static volatile uint32_t in_w, in_r, out_w, out_r;
++static vm_offset_t port, greg, pin, gpio;
++static lck_mtx_t *lock;
++static kern_ctl_ref control;
++static volatile uint32_t unit, users;
++static struct settings now;
++static uint32_t received, sent, lost, errors, calls;
++
++static void change(vm_offset_t reg, uint32_t clear, uint32_t set)
++{
++    boolean_t on = ml_set_interrupts_enabled(FALSE);
++
++    REG(reg) = (REG(reg) & ~clear) | set;
++    __asm__ volatile("dsb");
++    ml_set_interrupts_enabled(on);
++}
++
++static void line(uint32_t n, int high)
++{
++    vm_offset_t g = gpio + n / 16 * 0x80;
++    uint32_t bit = 1u << n % 16;
++
++    change(g + 0x04, 0, bit);                           /* data mask */
++    change(g, high ? 0 : bit, high ? bit : 0);          /* the value first, so that the line never jumps */
++    change(g + 0x08, 0, bit);                           /* output */
++    change(g + 0x28, bit, 0);                           /* and not an input */
++}
++
++/* Interrupts off */
++static void out_go(void)
++{
++    uint32_t room = FIFO - 8 - ((REG(port + STS1) >> 8) & 0xFF);
++
++    if (room > FIFO)
++        room = 0;
++    while (out_r != out_w && room--) {
++        REG(port + TXD) = out_ring[out_r % RING];
++        out_r++;
++        sent++;
++    }
++    if (out_r == out_w)
++        REG(port + IEN) &= ~INT_TX;
++    else
++        REG(port + IEN) |= INT_TX;
++}
++
++void SC6820i_bt_interrupt(void)
++{
++    uint32_t s = REG(port + STS0), n = 0;
++
++    calls++;
++    if (s & 0x1C)
++        errors++;
++    while ((REG(port + STS1) & 0xFF) && n++ < 512) {
++        uint8_t c = (uint8_t) REG(port + RXD);
++
++        if (in_w - in_r < RING)
++            in_ring[in_w++ % RING] = c;
++        else
++            lost++;
++    }
++    received += n;
++    out_go();
++    REG(port + ICLR) = ~0u;
++    __asm__ volatile("dsb");
++    if (n)
++        thread_wakeup((event_t) &in_w);
++}
++
++static void speed_put(const struct settings *t)
++{
++    uint32_t hz = t->ospeed, div;
++    boolean_t on;
++
++    if (hz < 1200 || hz > 4000000)
++        hz = 115200;
++    div = (SOURCE_HZ + hz / 2) / hz;
++    on = ml_set_interrupts_enabled(FALSE);
++    REG(port + CLKD0) = div & 0xFFFF;
++    REG(port + CLKD1) = div >> 16 & 0x1F;
++    REG(port + CTL0) = 3u << 2 | ((t->cflag & CSTOPB) ? 3u : 1u) << 4 | ((t->cflag & PARENB) ? 2u | !!(t->cflag & PARODD) : 0);
++    REG(port + CTL2) = 0x10u << 8 | 0x10;               /* an interrupt for 16 bytes, or a pause with fewer */
++    REG(port + CTL1) = 0x3E00 | 0x10 | ((t->cflag & CRTSCTS) ? FLOW : 0);
++    __asm__ volatile("dsb");
++    ml_set_interrupts_enabled(on);
++}
++
++static void port_open(void)
++{
++    static const uint16_t pins[][2] = { { 0x324, 0x100 }, { 0x328, 0x180 }, { 0x32C, 0x100 }, { 0x330, 0x100 } };
++    uint32_t i;
++
++    change(greg + GEN0, 0, 7u << 20);
++    change(greg + CLKDLY, 3u << 20, 2u << 20);
++    change(greg + GEN5, 7u, 0);
++    for (i = 0; i < sizeof(pins) / sizeof(pins[0]); i++)
++        REG(pin + pins[i][0]) = pins[i][1];
++    REG(port + IEN) = 0;
++    REG(port + ICLR) = ~0u;
++    speed_put(&now);
++    while (REG(port + STS1) & 0xFF)
++        (void) REG(port + RXD);
++    in_r = in_w;
++    out_r = out_w;
++    REG(port + IEN) = INT_RX | INT_TIMEOUT | INT_BREAK;
++    SC6820i_interrupt_enable(PORT_IRQ);
++}
++
++static void port_close(void)
++{
++    SC6820i_interrupt_disable(PORT_IRQ);
++    REG(port + IEN) = 0;
++    REG(port + ICLR) = ~0u;
++}
++
++/* What the chip said goes up to the program that has the socket. */
++static void up_thread(__unused void *p, __unused wait_result_t r)
++{
++    static uint8_t part[2048];
++    uint32_t n, i, u;
++    size_t room;
++
++    for (;;) {
++        assert_wait_timeout((event_t) &in_w, THREAD_UNINT, in_r == in_w ? 1000 : 2, 1000 * NSEC_PER_USEC);
++        if (in_r != in_w && users) {
++            /* there is something: no sleep */
++            thread_wakeup((event_t) &in_w);
++        }
++        thread_block(THREAD_CONTINUE_NULL);
++        while (in_r != in_w && (u = unit) != 0) {
++            room = 0;
++            if (ctl_getenqueuespace(control, u, &room) || !room)
++                break;
++            for (n = 0, i = in_r; n < sizeof(part) && n < room && i != in_w; n++, i++)
++                part[n] = in_ring[i % RING];
++            if (ctl_enqueuedata(control, u, part, n, 0))
++                break;
++            in_r = i;
++        }
++        if (in_r != in_w)
++            IOSleep(2);                                 /* its reader is behind */
++    }
++}
++
++static errno_t on_connect(__unused kern_ctl_ref c, struct sockaddr_ctl *a, void **info)
++{
++    lck_mtx_lock(lock);
++    if (unit)                                           /* one at a time: the newer one takes it over */
++        port_close();
++    port_open();
++    unit = a->sc_unit;
++    users = 1;
++    *info = (void *) (uintptr_t) a->sc_unit;
++    lck_mtx_unlock(lock);
++    SC6820i_log("bt: port open");
++    return 0;
++}
++
++static errno_t on_disconnect(__unused kern_ctl_ref c, uint32_t u, __unused void *info)
++{
++    lck_mtx_lock(lock);
++    if (unit == u) {
++        unit = users = 0;
++        port_close();
++        SC6820i_log("bt: port closed, %u bytes in, %u out, %u lost, %u faults, %u calls", received, sent, lost, errors, calls);
++    }
++    lck_mtx_unlock(lock);
++    return 0;
++}
++
++static errno_t on_send(__unused kern_ctl_ref c, uint32_t u, __unused void *info, mbuf_t m, __unused int flags)
++{
++    mbuf_t q;
++    uint32_t tries, i, n;
++    boolean_t on;
++
++    for (q = m; q && u == unit; q = mbuf_next(q)) {
++        const uint8_t *d = mbuf_data(q);
++
++        for (n = (uint32_t) mbuf_len(q), i = 0, tries = 0; i < n;) {
++            while (i < n && out_w - out_r < RING) {
++                out_ring[out_w % RING] = d[i++];
++                __asm__ volatile("dmb");
++                out_w++;
++            }
++            on = ml_set_interrupts_enabled(FALSE);
++            out_go();
++            ml_set_interrupts_enabled(on);
++            if (i < n) {
++                if (++tries > 500)
++                    break;                              /* the chip holds its hand up for a second: give up */
++                IOSleep(2);
++            }
++        }
++    }
++    mbuf_freem(m);
++    return 0;
++}
++
++static errno_t on_get(__unused kern_ctl_ref c, __unused uint32_t u, __unused void *info, int opt, void *data, size_t *len)
++{
++    if ((uint32_t) opt != GET_SETTINGS)
++        return ENOPROTOOPT;
++    if (data) {
++        if (*len < sizeof(now))
++            return EINVAL;
++        bcopy(&now, data, sizeof(now));
++    }
++    *len = sizeof(now);
++    return 0;
++}
++
++static errno_t on_put(__unused kern_ctl_ref c, __unused uint32_t u, __unused void *info, int opt, void *data, size_t len)
++{
++    uint32_t n;
++
++    if ((uint32_t) opt != PUT_SETTINGS && (uint32_t) opt != PUT_SETTINGS_W && (uint32_t) opt != PUT_SETTINGS_F) {
++        SC6820i_log("bt: unknown setting %x, %u bytes", opt, (uint32_t) len);
++        return ENOPROTOOPT;
++    }
++    if (len < sizeof(now) || !data)
++        return EINVAL;
++    for (n = 0; n < 200 && (out_r != out_w || (REG(port + STS1) & 0xFF00)); n++)
++        IOSleep(1);                                     /* the old speed for what is still on its way */
++    bcopy(data, &now, sizeof(now));
++    speed_put(&now);
++    SC6820i_log("bt: speed %u, flags %x", now.ospeed, now.cflag);
++    return 0;
++}
++
++/* Minor 0 btreset, 1 btwake, 2 btpoweroff, 3 only says that the port is there */
++static void state(uint32_t m, int pulled)
++{
++    if (m == 0)
++        line(RESET_LINE, !pulled);
++    else if (m == 1)
++        line(WAKE_LINE, !pulled);                       /* the chip listens while this is low */
++    else if (m == 2) {
++        if (pulled) {
++            line(RESET_LINE, 0);
++            IOSleep(1);
++            line(POWER_LINE, 0);
++            IOSleep(10);
++        } else {
++            line(POWER_LINE, 1);
++            line(RESET_LINE, 1);
++            IOSleep(150);
++        }
++    }
++    if (m != 1)
++        SC6820i_log("bt: %s %s", m ? "power" : "reset", (m == 2) == !pulled ? "on" : "off");
++}
++
++static int file_open(dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++    if (minor(dev) > 3)
++        return ENXIO;
++    if (minor(dev) < 3)
++        state(minor(dev), 1);
++    return 0;
++}
++
++static int file_close(dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++    if (minor(dev) < 3)
++        state(minor(dev), 0);
++    return 0;
++}
++
++static struct cdevsw files = {
++    file_open, file_close, eno_rdwrt, eno_rdwrt, eno_ioctl, eno_stop, eno_reset, 0, eno_select, eno_mmap, eno_strat, eno_getc, eno_putc, 0
++};
++
++void SC6820i_bt_start(void)
++{
++    static const char *const names[] = { "btreset", "btwake", "btpoweroff", "uart.bluetooth" };
++    struct kern_ctl_reg r;
++    lck_grp_t *g;
++    thread_t t;
++    int major, i, e;
++
++    port = ml_io_map(PORT_PHYS, PAGE_SIZE);
++    greg = ml_io_map(GREG_PHYS, PAGE_SIZE);
++    pin = ml_io_map(PIN_PHYS, PAGE_SIZE);
++    gpio = ml_io_map(GPIO_PHYS, PAGE_SIZE);
++    g = lck_grp_alloc_init("bt", LCK_GRP_ATTR_NULL);
++    if (!port || !greg || !pin || !gpio || !g || !(lock = lck_mtx_alloc_init(g, LCK_ATTR_NULL)))
++        return;
++    now.cflag = CS8 | CREAD | CRTSCTS;
++    now.ispeed = now.ospeed = 115200;
++    line(RESET_LINE, 0);
++    line(POWER_LINE, 0);
++    line(WAKE_LINE, 0);
++    bzero(&r, sizeof(r));
++    strlcpy(r.ctl_name, "com.apple.uart.bluetooth", sizeof(r.ctl_name));
++    r.ctl_flags = CTL_FLAG_REG_SOCK_STREAM;             /* BTServer is not root */
++    r.ctl_sendsize = 0x4000;
++    r.ctl_recvsize = 0x8000;
++    r.ctl_connect = on_connect;
++    r.ctl_disconnect = on_disconnect;
++    r.ctl_send = on_send;
++    r.ctl_setopt = on_put;
++    r.ctl_getopt = on_get;
++    if ((e = ctl_register(&r, &control))) {
++        SC6820i_log("bt: no socket: %d", e);
++        return;
++    }
++    if (kernel_thread_start(up_thread, NULL, &t) == KERN_SUCCESS)
++        thread_deallocate(t);
++    if ((major = cdevsw_add(-1, &files)) < 0)
++        return;
++    for (i = 0; i < 4; i++)
++        (void) devfs_make_node(makedev(major, i), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "%s", names[i]);
++    SC6820i_log("bt: ready, lines %x %x %x, clocks %x %x %x", REG(gpio + POWER_LINE / 16 * 0x80), REG(gpio + RESET_LINE / 16 * 0x80),
++                REG(gpio + WAKE_LINE / 16 * 0x80), REG(greg + GEN0), REG(greg + CLKDLY), REG(greg + GEN5));
++}
++
++#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
 @@ -0,0 +1,1067 @@
@@ -7037,7 +7434,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_wlan.c
 +++ work/bsd/dev/sc6820i_wlan.c
-@@ -0,0 +1,946 @@
+@@ -0,0 +1,948 @@
 +/*
 + * The Wi-Fi interface en0: carries packets between the network code and the chip (sc6820i_wifi.c), and answers the
 + * requests with which iOS (wifid) looks for networks and joins them.
@@ -7078,6 +7475,7 @@
 +extern int SC6820i_wifi_send(uint32_t len);
 +extern uint8_t *SC6820i_wifi_frame(void);
 +extern int SC6820i_wifi_command(uint32_t what, int set, const char *name, const void *data, uint32_t size, uint8_t *out, uint32_t max);
++extern void SC6820i_bt_start(void);
 +extern void SC6820i_wlan_publish(const uint8_t *mac);   /* the objects by which iOS finds it */
 +#endif
 +
@@ -7969,6 +8367,7 @@
 +        SC6820i_log("wlan: interface en0: %d", e);
 +        if (!e) {
 +            SC6820i_wlan_publish(w.mac);
++            SC6820i_bt_start();                         /* the same chip, it has its supply and its slow clock now */
 +            work();
 +        }
 +    }
@@ -11685,7 +12084,7 @@
 +#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iNetworkStack.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iNetworkStack.cpp
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,181 @@
 +/*
 + * The object that iOS asks for the names of network interfaces (en0 ...).
 + *
@@ -11786,13 +12185,19 @@
 +}
 +
 +/* The nodes where iOS looks for the addresses of the two radios. */
-+static void address_publish(const char *name, const uint8_t *mac)
++static void address_publish(const char *name, const uint8_t *mac, uint32_t speed)
 +{
 +    IOService *all = IOService::getResourceService(), *s = new IOService;
 +
 +    if (s && s->init() && s->attach(all) && s->start(all)) {
 +        s->setName(name);
 +        s->setProperty("local-mac-address", (void *) mac, 6);
++        if (speed) {
++            uint32_t plain = 1;                 /* H4 without Broadcom's sleeping */
++
++            s->setProperty("transport-speed", (void *) &speed, 4);
++            s->setProperty("transport-encoding", (void *) &plain, 4);
++        }
 +        s->registerService();
 +    }
 +}
@@ -11832,8 +12237,8 @@
 +
 +    bcopy(mac, blue, 6);                        /* the next address is Bluetooth's, as usual */
 +    blue[5]++;
-+    address_publish("wlan", mac);
-+    address_publish("bluetooth", blue);
++    address_publish("wlan", mac, 0);
++    address_publish("bluetooth", blue, 1500000);
 +    name_publish(mac, blue);
 +    if (!c || !i || !address || !c->init() || !i->init() || !c->attach(all) || !c->start(all) || !i->attach(c) || !i->start(c)) {
 +        SC6820i_log("wlan: iOS cannot be told");
@@ -14754,7 +15159,7 @@
  }
  
 +extern void SC6820i_emmc_interrupt(void);
-+extern void SC6820i_usb_interrupt(void), SC6820i_touch_interrupt(void);
++extern void SC6820i_usb_interrupt(void), SC6820i_touch_interrupt(void), SC6820i_bt_interrupt(void);
 +
 +void SC6820i_interrupt_disable(uint32_t id)
 +{
@@ -14778,7 +15183,7 @@
  void SC6820i_timer_enabled(int enable)
  {
      if (gQemu) {
-@@ -230,14 +413,25 @@
+@@ -230,14 +413,27 @@
  
      if (id >= 1020)                         /* spurious */
          return;
@@ -14799,12 +15204,14 @@
 +        SC6820i_usb_interrupt();
 +    } else if (id == SC6820I_EMMC_IRQ && !gQemu) {
 +        SC6820i_emmc_interrupt();
++    } else if (id == SC6820I_BT_IRQ && !gQemu) {
++        SC6820i_bt_interrupt();
 +    } else if (id == SC6820I_I2C0_IRQ && !gQemu) {
 +        SC6820i_touch_interrupt();
      } else {
          REG(gGicBase + gGicDistOff + GICD_ICENABLER + (id / 32) * 4) = 1 << (id % 32);
          kprintf(KPRINTF_PREFIX "unexpected interrupt %u disabled\n", id);
-@@ -248,25 +442,385 @@
+@@ -248,25 +444,385 @@
  static void adi_write(uint32_t off, uint32_t value)
  {
      int spin = 0x100000;
@@ -15190,7 +15597,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +833,9 @@
+@@ -279,6 +835,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -15200,7 +15607,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +851,143 @@
+@@ -294,6 +853,143 @@
      return 0;
  }
  
@@ -15346,7 +15753,7 @@
      PE_state.video.v_baseAddr = SC6820I_FB_PHYS;
 --- base4/pexpert/arm/pe_sc6820i.h
 +++ work/pexpert/arm/pe_sc6820i.h
-@@ -53,6 +53,34 @@
+@@ -53,6 +53,35 @@
  #define WDG_CTRL                0x48
  #define WDG_LOCK                0x60
  #define ANA_CLOCK_ENABLE        0x600
@@ -15374,6 +15781,7 @@
 +#define SC6820I_GREG_PHYS       0x4B000000
 +#define SC6820I_USB_IRQ         67
 +#define SC6820I_EMMC_IRQ        85
++#define SC6820I_BT_IRQ          34              /* the first serial port: Bluetooth */
 +#define SC6820I_I2C0_IRQ        49              /* the touch panel's bus */
 +#define SC6820I_PIN_PHYS        0x4C000000
 +#define GREG_CLK_EN             0x74
