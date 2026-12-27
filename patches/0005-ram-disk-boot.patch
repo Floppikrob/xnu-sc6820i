@@ -742,7 +742,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,1067 @@
+@@ -0,0 +1,1073 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN, /dev/ios0 and /dev/ios1 for the SC6820i. Only the last two can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -1429,6 +1429,8 @@
 +extern uint32_t SC6820i_log_take(char *to, uint32_t max, uint32_t *lost);
 +extern void SC6820i_log(const char *fmt, ...);
 +extern void SC6820i_log_threads(void);
++extern int SC6820i_who;
++SYSCTL_INT(_kern, OID_AUTO, who, CTLFLAG_RW, &SC6820i_who, 0, "");
 +extern void SC6820i_box_open(void), SC6820i_box_close(void);
 +extern void SC6820i_recovery_next(void);
 +extern int SC6820i_test_start;
@@ -1675,6 +1677,10 @@
 +            SC6820i_pulse();
 +        if (ticks % 4 == 2)
 +            sound_watch();
++        if (SC6820i_who > 0) {                  /* where one program is, asked by hand: sysctl -w kern.who=<number> */
++            SC6820i_log_threads();
++            SC6820i_who = 0;
++        }
 +        if (end > 8 && ticks == end - 14 && longer < 25 && SC6820i_in_use()) {
 +            longer++;                       /* a minute more, at most 25 times */
 +            ticks -= 240;
@@ -6840,7 +6846,7 @@
 +}
 --- base4/bsd/dev/sc6820i_wifi.c
 +++ work/bsd/dev/sc6820i_wifi.c
-@@ -0,0 +1,678 @@
+@@ -0,0 +1,683 @@
 +/*
 + * The wireless chip of the Samsung GT-S7262, a BCM4330 on the second SDIO port. This much so far: power, clock,
 + * the first commands, the chip's number, its program, and the first questions to that. Every step goes to the log.
@@ -6990,6 +6996,8 @@
 +    return v;
 +}
 +
++static uint32_t moves_failed;
++
 +/*
 + * Data (CMD53): n pieces of size bytes, both ways, one word after the other. Pieces of 64 bytes and more than one
 + * go in block mode; size must be a multiple of 4.
@@ -7033,7 +7041,10 @@
 +    REG(port + P_INT) = ~0u;
 +    return 1;
 +failed:
-+    SC6820i_log("wifi: moving data failed: function %x at %x, state %x %x", f, at, REG(port + P_INT), REG(port + P_STATE));
++    /* A chip that is gone fails thousands of times and would fill the whole log: the first ones, then every 1000th. */
++    if (++moves_failed <= 20 || !(moves_failed % 1000))
++        SC6820i_log("wifi: moving data failed: function %x at %x, state %x %x, %u times", f, at, REG(port + P_INT),
++                    REG(port + P_STATE), moves_failed);
 +    change(port + P_CLOCK, 0, 0x06000000u);
 +    (void) until(P_CLOCK, 0x06000000u, 0, 100000);
 +    return 0;
@@ -14215,7 +14226,7 @@
  void sleh_fatal_exception(abort_information_context_t * arm_ctx, char *message)
  {
      debug_mode = TRUE;
-@@ -161,6 +167,416 @@
+@@ -161,6 +167,420 @@
   * Handle prefetch and data aborts. (EXC_BAD_ACCESS IS NOT HERE YET)
   */
  static int __abort_count = 0;
@@ -14503,6 +14514,8 @@
 +                    top[n + 1].n, top[n + 2].pid, top[n + 2].pc, top[n + 2].n, top[n + 3].pid, top[n + 3].pc, top[n + 3].n);
 +}
 +
++int SC6820i_who;                /* kern.who: only this program in the list of threads, 0 for all */
++
 +void SC6820i_log_threads(void)
 +{
 +    extern queue_head_t threads;
@@ -14513,6 +14526,8 @@
 +    lck_mtx_lock(&tasks_threads_lock);
 +    queue_iterate(&threads, t, thread_t, threads) {
 +        if (t->task == kernel_task || !t->active || n == 96)
++            continue;
++        if (SC6820i_who > 0 && (!t->task->bsd_info || proc_pid(t->task->bsd_info) != SC6820i_who))
 +            continue;
 +        thread_reference_internal(t);
 +        list[n++] = t;
@@ -14632,7 +14647,7 @@
  void sleh_abort(void *context, int reason)
  {
      uint32_t dfsr = 0, dfar = 0, ifsr = 0, ifar = 0, cpsr, exception_type =
-@@ -185,6 +601,11 @@
+@@ -185,6 +605,11 @@
          sleh_fatal_exception(arm_ctx, "sleh_abort: weird abort");
      }
  
@@ -14644,7 +14659,7 @@
      /*
       * We do not want anything entering sleh_abort recursively.
       */
-@@ -196,7 +617,20 @@
+@@ -196,7 +621,20 @@
      /*
       * Panic if it's an alignment fault?
       */
@@ -14666,7 +14681,7 @@
          sleh_fatal_exception(arm_ctx, "sleh_abort: alignment fault");
      }
  
-@@ -371,6 +805,8 @@
+@@ -371,6 +809,8 @@
                   */
                  assert(get_preemption_level() == 0);
                  __abort_count--;
@@ -14675,7 +14690,7 @@
                  code =
                      vm_fault(map, vm_map_trunc_page(arm_ctx->pc),
                               (VM_PROT_EXECUTE | VM_PROT_READ), FALSE,
-@@ -412,7 +848,7 @@
+@@ -412,7 +852,7 @@
                             arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
                             arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
                      printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -14684,7 +14699,7 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -442,6 +878,8 @@
+@@ -442,6 +882,8 @@
                   */
                  assert(get_preemption_level() == 0);
                  __abort_count--;
@@ -14693,7 +14708,7 @@
                  code =
                      vm_fault(map, vm_map_trunc_page(dfar),
                               (dfsr & 0x800) ? (VM_PROT_READ | VM_PROT_WRITE)
-@@ -471,7 +909,7 @@
+@@ -471,7 +913,7 @@
                             arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
                             arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
                      printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -14702,7 +14717,7 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -568,6 +1006,7 @@
+@@ -568,6 +1010,7 @@
       * See if the abort was in Kernel or User mode. 
       */
      cpsr = arm_ctx->cpsr & 0x1F;
@@ -14710,7 +14725,7 @@
  
      /*
       * Kernel mode. (ARM Supervisor) 
-@@ -589,50 +1028,20 @@
+@@ -589,50 +1032,20 @@
                        arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                        arm_ctx->pc, arm_ctx->cpsr);
      } else if (cpsr == 0x10) {
@@ -14732,11 +14747,11 @@
 -        copyin((uint8_t *) (arm_ctx->pc + thumb_offset), &instruction,
 -               sizeof(uint32_t));
 -        splx(spl);
+-
+-        /* i should really fix this crap properly........ */
 +        if (!thread->machine.vfp_enable) {
 +            spl_t spl = splhigh();
  
--        /* i should really fix this crap properly........ */
--
 -        /*
 -         * Check the instruction encoding to see if it's a coprocessor instruction.
 -         */
@@ -14770,7 +14785,7 @@
              return;
          }
  
-@@ -651,7 +1060,7 @@
+@@ -651,7 +1064,7 @@
                 arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                 arm_ctx->pc, arm_ctx->cpsr);
          printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
