@@ -9135,7 +9135,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,919 @@
+@@ -0,0 +1,924 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -9183,7 +9183,12 @@
 + * The ring: 100 blocks of 160 frames, two samples of 16 bits each. It lies above the pictures. iOS writes to it; from
 + * there the sound goes through the filter below into a second ring of the same size, which the mover plays.
 + */
-+enum { kRing = 0x9F600000, kNodes = 0x9F610000, kPlayed = 0x9F620000, kAhead = 1600, kSafety = 3840, kFrames = 16000, kBlock = 160, kFirstChannel = 4, kRate = 44100 };
++/*
++ * The ring must be as long as the memory that iOS gets for it: it goes round where the memory ends, not where the
++ * frames do. With 16000 frames in 16384 it wrote 384 of them past the end in each round, and the music had a hole of
++ * 9 ms three times a second. 15360 frames are 15 whole pages, 96 blocks and 15 of iOS's pieces of 1024.
++ */
++enum { kRing = 0x9F600000, kNodes = 0x9F610000, kPlayed = 0x9F620000, kAhead = 1600, kSafety = 3840, kFrames = 15360, kRingSize = kFrames * 4, kBlock = 160, kFirstChannel = 4, kRate = 44100 };
 +
 +struct node { uint32_t config, length, from, to, next, step, fromBlock, toBlock; };
 +
@@ -9936,8 +9941,8 @@
 +    output = ml_io_map(kPlayed, 0x10000);
 +    lock = IOLockAlloc();
 +    page = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionOutIn | kIOMemoryKernelUserShared, PAGE_SIZE, PAGE_SIZE);
-+    silence = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionOutIn | kIOMemoryKernelUserShared, 0x10000, PAGE_SIZE);
-+    samples = IOMemoryDescriptor::withPhysicalAddress(kRing, 0x10000, kIODirectionOutIn);
++    silence = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionOutIn | kIOMemoryKernelUserShared, kRingSize, PAGE_SIZE);
++    samples = IOMemoryDescriptor::withPhysicalAddress(kRing, kRingSize, kIODirectionOutIn);
 +    if (!global || !ahb || !dma || !vbc || !digital || !ring || !nodes || !output || !lock || !page || !samples || !silence)
 +        return false;
 +    state = (volatile struct status *) page->getBytesNoCopy();
@@ -9948,7 +9953,7 @@
 +    other[kInVolume] = 50;
 +    other[kReceiver] = 50;
 +    other[kInSource] = 'imic';
-+    bzero(silence->getBytesNoCopy(), 0x10000);
++    bzero(silence->getBytesNoCopy(), kRingSize);
 +    describe();
 +    setProperty("IOUserClientClass", "SC6820iAudioUserClient");
 +    if (kernel_thread_start(&SC6820iAudio::thread, this, &t) != KERN_SUCCESS)
