@@ -692,7 +692,7 @@
 +SYSCTL_INT(_kern, OID_AUTO, snd_amp, CTLFLAG_RW, &SC6820i_snd_amp, 0, "");
 +int SC6820i_mic;
 +/* What the sound service is told about the phone. Its rules, which ports there are and what may record, hang on it. */
-+char SC6820i_sound_model[16] = "SC6820iAP";
++char SC6820i_sound_model[16] = "N81AP";      /* an iPod touch: no modem, but a loudspeaker and a microphone. "SC6820iAP": plays only */
 +SYSCTL_STRING(_kern, OID_AUTO, sound_model, CTLFLAG_RW, SC6820i_sound_model, sizeof(SC6820i_sound_model), "");
 +SYSCTL_INT(_kern, OID_AUTO, mic, CTLFLAG_RW, &SC6820i_mic, 0, "");
 +
@@ -9221,8 +9221,8 @@
 +		if (!strncmp(current_proc()->p_comm, "lockdownd", sizeof(current_proc()->p_comm)))
 +			strlcpy(dummy, "N88DEV", sizeof(dummy));
 +		/*
-+		 * As a 3GS it would insist on the modem for every sound. For a device it does not know
-+		 * it needs the loudspeaker's converter only.
++		 * As a 3GS it would insist on the modem for every sound, and for a device it does not know
++		 * it never records, see SC6820i_sound_model.
 +		 */
 +		if (!strncmp(current_proc()->p_comm, "mediaserverd", sizeof(current_proc()->p_comm)))
 +			strlcpy(dummy, SC6820i_sound_model, sizeof(dummy));
@@ -9800,7 +9800,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,1205 @@
+@@ -0,0 +1,1212 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -9870,7 +9870,8 @@
 +/* What iOS reads while it plays: when the ring last came to its start. It writes its own places behind that. */
 +struct status { uint64_t sample, host, seed, readHead, writeHead; };
 +
-+enum { kVolume = 1, kMute = 2, kSource = 3, kInVolume = 4, kInMute = 5, kInSource = 6, kReceiver = 7, kDeepMute = 8, kMaster = 9, kExtra = 10, kControls = 32,
++enum { kVolume = 1, kMute = 2, kSource = 3, kInVolume = 4, kInMute = 5, kInSource = 6, kReceiver = 7, kDeepMute = 8, kMaster = 9, kSpeakerMute = 10, kReceiverMute = 11, kExtra = 12, kControls = 32,
++       kInLowest = -60, kInSteps = 120,                         /* iOS refuses to record if its wish is outside; ours is fixed, see earGain */
 +       /* iOS knows each output by the number of its volume: without number 4 there is no loudspeaker for it. */
 +       kReceiverElement = 3, kSpeakerElement = 4,
 +       kCreep = 8000,                                           /* nanoseconds in 20 ms */
@@ -9940,6 +9941,7 @@
 +    IOBufferMemoryDescriptor *silence;                          /* what the microphone gives */
 +    volatile struct status *state;
 +    int users;
++    bool hears;                                                 /* iOS wants what comes in */
 +    bool powered;
 +    int64_t begin, first;                                       /* nanoseconds: when frame 0 was played */
 +    uint32_t last, rounds, idle, level, muted, starts, other[kControls];
@@ -9971,6 +9973,7 @@
 +    vm_offset_t gpio;
 + public:
 +    void describe(void);
++    void hear(bool on) { hears = on; }
 + private:
 +    static void thread(void *me, wait_result_t);
 +    void power(bool on);
@@ -10373,7 +10376,7 @@
 +/* What the microphone heard since the last time goes to the same places in iOS's ring as the sound that was played meanwhile. */
 +void SC6820iAudio::listen(uint32_t now)
 +{
-+    bool want = SC6820i_mic >= 2 || (SC6820i_mic == 0 && SC6820i_filming);
++    bool want = SC6820i_mic >= 2 || (SC6820i_mic == 0 && (SC6820i_filming || (hears && users > 0)));
 +    volatile int16_t *in = (volatile int16_t *) heard;
 +    uint32_t *out = (uint32_t *) silence->getBytesNoCopy(), at;
 +    uint64_t until = (uint64_t) rounds * kFrames + now;
@@ -10733,10 +10736,10 @@
 +    OSDictionary *d = controlled(id, 'vlme', 'levl', value, in, element), *m = OSDictionary::withCapacity(4);
 +
 +    number(d, "minimum value", 0);
-+    number(d, "maximum value", kSteps);
++    number(d, "maximum value", in ? kInSteps : kSteps);
 +    number(m, "start int value", 0);
-+    number(m, "start db value", fixed(kLowest), 64);
-+    number(m, "integer steps", kSteps);
++    number(m, "start db value", fixed(in ? kInLowest : kLowest), 64);
++    number(m, "integer steps", in ? kInSteps : kSteps);
 +    number(m, "db per step", fixed(1), 64);
 +    put(d, "range map", list(m));
 +    return d;
@@ -10810,7 +10813,9 @@
 +    add(a, volume(kInVolume, other[kInVolume], true, 0));
 +    add(a, controlled(kInMute, 'mute', 'togl', 0, true));
 +    add(a, chooser(kInSource, other[kInSource], in, sizeof(in) / sizeof(in[0]), true));
-+    add(a, volume(kMaster, other[kMaster], false, 0));           /* as on an iPod touch */
++    add(a, volume(kMaster, other[kMaster], false, 0));           /* as on an iPod touch: this and the next two */
++    add(a, controlled(kSpeakerMute, 'mute', 'togl', 0, false, kSpeakerElement));
++    add(a, controlled(kReceiverMute, 'mute', 'togl', 0, false, kReceiverElement));
 +    for (uint32_t i = kExtra; i < kExtra + extras; i++) {
 +        const struct extra *x = &wished[i - kExtra];
 +
@@ -10893,7 +10898,7 @@
 +    given_back(samples);
 +    level = 50;
 +    other[kSource] = 'ispk';
-+    other[kInVolume] = 50;
++    other[kInVolume] = -kInLowest;
 +    other[kReceiver] = 50;
 +    other[kMaster] = kSteps;
 +    other[kInSource] = 'imic';
@@ -10993,8 +10998,10 @@
 +        if (a->scalarOutputCount)
 +            a->scalarOutput[0] = now;
 +        break;
++    case 6:                                     /* a stream is wanted or not */
++        if (a->scalarInputCount > 1 && in[0] == kInStream)
++            owner->hear(in[1] != 0);
 +    case 3:                                     /* there is one format only */
-+    case 6:                                     /* and one stream */
 +        SC6820i_log("audio: command %u: %u numbers, %x %x", selector, a->scalarInputCount, a->scalarInputCount ? (uint32_t) in[0] : 0,
 +                    a->scalarInputCount > 1 ? (uint32_t) in[1] : 0);
 +        r = kIOReturnSuccess;
