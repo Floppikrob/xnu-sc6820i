@@ -28882,7 +28882,19 @@
  
 --- base4/osfmk/arm/model_dep.c
 +++ work/osfmk/arm/model_dep.c
-@@ -484,6 +484,17 @@
+@@ -258,6 +258,11 @@
+ static void
+ panic_print_symbol_name(vm_address_t search)
+ {
++#ifdef BOARD_CONFIG_SC6820I
++    /* The loader leaves the table of names out: looking there fails again and wipes the first report. */
++    if (search)
++        return;
++#endif
+     /* try searching in the kernel */
+     if (panic_print_macho_symbol_name(&_mh_execute_header, search, "mach_kernel") == 0) {
+         /* that failed, now try to search for the right kext */
+@@ -484,6 +489,17 @@
  extern const char *mach_syscall_name_table[];
  void mach_syscall_trace(arm_saved_state_t * state)
  {
