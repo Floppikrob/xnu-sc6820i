@@ -258,7 +258,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,877 @@
+@@ -0,0 +1,881 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN, /dev/ios0 and /dev/ios1 for the SC6820i. Only the last two can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -815,7 +815,7 @@
 +extern uint32_t SC6820i_screen_count(void);
 +extern void SC6820i_screen_copy(uint16_t *to, uint32_t first, uint32_t n);
 +static uint32_t log_done;
-+int SC6820i_stay;               /* kern.stay: 1 ends the run now, more: it goes on for so many seconds at least */
++volatile int SC6820i_stay;      /* kern.stay: 1 ends the run now, more: it goes on for so many seconds at least */
 +
 +/* Keeps the last picture of every part of the run. */
 +static void log_picture(uint32_t slot)
@@ -1018,9 +1018,13 @@
 +        } else if (SC6820i_stay > 1) {
 +            if (++held % 4 == 0)
 +                SC6820i_stay--;
-+            if (end > 8 && ticks == end - 15)
-+                ticks--;
++            if (end > 8 && ticks + 16 >= end && ticks + 8 < end) {
++                printf("log: %d s more were asked for\n", SC6820i_stay);
++                ticks = end - 256;      /* a minute, then it is asked again */
++            }
 +        }
++        if (end && ticks == end - 2)    /* the last thing the log takes */
++            printf("log: the run ends here, %d s were asked for, a minute more %u times\n", SC6820i_stay, longer);
 +        if (ticks == (end ? end - 6 : 80))
 +            SC6820i_boot_cells(0);
 +        if (end && ticks == end - 3)
@@ -4692,8 +4696,8 @@
 +static int usb_again;
 +SYSCTL_INT(_kern, OID_AUTO, usb_again, CTLFLAG_RW, &usb_again, 0, "");
 +
-+extern int SC6820i_stay;
-+SYSCTL_INT(_kern, OID_AUTO, stay, CTLFLAG_RW, &SC6820i_stay, 0, "");
++extern volatile int SC6820i_stay;
++SYSCTL_INT(_kern, OID_AUTO, stay, CTLFLAG_RW, (int *) &SC6820i_stay, 0, "");
 +
 +/* The supply, the clocks and the PHY, in the order of the vendor's udc_enable(). */
 +static void usb_power(void)
@@ -7539,6 +7543,16 @@
  	if (signum)
  		psignal_uthread(target_act, signum);
  out:
+--- base4/bsd/kern/kern_xxx.c
++++ work/bsd/kern/kern_xxx.c
+@@ -115,6 +115,7 @@
+ 	kauth_cred_unref(&my_cred);
+ #endif
+ 	if (!error) {
++		printf("reboot: asked for by %d %s, options %x\n", p->p_pid, p->p_comm, uap->opt);
+ 		OSBitOrAtomic(P_REBOOT, &p->p_flag);  /* No more signals for this proc */
+ 		error = boot(RB_BOOT, uap->opt, command);
+ 	}
 --- base4/bsd/kern/proc_info.c
 +++ work/bsd/kern/proc_info.c
 @@ -159,6 +159,32 @@
