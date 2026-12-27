@@ -10422,8 +10422,8 @@
 +        caught = caught < kBehind ? caught : kBehind;
 +        return;
 +    }
-+    /* A little faster or slower, so that it stays three blocks behind. */
-+    most = ((int32_t) caught - kBehind) / 4;
++    /* A little faster or slower, so that three blocks are left when this round's samples are taken. */
++    most = ((int32_t) caught - (int32_t) (until - made) - kBehind) / 4;
 +    step = kEarStep + (most > 400 ? 400 : most < -400 ? -400 : most);
 +    earBehind = caught;
 +    for (; made < until; made++) {
@@ -10467,7 +10467,7 @@
 +            earLoud = earSum = earMade = earSkips = 0;
 +        }
 +        part += step;
-+        if (part >= 65536) {
++        while (part >= 65536) {                                 /* twice now and then: the step may be above one */
 +            part -= 65536;
 +            from = from + 1 == kHeardFrames ? 0 : from + 1;
 +            caught--;
