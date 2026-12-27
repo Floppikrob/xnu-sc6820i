@@ -1,6 +1,6 @@
 --- base4/bsd/conf/files
 +++ work/bsd/conf/files
-@@ -151,6 +151,12 @@
+@@ -151,6 +151,13 @@
  bsd/dev/random/YarrowCoreLib/src/yarrowUtils.c		standard
  
  bsd/dev/memdev.c			standard
@@ -10,6 +10,7 @@
 +bsd/dev/sc6820i_wifi.c		standard
 +bsd/dev/sc6820i_wlan.c		standard
 +bsd/dev/sc6820i_touch.c		standard
++bsd/dev/sc6820i_usb.c		standard
  
  bsd/dev/unix_startup.c			standard
  
@@ -257,7 +258,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,866 @@
+@@ -0,0 +1,877 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN, /dev/ios0 and /dev/ios1 for the SC6820i. Only the last two can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -814,6 +815,7 @@
 +extern uint32_t SC6820i_screen_count(void);
 +extern void SC6820i_screen_copy(uint16_t *to, uint32_t first, uint32_t n);
 +static uint32_t log_done;
++int SC6820i_stay;               /* kern.stay: 1 ends the run now, more: it goes on for so many seconds at least */
 +
 +/* Keeps the last picture of every part of the run. */
 +static void log_picture(uint32_t slot)
@@ -918,7 +920,7 @@
 +
 +static void log_thread(__unused void *a, __unused wait_result_t w)
 +{
-+    uint32_t i, seq = 0, low = ~0u, at = 0, ticks = 0, longer = 0, end = disk_sim ? 25 * 4 : 420 * 4, first_done = 0, mali = 0;
++    uint32_t i, seq = 0, low = ~0u, at = 0, ticks = 0, longer = 0, end = disk_sim ? 25 * 4 : 420 * 4, first_done = 0, mali = 0, held = 0;
 +    int r;
 +
 +    lck_mtx_lock(disk_lock);
@@ -1008,6 +1010,16 @@
 +        if (end > 8 && ticks == end - 14 && longer < 25 && SC6820i_in_use()) {
 +            longer++;                       /* a minute more, at most 25 times */
 +            ticks -= 240;
++        }
++        if (SC6820i_stay == 1) {
++            SC6820i_stay = 0;
++            if (end > 8 && ticks < end - 13)
++                ticks = end - 13;
++        } else if (SC6820i_stay > 1) {
++            if (++held % 4 == 0)
++                SC6820i_stay--;
++            if (end > 8 && ticks == end - 15)
++                ticks--;
 +        }
 +        if (ticks == (end ? end - 6 : 80))
 +            SC6820i_boot_cells(0);
@@ -4331,6 +4343,1203 @@
 +struct sc_touch_event { unsigned int ms; unsigned short kind, id, x, y, width, zero; };
 +
 +#endif
+--- base4/bsd/dev/sc6820i_usb.c
++++ work/bsd/dev/sc6820i_usb.c
+@@ -0,0 +1,296 @@
++/*
++ * The cable: the phone shows itself to a computer as an iPhone 3GS, and what the
++ * computer opens through usbmux ends at the ports of this phone. The controller is
++ * in sc6820i_usb_core.h, the protocol in sc6820i_usbmux_core.h; both ran in TWRP
++ * with Linux around them before they came here.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kernel.h>
++#include <sys/proc.h>
++#include <sys/malloc.h>
++#include <sys/socket.h>
++#include <sys/sockio.h>
++#include <sys/filio.h>
++#include <sys/kpi_socket.h>
++#include <sys/sysctl.h>
++#include <sys/un.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <libkern/libkern.h>
++#include <kern/thread.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++#define REG(a)          (*(volatile uint32_t *)(a))
++
++extern uint32_t SC6820i_ana(uint32_t off, uint32_t mask, uint32_t value);
++extern uint64_t SC6820i_get_timebase(void);
++extern void SC6820i_interrupt_enable(uint32_t id);
++extern void IOSleep(unsigned int ms);
++void SC6820i_usb_init(void);
++void SC6820i_usb_interrupt(void);
++void SC6820i_usb_name(const char *name);
++
++static vm_offset_t usb_base;
++static volatile int usb_event;
++
++#define U_LOG(...)      do { printf(__VA_ARGS__); printf("\n"); } while (0)
++
++static uint32_t u_rd(uint32_t off) { return REG(usb_base + off); }
++static void u_wr(uint32_t off, uint32_t v) { REG(usb_base + off) = v; __asm__ volatile("dsb"); }
++static uint64_t u_us(void) { return SC6820i_get_timebase(); }
++static void usb_took(int pipe, const uint8_t *p, uint32_t n);
++
++#include "sc6820i_usb_core.h"
++
++/*
++ * Port 2222 is no port but a socket in the file system that only root may use: a
++ * shell for the computer at the other end of the cable. Programs of the phone
++ * cannot get at it, as they could with a real port.
++ */
++#define SHELL_PORT      2222
++#define SHELL_PATH      "/var/run/cable.sock"
++
++static struct {
++    socket_t so;
++    uint8_t *room;
++    int local;
++} usb_sock[2 * 24];
++
++static void usb_wake(void)
++{
++    usb_event = 1;
++    thread_wakeup((event_t) &usb_event);
++}
++
++static void usb_upcall(__unused socket_t so, __unused void *cookie, __unused int wait) { usb_wake(); }
++
++static int m_open(int s, uint16_t port)
++{
++    struct sockaddr_in in;
++    struct sockaddr_un un;
++    int on = 1, local = port == SHELL_PORT;
++    errno_t e;
++
++    usb_sock[s].so = NULL;
++    usb_sock[s].local = local;
++    if ((e = sock_socket(local ? PF_LOCAL : PF_INET, SOCK_STREAM, 0, usb_upcall, NULL, &usb_sock[s].so))) {
++        U_LOG("usb: no socket, error %d", e);
++        usb_sock[s].so = NULL;
++        return -1;
++    }
++    (void) sock_ioctl(usb_sock[s].so, FIONBIO, &on);
++    if (local) {
++        bzero(&un, sizeof(un));
++        un.sun_family = AF_LOCAL;
++        un.sun_len = sizeof(un);
++        strlcpy(un.sun_path, SHELL_PATH, sizeof(un.sun_path));
++        e = sock_connect(usb_sock[s].so, (struct sockaddr *) &un, MSG_DONTWAIT);
++    } else {
++        (void) sock_setsockopt(usb_sock[s].so, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
++        bzero(&in, sizeof(in));
++        in.sin_len = sizeof(in);
++        in.sin_family = AF_INET;
++        in.sin_port = htons(port);
++        in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++        e = sock_connect(usb_sock[s].so, (struct sockaddr *) &in, MSG_DONTWAIT);
++    }
++    if (e && e != EINPROGRESS) {
++        U_LOG("usb: port %u, error %d", port, e);
++        sock_close(usb_sock[s].so);
++        usb_sock[s].so = NULL;
++        return -1;
++    }
++    return 0;
++}
++
++static int m_ready(int s)
++{
++    int e = 0, n = sizeof(e);
++
++    if (sock_isconnected(usb_sock[s].so))
++        return 1;
++    if (sock_getsockopt(usb_sock[s].so, SOL_SOCKET, SO_ERROR, &e, &n) || e)
++        return -1;
++    return 0;
++}
++
++static int m_write(int s, const uint8_t *p, uint32_t n)
++{
++    struct iovec v;
++    struct msghdr m;
++    size_t sent = 0;
++    errno_t e;
++
++    bzero(&m, sizeof(m));
++    v.iov_base = (void *)(uintptr_t) p;
++    v.iov_len = n;
++    m.msg_iov = &v;
++    m.msg_iovlen = 1;
++    e = sock_send(usb_sock[s].so, &m, MSG_DONTWAIT, &sent);
++    if (sent)
++        return (int) sent;
++    return !e || e == EWOULDBLOCK || e == ENOBUFS || e == EINTR ? 0 : -1;
++}
++
++static int m_read(int s, uint8_t *p, uint32_t n)
++{
++    struct iovec v;
++    struct msghdr m;
++    size_t got = 0;
++    errno_t e;
++
++    bzero(&m, sizeof(m));
++    v.iov_base = p;
++    v.iov_len = n;
++    m.msg_iov = &v;
++    m.msg_iovlen = 1;
++    e = sock_receive(usb_sock[s].so, &m, MSG_DONTWAIT, &got);
++    if (got)
++        return (int) got;
++    return e == EWOULDBLOCK || e == EINTR ? 0 : -1;
++}
++
++static void m_close(int s)
++{
++    socket_t so = usb_sock[s].so;
++
++    usb_sock[s].so = NULL;
++    if (so) {
++        (void) sock_setupcall(so, NULL, NULL);
++        (void) sock_shutdown(so, SHUT_RDWR);
++        sock_close(so);
++    }
++}
++
++static uint8_t *m_room(int s);
++
++#include "sc6820i_usbmux_core.h"
++
++static uint8_t *m_room(int s)
++{
++    if (!usb_sock[s].room)
++        usb_sock[s].room = _MALLOC(MUX_ROOM, M_TEMP, M_WAITOK);
++    return usb_sock[s].room;
++}
++
++/* The number the computer knows this phone by, iOS's own UniqueDeviceID. It comes with the Wi-Fi address. */
++static volatile int usb_named;
++
++void SC6820i_usb_name(const char *name)
++{
++    strlcpy(usb.serial, name, sizeof(usb.serial));
++    usb_named = 1;
++}
++
++SYSCTL_STRING(_kern, OID_AUTO, usb_serial, CTLFLAG_RW, usb.serial, sizeof(usb.serial), "");
++static int usb_again;
++SYSCTL_INT(_kern, OID_AUTO, usb_again, CTLFLAG_RW, &usb_again, 0, "");
++
++extern int SC6820i_stay;
++SYSCTL_INT(_kern, OID_AUTO, stay, CTLFLAG_RW, &SC6820i_stay, 0, "");
++
++/* The supply, the clocks and the PHY, in the order of the vendor's udc_enable(). */
++static void usb_power(void)
++{
++    vm_offset_t ahb = ml_io_map(0x20900000, PAGE_SIZE), glb = ml_io_map(0x4B000000, PAGE_SIZE);
++    boolean_t on;
++
++    REG(ahb + 0x20C) &= ~6u;
++    (void) SC6820i_ana(0x610, 2, 2);            /* "vddusb": bit 1 on, bit 0 off */
++    (void) SC6820i_ana(0x610, 1, 0);
++    IOSleep(5);
++    on = ml_set_interrupts_enabled(FALSE);      /* other drivers have bits in this one */
++    REG(glb + 0x7C) &= ~(1u << 9);
++    ml_set_interrupts_enabled(on);
++    IOSleep(10);
++    REG(ahb + 0x20C) |= 1u << 6;
++    REG(ahb + 0x2A4) = 0x00080000;
++    REG(ahb + 0x2A8) = 0x22;
++    REG(ahb + 0x2A0) = 0x44172E33;
++    REG(ahb + 0x210) |= 3u << 6;
++    IOSleep(5);
++    REG(ahb + 0x210) &= ~(3u << 6);
++    on = ml_set_interrupts_enabled(FALSE);
++    REG(ahb + 0x200) |= 1u << 5;
++    ml_set_interrupts_enabled(on);
++    IOSleep(5);
++}
++
++/* The controller has something: be quiet, the thread looks. */
++void SC6820i_usb_interrupt(void)
++{
++    u_wr(U_GAHBCFG, 0);
++    usb_wake();
++}
++
++static void usb_thread(__unused void *arg, __unused wait_result_t w)
++{
++    uint64_t last = 0, now, deadline;
++    int step, did, p;
++
++    for (step = 0; !usb_named && step < 300; step++)    /* a phone without Wi-Fi gets on without it */
++        IOSleep(100);
++    usb_power();
++    if ((step = usb_start())) {
++        U_LOG("usb: the controller does not start, step %d, id %08x", step, u_rd(U_GSNPSID));
++        return;
++    }
++    U_LOG("usb: ready, id %08x, state %08x", u_rd(U_GSNPSID), u_rd(U_DSTS));
++    u_wr(U_DIEPMSK, 1);
++    u_wr(U_DOEPMSK, 1 | 8);
++    u_wr(U_DAINTMSK, 0xFFFFFFFF);
++    u_wr(U_GINTMSK, 1u << 4 | 1u << 12 | 1u << 13 | 1u << 18 | 1u << 19);
++    SC6820i_interrupt_enable(67);
++    for (;;) {
++        usb_event = 0;
++        did = usb_look();
++        did |= mux_work(0);
++        did |= mux_work(1);
++        now = SC6820i_get_timebase();
++        if (did)
++            last = now;
++        if (now - last < 100)                   /* more is likely to follow at once */
++            continue;
++        if (usb_again) {
++            U_LOG("usb: connecting again as %s", usb.serial);
++            usb_again = 0;
++            usb_stop();
++            IOSleep(500);
++            u_wr(U_DCTL, u_rd(U_DCTL) & ~2u);
++        }
++        for (step = 0, p = 0; p < USB_PIPES; p++)
++            if (usb_pipe[p].tx_left)
++                step |= 1 << USB_EP_IN(p);
++        u_wr(U_DIEPEMPMSK, (uint32_t) step);    /* room in the queue counts only for what is under way */
++        clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);
++        assert_wait_deadline((event_t) &usb_event, THREAD_UNINT, deadline);
++        u_wr(U_GAHBCFG, 1);
++        if (usb_event)
++            clear_wait(current_thread(), THREAD_AWAKENED);
++        thread_block(THREAD_CONTINUE_NULL);
++        u_wr(U_GAHBCFG, 0);
++    }
++}
++
++void SC6820i_usb_init(void)
++{
++    thread_t thread;
++    int sim;
++
++    if (usb_base || (PE_parse_boot_argn("qemu", &sim, sizeof(sim)) && sim))
++        return;
++    usb_base = ml_io_map(0x20300000, 0x10000);
++    strlcpy(usb.serial, "0000000000000000000000000000000000007262", sizeof(usb.serial));
++    sysctl_register_oid(&sysctl__kern_usb_serial);
++    sysctl_register_oid(&sysctl__kern_usb_again);
++    sysctl_register_oid(&sysctl__kern_stay);
++    if (kernel_thread_start(usb_thread, NULL, &thread) == KERN_SUCCESS)
++        thread_deallocate(thread);
++}
++
++#endif /* BOARD_CONFIG_SC6820I */
+--- base4/bsd/dev/sc6820i_usb_core.h
++++ work/bsd/dev/sc6820i_usb_core.h
+@@ -0,0 +1,552 @@
++/*
++ * The phone's USB plug as an iPhone 3GS: a Synopsys DWC OTG controller in device
++ * mode, served by looking at it (no interrupt, no DMA). Interface 1 is Apple's
++ * and carries usbmux, see sc6820i_usbmux_core.h. Interface 2 speaks the same for
++ * tools/phone.py: Apple's driver lets nobody but Apple's service in, and this one
++ * gets the plain driver that every Windows has.
++ *
++ * The includer supplies u_rd(offset), u_wr(offset, value), u_us() (a microsecond
++ * clock), U_LOG(...), and usb_took(pipe, data, n), which gets what the computer sends.
++ *
++ * 0x20 (GRXSTSP) gives an entry away with each read, and the windows from 0x1000
++ * on are queues: nothing but the code below may read them.
++ */
++#define U_GAHBCFG       0x008
++#define U_GUSBCFG       0x00C
++#define U_GRSTCTL       0x010
++#define U_GINTSTS       0x014
++#define U_GINTMSK       0x018
++#define U_GRXSTSP       0x020
++#define U_GRXFSIZ       0x024
++#define U_GNPTXFSIZ     0x028
++#define U_GSNPSID       0x040
++#define U_DIEPTXF1      0x104
++#define U_DCFG          0x800
++#define U_DCTL          0x804
++#define U_DSTS          0x808
++#define U_DIEPMSK       0x810
++#define U_DOEPMSK       0x814
++#define U_DAINT         0x818
++#define U_DAINTMSK      0x81C
++#define U_DIEPEMPMSK    0x834
++#define U_IN(ep)        (0x900 + (ep) * 0x20)   /* +0 control, +8 events, +0x10 size, +0x18 room in the queue */
++#define U_OUT(ep)       (0xB00 + (ep) * 0x20)
++#define U_PCGCCTL       0xE00
++#define U_FIFO(ep)      (0x1000 + (ep) * 0x1000)
++
++#define EP_ENABLE       (1u << 31)
++#define EP_DISABLE      (1u << 30)
++#define EP_EVEN         (1u << 28)              /* the next packet is DATA0 */
++#define EP_SNAK         (1u << 27)
++#define EP_CNAK         (1u << 26)
++#define EP_STALL        (1u << 21)
++#define EP_BULK         (2u << 18)
++#define EP_ACTIVE       (1u << 15)
++
++#define USB_PIPES       2                       /* Apple's, with the 3GS's endpoints, and ours */
++#define USB_EP_OUT(p)   ((p) ? 3 : 4)
++#define USB_EP_IN(p)    ((p) ? 6 : 5)
++#define USB_RX_WORDS    0x200                   /* no more than the 0x32E, 0x20 and 0x100 it starts with */
++#define USB_EP0_WORDS   0x20
++#define USB_TX_WORDS    0x100
++#define USB_OUT_SIZE    4096
++
++static struct {
++    uint32_t up, high, address, config, resets, setups, stalls, errors, mps;
++    uint8_t setup[8];
++    int have_setup;
++    const uint8_t *in;                          /* what is left of an answer on endpoint 0 */
++    uint32_t in_left, in_zero, in_busy, in_data;/* in_data: the computer has yet to confirm the answer */
++    uint32_t out_left;                          /* what a control request still brings */
++    uint8_t answer[256];
++    char serial[41];
++} usb;
++
++static struct {
++    const uint8_t *tx;                          /* one transfer to the computer at a time */
++    uint32_t tx_left, tx_busy, tx_zero, rx_armed, took, gave;
++} usb_pipe[USB_PIPES];
++
++/*
++ * The 3GS has usbmux in its third configuration, and that is what Apple's driver
++ * sets where Apple's service is installed; elsewhere it sets the first. So all of
++ * them are alike here. A phone that has only one it takes for one being restored.
++ */
++#define USB_CONFIGS     3
++
++static const uint8_t usb_device[18] = {
++    18, 1, 0x00, 0x02, 0, 0, 0, 64, 0xAC, 0x05, 0x94, 0x12, 0x01, 0x00, 1, 2, 3, USB_CONFIGS
++};
++
++/* The interface in front stands where the 3GS has its camera; Apple's driver looks for usbmux at number 1. */
++static const uint8_t usb_config[9 + 9 + 23 + 23] = {
++    9, 2, sizeof(usb_config), 0, 3, USB_CONFIGS, 4, 0xC0, 250,
++    9, 4, 0, 0, 0, 0xFF, 0xFF, 0xFF, 5,
++    9, 4, 1, 0, 2, 0xFF, 0xFE, 2, 6,
++    7, 5, USB_EP_OUT(0), 2, 0x00, 0x02, 0,
++    7, 5, 0x80 | USB_EP_IN(0), 2, 0x00, 0x02, 0,
++    9, 4, 2, 0, 2, 0xFF, 0xFF, 0xFF, 7,
++    7, 5, USB_EP_OUT(1), 2, 0x00, 0x02, 0,
++    7, 5, 0x80 | USB_EP_IN(1), 2, 0x00, 0x02, 0,
++};
++
++/* What Windows asks by its own convention: interfaces 0 and 2 are for its WinUSB ... */
++#define MS_ASK          0x20
++static const uint8_t usb_ms_ids[16 + 24 * 2] = {
++    sizeof(usb_ms_ids), 0, 0, 0, 0, 1, 4, 0, 2, 0, 0, 0, 0, 0, 0, 0,
++    0, 1, 'W', 'I', 'N', 'U', 'S', 'B', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++    2, 1, 'W', 'I', 'N', 'U', 'S', 'B', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++};
++/* ... and the second is found under this name. */
++static const char usb_ms_name[] = "DeviceInterfaceGUIDs", usb_ms_guid[] = "{7f2b6c1e-3a54-4d0b-9c57-72620053474c}";
++
++static const uint8_t usb_qualifier[10] = { 10, 6, 0x00, 0x02, 0, 0, 0, 64, 1, 0 };
++
++static void u_set(uint32_t off, uint32_t bits) { u_wr(off, u_rd(off) | bits); }
++
++static void u_wait(uint32_t us)
++{
++    uint64_t end = u_us() + us;
++
++    while (u_us() < end)
++        continue;
++}
++
++static int u_until(uint32_t off, uint32_t bits, uint32_t value)
++{
++    uint64_t end = u_us() + 100000;
++
++    while ((u_rd(off) & bits) != value)
++        if (u_us() > end)
++            return -1;
++    return 0;
++}
++
++static void usb_flush(void)
++{
++    u_wr(U_GRSTCTL, 0x10 << 6 | 1u << 5);
++    (void) u_until(U_GRSTCTL, 1u << 5, 0);
++    u_wr(U_GRSTCTL, 1u << 4);
++    (void) u_until(U_GRSTCTL, 1u << 4, 0);
++    u_wait(2);
++}
++
++static void usb_listen0(void)
++{
++    u_wr(U_OUT(0) + 0x10, 3u << 29 | 1u << 19 | 64);
++    u_set(U_OUT(0), EP_ENABLE | EP_CNAK);
++}
++
++static void usb_forget(void)
++{
++    usb.config = usb.in_left = usb.in_zero = usb.in_busy = usb.in_data = usb.out_left = 0;
++    bzero(usb_pipe, sizeof(usb_pipe));
++    usb.have_setup = 0;
++}
++
++/* The controller itself; its supply, clocks and PHY are the includer's. Returns 0, or the step that failed. */
++static int usb_start(void)
++{
++    int i;
++
++    if ((u_rd(U_GSNPSID) & 0xFFFFF000) != 0x4F542000 && (u_rd(U_GSNPSID) >> 16) != 0x4F54)
++        return 1;
++    u_wr(U_GAHBCFG, 0);
++    if (u_until(U_GRSTCTL, 1u << 31, 1u << 31))
++        return 2;
++    u_wr(U_GRSTCTL, 1);
++    if (u_until(U_GRSTCTL, 1, 0) || u_until(U_GRSTCTL, 1u << 31, 1u << 31))
++        return 3;
++    u_wait(200);
++    u_wr(U_GUSBCFG, 0x1808 | 1u << 30);         /* 16 bits to the PHY, device whatever the ID pin says */
++    u_wait(30000);
++    u_wr(U_PCGCCTL, 0);
++    u_wr(U_GINTMSK, 0);
++    u_wr(U_DIEPMSK, 0);
++    u_wr(U_DOEPMSK, 0);
++    u_wr(U_DAINTMSK, 0);
++    u_set(U_DCTL, 2);                           /* not connected yet */
++    u_wr(U_DCFG, 0x08200000);                   /* high speed */
++    u_wr(U_GRXFSIZ, USB_RX_WORDS);
++    u_wr(U_GNPTXFSIZ, USB_EP0_WORDS << 16 | USB_RX_WORDS);
++    for (i = 0; i < USB_PIPES; i++)
++        u_wr(U_DIEPTXF1 + i * 4, USB_TX_WORDS << 16 | (USB_RX_WORDS + USB_EP0_WORDS + i * USB_TX_WORDS));
++    usb_flush();
++    for (i = 0; i < 16; i++) {
++        u_wr(U_IN(i) + 8, 0xFFFFFFFF);
++        u_wr(U_OUT(i) + 8, 0xFFFFFFFF);
++    }
++    u_wr(U_GINTSTS, 0xFFFFFFFF);
++    usb_forget();
++    usb.up = 0;
++    u_wait(20000);
++    u_wr(U_DCTL, u_rd(U_DCTL) & ~2u);
++    return 0;
++}
++
++static void usb_stop(void)
++{
++    u_set(U_DCTL, 2);
++    usb.up = usb.config = 0;
++}
++
++static void usb_put(uint32_t ep, const uint8_t *p, uint32_t n)
++{
++    for (; n >= 4; n -= 4, p += 4)
++        u_wr(U_FIFO(ep), (uint32_t) p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (uint32_t) p[3] << 24);
++    if (n)
++        u_wr(U_FIFO(ep), (uint32_t) p[0] | (n > 1 ? (uint32_t) p[1] << 8 : 0) | (n > 2 ? (uint32_t) p[2] << 16 : 0));
++}
++
++/* The next piece of an answer on endpoint 0, at most one packet. */
++static void usb_more0(void)
++{
++    uint32_t n = usb.in_left > 64 ? 64 : usb.in_left;
++
++    if (!usb.in_left && !usb.in_zero)
++        return;
++    if (!usb.in_left)
++        usb.in_zero = 0;
++    u_wr(U_IN(0) + 0x10, 1u << 19 | n);
++    u_set(U_IN(0), EP_ENABLE | EP_CNAK);
++    if (n)
++        usb_put(0, usb.in, n);
++    usb.in += n;
++    usb.in_left -= n;
++    usb.in_busy = 1;
++}
++
++static void usb_answer(const void *data, uint32_t n, uint32_t wanted)
++{
++    if (n > wanted)
++        n = wanted;
++    usb.in = data;
++    usb.in_left = n;
++    usb.in_zero = !n || (n < wanted && n % 64 == 0);
++    usb.in_data = n != 0;
++    usb_more0();
++}
++
++static void usb_refuse(void)
++{
++    usb.stalls++;
++    u_set(U_IN(0), EP_STALL);
++    u_set(U_OUT(0), EP_STALL);
++}
++
++static void usb_hear(int p)
++{
++    if (!usb.config || usb_pipe[p].rx_armed)
++        return;
++    u_wr(U_OUT(USB_EP_OUT(p)) + 0x10, USB_OUT_SIZE / usb.mps << 19 | USB_OUT_SIZE);
++    u_set(U_OUT(USB_EP_OUT(p)), EP_ENABLE | EP_CNAK);
++    usb_pipe[p].rx_armed = 1;
++}
++
++static void usb_configure(uint32_t value)
++{
++    int p;
++
++    bzero(usb_pipe, sizeof(usb_pipe));
++    usb.config = value;
++    usb.mps = usb.high ? 512 : 64;
++    if (!value)
++        return;
++    for (p = 0; p < USB_PIPES; p++) {
++        u_wr(U_IN(USB_EP_IN(p)), (uint32_t)(p + 1) << 22 | EP_EVEN | EP_SNAK | EP_BULK | EP_ACTIVE | usb.mps);
++        u_wr(U_OUT(USB_EP_OUT(p)), EP_EVEN | EP_SNAK | EP_BULK | EP_ACTIVE | usb.mps);
++        usb_hear(p);
++    }
++}
++
++static uint32_t usb_ms_names(void)
++{
++    uint8_t *a = usb.answer;
++    uint32_t n = 18, i;
++
++    bzero(a, sizeof(usb.answer));
++    a[5] = 1; a[6] = 5; a[8] = 1; a[14] = 7;
++    a[18] = 2 * sizeof(usb_ms_name);
++    for (i = 0, n = 20; i < sizeof(usb_ms_name); i++, n += 2)
++        a[n] = (uint8_t) usb_ms_name[i];
++    a[n] = 2 * (sizeof(usb_ms_guid) + 1);       /* a list, so there is one more end */
++    for (i = 0, n += 4; i < sizeof(usb_ms_guid); i++, n += 2)
++        a[n] = (uint8_t) usb_ms_guid[i];
++    n += 2;
++    a[0] = (uint8_t) n;
++    a[10] = (uint8_t)(n - 10);
++    return n;
++}
++
++static uint32_t usb_string(uint32_t which)
++{
++    static const uint8_t os[18] = { 18, 3, 'M', 0, 'S', 0, 'F', 0, 'T', 0, '1', 0, '0', 0, '0', 0, MS_ASK, 0 };
++    static const char *const text[] = { 0, "Apple Inc.", "iPhone", 0, "PTP + Apple Mobile Device", "PTP", "Apple USB Multiplexor", "Star Plus" };
++    const char *s;
++    uint32_t n = 2;
++
++    if (which == 0xEE) {
++        bcopy(os, usb.answer, sizeof(os));
++        return sizeof(os);
++    }
++    if (!which) {
++        usb.answer[n++] = 0x09;
++        usb.answer[n++] = 0x04;
++    } else {
++        if (which >= sizeof(text) / sizeof(text[0]))
++            return 0;
++        for (s = which == 3 ? usb.serial : text[which]; *s; s++) {
++            usb.answer[n++] = (uint8_t) *s;
++            usb.answer[n++] = 0;
++        }
++    }
++    usb.answer[0] = (uint8_t) n;
++    usb.answer[1] = 3;
++    return n;
++}
++
++/* One question of the computer on endpoint 0. */
++static void usb_asked(void)
++{
++    const uint8_t *s = usb.setup;
++    uint32_t type = s[0], request = s[1], value = s[2] | s[3] << 8, index = s[4] | s[5] << 8, length = s[6] | s[7] << 8, n = 0, i;
++
++    usb.setups++;
++    usb.in_left = usb.in_zero = usb.in_busy = usb.in_data = usb.out_left = 0;
++    if (usb.setups <= 60)
++        U_LOG("usb: asked %02x %02x value %04x index %04x length %u", type, request, value, index, length);
++    if (type & 0x60) {                          /* Apple's own and others: nothing to tell, but what is sent is taken */
++        if (type == 0xC0 && request == 0x45) {  /* Apple's driver: which configuration is it to be? */
++            usb.answer[0] = USB_CONFIGS;
++            usb_answer(usb.answer, 1, length);
++        } else if (type == 0xC0 && request == MS_ASK && index == 4)
++            usb_answer(usb_ms_ids, sizeof(usb_ms_ids), length);
++        else if (type == 0xC1 && request == MS_ASK && index == 5 && value == 2)
++            usb_answer(usb.answer, usb_ms_names(), length);
++        else if (type & 0x80)
++            usb_refuse();
++        else if (length)
++            usb.out_left = length;
++        else
++            usb_answer(usb.answer, 0, 0);
++        return;
++    }
++    switch (request) {
++    case 0:                                     /* status */
++        usb.answer[0] = (type & 0x1F) == 0;
++        if ((type & 0x1F) == 2 && (index & 0xF))
++            usb.answer[0] = (u_rd((index & 0x80) ? U_IN(index & 0xF) : U_OUT(index & 0xF)) & EP_STALL) != 0;
++        usb.answer[1] = 0;
++        usb_answer(usb.answer, 2, length);
++        return;
++    case 1:                                     /* an endpoint is to go on, from DATA0 */
++        if ((type & 0x1F) == 2 && (index & 0xF)) {
++            i = (index & 0x80) ? U_IN(index & 0xF) : U_OUT(index & 0xF);
++            u_wr(i, (u_rd(i) & ~(EP_STALL | EP_ENABLE | EP_DISABLE)) | EP_EVEN);
++        }
++        /* fall through */
++    case 3:
++        usb_answer(usb.answer, 0, 0);
++        return;
++    case 5:
++        usb.address = value & 0x7F;
++        u_wr(U_DCFG, (u_rd(U_DCFG) & ~(0x7Fu << 4)) | usb.address << 4);
++        usb_answer(usb.answer, 0, 0);
++        return;
++    case 6:
++        switch (value >> 8) {
++        case 1:
++            usb_answer(usb_device, sizeof(usb_device), length);
++            return;
++        case 2:
++        case 7:
++            if ((value & 0xFF) >= USB_CONFIGS)
++                break;
++            n = sizeof(usb_config);
++            for (i = 0; i < n; i++)
++                usb.answer[i] = usb_config[i];
++            usb.answer[5] = (uint8_t)((value & 0xFF) + 1);
++            usb.answer[1] = (uint8_t)(value >> 8);
++            if (((value >> 8) == 2) != (usb.high != 0))         /* sizes for the other speed */
++                for (i = 27; i < sizeof(usb_config); i += i == 34 ? 16 : 7)
++                    usb.answer[i + 4] = 64, usb.answer[i + 5] = 0;
++            usb_answer(usb.answer, n, length);
++            return;
++        case 3:
++            if ((n = usb_string(value & 0xFF))) {
++                usb_answer(usb.answer, n, length);
++                return;
++            }
++            break;
++        case 6:
++            usb_answer(usb_qualifier, sizeof(usb_qualifier), length);
++            return;
++        }
++        break;
++    case 8:
++        usb.answer[0] = (uint8_t) usb.config;
++        usb_answer(usb.answer, 1, length);
++        return;
++    case 9:
++        if (value > USB_CONFIGS)
++            break;
++        usb_configure(value);
++        usb_answer(usb.answer, 0, 0);
++        return;
++    case 10:
++        usb.answer[0] = 0;
++        usb_answer(usb.answer, 1, length);
++        return;
++    case 11:
++        usb_answer(usb.answer, 0, 0);
++        return;
++    }
++    usb_refuse();
++}
++
++/* Fills the queue of a bulk endpoint, whole packets only. */
++static void usb_fill(int p)
++{
++    while (usb_pipe[p].tx_left) {
++        uint32_t n = usb_pipe[p].tx_left > usb.mps ? usb.mps : usb_pipe[p].tx_left;
++
++        if ((u_rd(U_IN(USB_EP_IN(p)) + 0x18) & 0xFFFF) < (n + 3) / 4)
++            return;
++        usb_put(USB_EP_IN(p), usb_pipe[p].tx, n);
++        usb_pipe[p].tx += n;
++        usb_pipe[p].tx_left -= n;
++    }
++}
++
++/* Sends n bytes as one transfer; data has to stay as it is until tx_busy is 0. */
++static int usb_send(int p, const void *data, uint32_t n)
++{
++    uint32_t packets = usb.mps ? n / usb.mps + (n % usb.mps != 0) : 0;
++
++    if (!usb.config || usb_pipe[p].tx_busy || !n)
++        return -1;
++    usb_pipe[p].tx = data;
++    usb_pipe[p].tx_left = n;
++    usb_pipe[p].tx_zero = n % usb.mps == 0;     /* an empty packet ends what would look unfinished */
++    usb_pipe[p].tx_busy = 1;
++    usb_pipe[p].gave += n;
++    u_wr(U_IN(USB_EP_IN(p)) + 0x10, packets << 19 | n);
++    u_set(U_IN(USB_EP_IN(p)), EP_ENABLE | EP_CNAK);
++    usb_fill(p);
++    return 0;
++}
++
++static void usb_drain(uint8_t *to, uint32_t n)
++{
++    uint32_t w = 0, i;
++
++    for (i = 0; i < n; i++) {
++        if (i % 4 == 0)
++            w = u_rd(U_FIFO(0));
++        if (to)
++            to[i] = (uint8_t)(w >> (i % 4 * 8));
++    }
++}
++
++/* Looks at the controller once. Returns whether there was something. */
++static int usb_look(void)
++{
++    static uint8_t packet[1024];
++    uint32_t events = u_rd(U_GINTSTS), e, turn;
++    int did = 0, p;
++
++    if (events & 1u << 12) {                    /* the computer starts from the beginning */
++        u_wr(U_GINTSTS, 1u << 12);
++        usb.resets++;
++        usb.up = 0;
++        usb_forget();
++        u_set(U_OUT(0), EP_SNAK);
++        for (p = 0; p < USB_PIPES; p++) {
++            u_wr(U_OUT(USB_EP_OUT(p)), EP_SNAK);
++            u_wr(U_IN(USB_EP_IN(p)), EP_SNAK);
++        }
++        usb_flush();
++        u_wr(U_DCFG, u_rd(U_DCFG) & ~(0x7Fu << 4));
++        usb_listen0();
++        did = 1;
++    }
++    if (events & 1u << 13) {
++        u_wr(U_GINTSTS, 1u << 13);
++        usb.high = (u_rd(U_DSTS) >> 1 & 3) == 0;
++        usb.up = 1;
++        u_wr(U_IN(0), u_rd(U_IN(0)) & ~3u);     /* packets of 64 */
++        u_set(U_DCTL, 1u << 8);
++        did = 1;
++        U_LOG("usb: connected, %s speed, reset %u", usb.high ? "high" : "full", usb.resets);
++    }
++    for (turn = 0; turn < 32 && (u_rd(U_GINTSTS) & 1u << 4); turn++) {
++        uint32_t s = u_rd(U_GRXSTSP), ep = s & 0xF, n = s >> 4 & 0x7FF;
++
++        did = 1;
++        switch (s >> 17 & 0xF) {
++        case 6:                                 /* a question; the last one counts */
++            usb_drain(usb.setup, 8);
++            usb.have_setup = 1;
++            break;
++        case 2:
++            usb_drain(n <= sizeof(packet) ? packet : 0, n);
++            if (n > sizeof(packet))
++                usb.errors++;
++            else if (ep == USB_EP_OUT(0) || ep == USB_EP_OUT(1)) {
++                p = ep == USB_EP_OUT(1);
++                usb_pipe[p].took += n;
++                usb_took(p, packet, n);
++            } else if (!ep && usb.out_left && !usb.have_setup) {
++                usb.out_left -= n < usb.out_left ? n : usb.out_left;
++                if (!usb.out_left)
++                    usb_answer(usb.answer, 0, 0);
++            }
++            break;
++        }
++    }
++    if ((e = u_rd(U_OUT(0) + 8))) {
++        u_wr(U_OUT(0) + 8, e);
++        did = 1;
++        if ((e & 8) && usb.have_setup) {
++            usb.have_setup = 0;
++            usb_asked();
++        }
++        if ((e & 9) && !usb.in_data)            /* after an answer the endpoint opens once that has gone out */
++            usb_listen0();
++    }
++    if ((e = u_rd(U_IN(0) + 8) & 0x1F)) {
++        u_wr(U_IN(0) + 8, e);
++        if ((e & 1) && usb.in_busy) {
++            usb.in_busy = 0;
++            usb_more0();
++            if (!usb.in_busy && usb.in_data) {
++                usb.in_data = 0;
++                usb_listen0();
++            }
++            did = 1;
++        }
++    }
++    for (p = 0; usb.config && p < USB_PIPES; p++) {
++        if ((e = u_rd(U_OUT(USB_EP_OUT(p)) + 8))) {
++            u_wr(U_OUT(USB_EP_OUT(p)) + 8, e);
++            if (e & 1)
++                usb_pipe[p].rx_armed = 0;
++        }
++        usb_hear(p);
++        if (usb_pipe[p].tx_left)
++            usb_fill(p);
++        if ((e = u_rd(U_IN(USB_EP_IN(p)) + 8) & 0x1F)) {
++            u_wr(U_IN(USB_EP_IN(p)) + 8, e);
++            if ((e & 1) && usb_pipe[p].tx_busy && !usb_pipe[p].tx_left) {
++                if (usb_pipe[p].tx_zero) {
++                    usb_pipe[p].tx_zero = 0;
++                    u_wr(U_IN(USB_EP_IN(p)) + 0x10, 1u << 19);
++                    u_set(U_IN(USB_EP_IN(p)), EP_ENABLE | EP_CNAK);
++                } else
++                    usb_pipe[p].tx_busy = 0;
++                did = 1;
++            }
++        }
++    }
++    return did;
++}
+--- base4/bsd/dev/sc6820i_usbmux_core.h
++++ work/bsd/dev/sc6820i_usbmux_core.h
+@@ -0,0 +1,340 @@
++/*
++ * usbmux, the device's end: the computer opens TCP-like connections through one
++ * pair of bulk endpoints, and each goes on to a port of this phone (62078 is
++ * lockdownd). Comes after sc6820i_usb_core.h. There is one for each of its pipes;
++ * mux_now says which is meant, and one thread serves them in turn.
++ *
++ * The includer supplies the way to the port:
++ * where a slot is one of USB_PIPES * MUX_SLOTS:
++ *   m_open(slot, port)     0, or -1 when it cannot be tried
++ *   m_ready(slot)          1 connected, 0 not yet, -1 refused
++ *   m_write(slot, p, n)    how much was taken, -1 when the other side is gone
++ *   m_read(slot, p, n)     how much there was, 0 nothing yet, -1 when the other side is gone
++ *   m_close(slot)
++ *   m_room(slot)           a buffer of MUX_ROOM bytes that stays with the slot, or 0
++ */
++#define MUX_SLOTS       24
++#define MUX_ROOM        0x10000
++#define MUX_BIG         (0xC000 + 64)           /* the longest packet a computer sends, and some */
++#define MUX_DATA        (15 * 1024)             /* in one packet of ours */
++
++#define T_FIN           1
++#define T_SYN           2
++#define T_RST           4
++#define T_ACK           16
++
++enum { M_FREE, M_OPENING, M_ON };
++
++static struct {
++    int state, tell, reset, ending;             /* tell: an acknowledgement is due; ending: the computer has said its last */
++    uint16_t port, theirs;
++    uint32_t seq, ack, acked, window, offered;
++    uint8_t *room;                              /* a ring: what came and has not been taken yet */
++    uint32_t in, out;
++    uint32_t got, sent;
++} mux_slot_all[USB_PIPES][MUX_SLOTS];
++
++static struct {
++    uint32_t version, have, skip, tx_seq, rx_seq, lost, opened, refused, turn;
++    uint32_t hello, orphan;                     /* answers that wait for the endpoint */
++    uint8_t orphan_packet[20];
++    uint8_t rx[MUX_BIG];
++    uint8_t tx[MUX_DATA + 64];
++} mux_all[USB_PIPES];
++
++static int mux_now;
++#define mux             mux_all[mux_now]
++#define mux_slot        mux_slot_all[mux_now]
++#define M_SLOT(i)       (mux_now * MUX_SLOTS + (i))
++
++static uint32_t g32(const uint8_t *p) { return (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | p[3]; }
++static uint32_t g16(const uint8_t *p) { return (uint32_t) p[0] << 8 | p[1]; }
++static void p32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t) v; }
++static void p16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t) v; }
++
++static void mux_drop(int i)
++{
++    if (mux_slot[i].state != M_FREE)
++        m_close(M_SLOT(i));
++    mux_slot[i].state = M_FREE;
++    mux_slot[i].reset = mux_slot[i].tell = 0;
++}
++
++/* The cable is out, or the computer begins again. */
++static void mux_forget(void)
++{
++    int i;
++
++    for (i = 0; i < MUX_SLOTS; i++)
++        mux_drop(i);
++    mux.version = mux.have = mux.skip = mux.tx_seq = mux.rx_seq = mux.hello = mux.orphan = 0;
++}
++
++static uint32_t mux_head(uint32_t protocol, uint32_t n)
++{
++    uint32_t head = mux.version >= 2 ? 16 : 8;
++
++    p32(mux.tx, protocol);
++    p32(mux.tx + 4, head + n);
++    if (head == 16) {
++        p32(mux.tx + 8, 0xFEEDFACE);
++        p16(mux.tx + 12, mux.tx_seq++);
++        p16(mux.tx + 14, mux.rx_seq);
++    }
++    return head;
++}
++
++static uint32_t mux_free(int i) { return MUX_ROOM - (mux_slot[i].in - mux_slot[i].out); }
++
++/* A TCP header for slot i; the data behind it is in place already. */
++static void mux_tcp(int i, uint32_t flags, uint32_t n)
++{
++    uint32_t head = mux_head(6, 20 + n);
++    uint8_t *t = mux.tx + head;
++
++    p16(t, mux_slot[i].port);
++    p16(t + 2, mux_slot[i].theirs);
++    p32(t + 4, mux_slot[i].seq);
++    p32(t + 8, mux_slot[i].ack);
++    t[12] = 5 << 4;
++    t[13] = (uint8_t) flags;
++    mux_slot[i].offered = mux_free(i);
++    p16(t + 14, mux_slot[i].offered >> 8);
++    p32(t + 16, 0);
++    mux_slot[i].seq += n + (flags & T_SYN ? 1 : 0);
++    mux_slot[i].tell = 0;
++    (void) usb_send(mux_now, mux.tx, head + 20 + n);
++}
++
++/* One segment of the computer. */
++static void mux_segment(const uint8_t *t, uint32_t n)
++{
++    uint32_t theirs, port, seq, flags, head, i, k;
++    int slot = -1, empty = -1;
++
++    if (n < 20 || (head = (t[12] >> 4) * 4u) < 20 || head > n) {
++        mux.lost++;
++        return;
++    }
++    theirs = g16(t);
++    port = g16(t + 2);
++    seq = g32(t + 4);
++    flags = t[13];
++    for (i = 0; i < MUX_SLOTS; i++)
++        if (mux_slot[i].state == M_FREE) {
++            if (empty < 0)
++                empty = (int) i;
++        } else if (mux_slot[i].theirs == theirs && mux_slot[i].port == port)
++            slot = (int) i;
++    if (flags & T_RST) {
++        if (slot >= 0 && mux_slot[slot].state == M_ON && mux_slot[slot].in != mux_slot[slot].out)
++            mux_slot[slot].ending = 1;          /* what came before this still goes to the port */
++        else if (slot >= 0)
++            mux_drop(slot);
++        return;
++    }
++    if (flags & T_SYN) {
++        if (slot >= 0)
++            mux_drop(slot), empty = slot;
++        slot = empty;
++        if (slot >= 0) {
++            uint8_t *room = m_room(M_SLOT(slot));
++
++            bzero(&mux_slot[slot], sizeof(mux_slot[slot]));
++            mux_slot[slot].room = room;
++            mux_slot[slot].port = (uint16_t) port;
++            mux_slot[slot].theirs = (uint16_t) theirs;
++            mux_slot[slot].ack = seq + 1;
++            mux_slot[slot].window = g16(t + 14) << 8;
++            if (room && !m_open(M_SLOT(slot), (uint16_t) port)) {
++                mux_slot[slot].state = M_OPENING;
++                mux.opened++;
++                if (mux.opened <= 40)
++                    U_LOG("usb: the computer opens port %u", port);
++                return;
++            }
++        }
++    }
++    if (slot < 0 || mux_slot[slot].state == M_FREE) {   /* nobody there: say so */
++        uint8_t *o = mux.orphan_packet;
++
++        mux.refused++;
++        p16(o, port);
++        p16(o + 2, theirs);
++        p32(o + 4, (flags & T_ACK) ? g32(t + 8) : 0);
++        p32(o + 8, seq + (n - head) + (flags & T_SYN ? 1 : 0));
++        o[12] = 5 << 4;
++        o[13] = T_RST | T_ACK;
++        p32(o + 14, 0);
++        p16(o + 18, 0);
++        mux.orphan = 1;
++        return;
++    }
++    if (flags & T_ACK)
++        mux_slot[slot].acked = g32(t + 8);
++    mux_slot[slot].window = g16(t + 14) << 8;
++    n -= head;
++    t += head;
++    if (!n)
++        return;
++    if (seq != mux_slot[slot].ack || n > mux_free(slot)) {
++        mux.lost++;
++        U_LOG("usb: port %u: %u bytes at %u, expected %u, room %u", port, n, seq, mux_slot[slot].ack, mux_free(slot));
++        mux_slot[slot].reset = 1;
++        return;
++    }
++    for (k = 0; k < n; k++)
++        mux_slot[slot].room[mux_slot[slot].in++ % MUX_ROOM] = t[k];
++    mux_slot[slot].ack += n;
++    mux_slot[slot].got += n;
++    mux_slot[slot].tell = 1;
++}
++
++static void mux_packet(const uint8_t *p, uint32_t n)
++{
++    uint32_t protocol = g32(p), head = mux.version >= 2 ? 16 : 8;
++
++    if (!protocol) {                            /* the greeting has the short header always */
++        if (n < 20)
++            return;
++        mux_forget();
++        mux.hello = g32(p + 8) >= 2 ? 2 : 1;
++        U_LOG("usb: a computer speaks usbmux %u.%u", g32(p + 8), g32(p + 12));
++        return;
++    }
++    if (n < head) {
++        mux.lost++;
++        return;
++    }
++    if (head == 16)
++        mux.rx_seq = g16(p + 12);
++    if (protocol == 2)
++        mux.tx_seq = 0;
++    else if (protocol == 6)
++        mux_segment(p + head, n - head);
++}
++
++/* What the bulk endpoint brought: packets one after another, cut anywhere. */
++static void usb_took(int pipe, const uint8_t *p, uint32_t n)
++{
++    mux_now = pipe;
++    while (n) {
++        uint32_t want = mux.have < 8 ? 8 : g32(mux.rx + 4), k;
++
++        if (want < 8 || want > MUX_BIG) {       /* out of step: begin again with the next transfer */
++            mux.lost++;
++            U_LOG("usb: a packet of %u bytes, dropped", want);
++            mux.have = 0;
++            return;
++        }
++        k = want - mux.have < n ? want - mux.have : n;
++        bcopy(p, mux.rx + mux.have, k);
++        mux.have += k;
++        p += k;
++        n -= k;
++        if (mux.have >= 8 && mux.have == g32(mux.rx + 4)) {
++            uint32_t whole = mux.have;
++
++            mux.have = 0;
++            mux_packet(mux.rx, whole);
++        }
++    }
++}
++
++/* Moves things along once. Returns whether something moved. */
++static int mux_work(int pipe)
++{
++    int did = 0, k, i, r;
++
++    mux_now = pipe;
++    if (!usb.up || !usb.config) {
++        if (mux.version || mux.have)
++            mux_forget();
++        return 0;
++    }
++    for (i = 0; i < MUX_SLOTS; i++) {           /* to the phone's programs */
++        uint32_t n = mux_slot[i].in - mux_slot[i].out, at = mux_slot[i].out % MUX_ROOM;
++
++        if (mux_slot[i].state != M_ON || mux_slot[i].reset || !n)
++            continue;
++        if (n > MUX_ROOM - at)
++            n = MUX_ROOM - at;
++        r = m_write(M_SLOT(i), mux_slot[i].room + at, n);
++        if (r < 0) {
++            if (mux_slot[i].ending)
++                mux_drop(i);
++            else
++                mux_slot[i].reset = 1;
++        } else if (r) {
++            mux_slot[i].out += (uint32_t) r;
++            did = 1;
++            if (mux_free(i) - mux_slot[i].offered >= MUX_ROOM / 4)
++                mux_slot[i].tell = 1;
++            if (mux_slot[i].ending && mux_slot[i].in == mux_slot[i].out)
++                mux_drop(i);
++        }
++    }
++    if (usb_pipe[pipe].tx_busy)
++        return did;
++    if (mux.hello) {
++        mux.version = 0;
++        k = (int) mux_head(0, 12);
++        p32(mux.tx + k, mux.hello);
++        p32(mux.tx + k + 4, 0);
++        p32(mux.tx + k + 8, 0);
++        mux.version = mux.hello;
++        mux.hello = 0;
++        (void) usb_send(mux_now, mux.tx, (uint32_t) k + 12);
++        return 1;
++    }
++    if (mux.orphan) {
++        k = (int) mux_head(6, 20);
++        bcopy(mux.orphan_packet, mux.tx + k, 20);
++        mux.orphan = 0;
++        (void) usb_send(mux_now, mux.tx, (uint32_t) k + 20);
++        return 1;
++    }
++    for (k = 0; k < MUX_SLOTS; k++) {           /* to the computer, one packet, the slots in turn */
++        uint32_t head = mux.version >= 2 ? 16 : 8, under, n;
++
++        i = (int)(mux.turn++ % MUX_SLOTS);
++        if (mux_slot[i].state == M_FREE || mux_slot[i].ending)
++            continue;
++        if (mux_slot[i].state == M_OPENING) {
++            if (!(r = m_ready(M_SLOT(i))))
++                continue;
++            if (r > 0) {
++                mux_slot[i].state = M_ON;
++                mux_tcp(i, T_SYN | T_ACK, 0);
++                mux_slot[i].acked = mux_slot[i].seq;
++                return 1;
++            }
++            mux_slot[i].reset = 1;
++        }
++        if (mux_slot[i].reset) {
++            mux_tcp(i, T_RST | T_ACK, 0);
++            mux_drop(i);
++            return 1;
++        }
++        under = mux_slot[i].seq - mux_slot[i].acked;
++        n = mux_slot[i].window > under ? mux_slot[i].window - under : 0;
++        if (n > MUX_DATA)
++            n = MUX_DATA;
++        r = n ? m_read(M_SLOT(i), mux.tx + head + 20, n) : 0;
++        if (r > 0) {
++            mux_slot[i].sent += (uint32_t) r;
++            mux_tcp(i, T_ACK, (uint32_t) r);
++            return 1;
++        }
++        if (r < 0) {
++            mux_slot[i].reset = 1;
++            mux.turn--;                         /* this one again, at the next look */
++            return 1;
++        }
++        if (mux_slot[i].tell) {
++            mux_tcp(i, T_ACK, 0);
++            return 1;
++        }
++    }
++    return did;
++}
 --- base4/bsd/dev/sc6820i_wifi.c
 +++ work/bsd/dev/sc6820i_wifi.c
 @@ -0,0 +1,678 @@
@@ -9569,7 +10778,7 @@
 +#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iNetworkStack.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iNetworkStack.cpp
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,175 @@
 +/*
 + * The object that iOS asks for the names of network interfaces (en0 ...).
 + *
@@ -9584,7 +10793,11 @@
 +#include <IOKit/IOService.h>
 +#include <IOKit/IOUserClient.h>
 +
-+extern "C" void SC6820i_log(const char *fmt, ...);
++extern "C" {
++#include <libkern/crypto/sha1.h>
++void SC6820i_log(const char *fmt, ...);
++void SC6820i_usb_name(const char *name);
++}
 +
 +class IONetworkStack : public IOService {
 +    OSDeclareDefaultStructors(IONetworkStack);
@@ -9665,13 +10878,56 @@
 +    return kIOReturnSuccess;
 +}
 +
++/* The nodes where iOS looks for the addresses of the two radios. */
++static void address_publish(const char *name, const uint8_t *mac)
++{
++    IOService *all = IOService::getResourceService(), *s = new IOService;
++
++    if (s && s->init() && s->attach(all) && s->start(all)) {
++        s->setName(name);
++        s->setProperty("local-mac-address", (void *) mac, 6);
++        s->registerService();
++    }
++}
++
++#define SC6820I_SERIAL  "S7262STRPLS"           /* also in SC6820iPE.cpp */
++
++/* The phone's UniqueDeviceID, as iOS works it out for itself: the computer has to see the same on the cable. */
++static void name_publish(const uint8_t *w, const uint8_t *b)
++{
++    static const char hex[] = "0123456789abcdef";
++    char text[64], name[41];
++    uint8_t sum[20];
++    SHA1_CTX c;
++    int i;
++
++    snprintf(text, sizeof(text), "%s%02x:%02x:%02x:%02x:%02x:%02x%02x:%02x:%02x:%02x:%02x:%02x", SC6820I_SERIAL,
++             w[0], w[1], w[2], w[3], w[4], w[5], b[0], b[1], b[2], b[3], b[4], b[5]);
++    SHA1Init(&c);
++    SHA1Update(&c, text, strlen(text));
++    SHA1Final(sum, &c);
++    for (i = 0; i < 20; i++) {
++        name[i * 2] = hex[sum[i] >> 4];
++        name[i * 2 + 1] = hex[sum[i] & 15];
++    }
++    name[40] = 0;
++    SC6820i_usb_name(name);
++}
++
 +extern "C" void SC6820i_wlan_publish(const uint8_t *mac)
 +{
++    uint8_t blue[6];
++
 +    IO80211Controller *c = new IO80211Controller;
 +    IO80211Interface *i = new IO80211Interface;
 +    IOService *all = IOService::getResourceService();
 +    OSData *address = OSData::withBytes(mac, 6);
 +
++    bcopy(mac, blue, 6);                        /* the next address is Bluetooth's, as usual */
++    blue[5]++;
++    address_publish("wlan", mac);
++    address_publish("bluetooth", blue);
++    name_publish(mac, blue);
 +    if (!c || !i || !address || !c->init() || !i->init() || !c->attach(all) || !c->start(all) || !i->attach(c) || !i->start(c)) {
 +        SC6820i_log("wlan: iOS cannot be told");
 +        return;
@@ -9787,7 +11043,7 @@
      registerService();
      IOLog("SC6820iPE: platform started\n");
      return true;
-@@ -56,17 +113,47 @@
+@@ -56,17 +113,65 @@
      return "('chosen', 'memory', 'options', 'aliases', 'cpus')";
  }
  
@@ -9797,21 +11053,39 @@
 -    if (!super::getMachineName(name, maxLength))
 -        strlcpy(name, "GT-S7262", maxLength);
 +    strlcpy(name, "iPhone2,1", maxLength);
-+    return true;
-+}
-+
-+bool SC6820iPE::getModelName(char *name, int maxLength)
-+{
-+    strlcpy(name, "N88AP", maxLength);
      return true;
  }
  
 -/* The RTC sits behind the ADI bus and is not driven yet: time starts at 1970. */
++bool SC6820iPE::getModelName(char *name, int maxLength)
++{
++    strlcpy(name, "N88AP", maxLength);
++    return true;
++}
++
++#define SC6820I_SERIAL  "S7262STRPLS"          /* also in SC6820iNetworkStack.cpp */
++
 +static void present_as_iphone(IOService *root)
 +{
 +    static const char names[] = "N88AP\0iPhone2,1\0AppleARM";
 +    OSData *model = OSData::withBytes("iPhone2,1", 10), *compatible = OSData::withBytes(names, sizeof(names));
 +
++    /*
++     * No number of Apple's: this one only has to be there. iOS makes the number by which computers know the
++     * phone out of it and of its two radio addresses (version 0), see SC6820i_wlan_publish().
++     */
++    OSString *serial = OSString::withCString(SC6820I_SERIAL);
++    IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
++    uint32_t version = 0;
++
++    if (serial) {
++        root->setProperty(kIOPlatformSerialNumberKey, serial);
++        serial->release();
++    }
++    if (product) {
++        product->setProperty("udid-version", &version, sizeof(version));
++        product->release();
++    }
 +    if (model && compatible) {
 +        root->setProperty("model", model);
 +        root->setProperty("compatible", compatible);
@@ -9966,7 +11240,7 @@
  "     'IOClass'         = AppleARMPE;"
 --- base4/iokit/bsddev/IOKitBSDInit.cpp
 +++ work/iokit/bsddev/IOKitBSDInit.cpp
-@@ -48,6 +48,12 @@
+@@ -48,6 +48,13 @@
  
  extern dev_t mdevadd(int devid, uint64_t base, unsigned int size, int phys);
  extern dev_t mdevlookup(int devid);
@@ -9974,18 +11248,20 @@
 +extern void SC6820i_disk_init(void);
 +extern void SC6820i_fb_init(void);
 +extern void SC6820i_touch_init(void);
++extern void SC6820i_usb_init(void);
 +extern int SC6820i_disk_lookup(const char *name, dev_t *dev);
 +#endif
  extern void mdevremoveall(void);
  extern void di_root_ramfile(IORegistryEntry * entry);
  
-@@ -398,6 +404,22 @@
+@@ -398,6 +405,23 @@
  		}
  	}
  	
 +#ifdef BOARD_CONFIG_SC6820I
 +	SC6820i_fb_init();
 +	SC6820i_touch_init();
++	SC6820i_usb_init();
 +	SC6820i_disk_init();
 +	if (SC6820i_disk_lookup(rdBootVar, root)) {
 +		strlcpy(rootName, rdBootVar, rootNameSize);
@@ -12147,7 +13423,29 @@
  }
  
  void SC6820i_interrupt_init(void)
-@@ -236,6 +310,8 @@
+@@ -145,6 +219,21 @@
+     kprintf(KPRINTF_PREFIX "GIC ready, type 0x%08x\n", REG(dist + GICD_TYPER));
+ }
+ 
++extern void SC6820i_usb_interrupt(void);
++
++void SC6820i_interrupt_enable(uint32_t id)
++{
++    vm_offset_t dist = gGicBase + gGicDistOff, at;
++    boolean_t on = ml_set_interrupts_enabled(FALSE);
++
++    at = dist + GICD_IPRIORITYR + (id & ~3);
++    REG(at) = (REG(at) & ~(0xFFu << (id % 4 * 8))) | 0xA0u << (id % 4 * 8);
++    at = dist + GICD_ITARGETSR + (id & ~3);
++    REG(at) = (REG(at) & ~(0xFFu << (id % 4 * 8))) | 0x01u << (id % 4 * 8);
++    REG(dist + GICD_ISENABLER + (id / 32) * 4) = 1u << (id % 32);
++    ml_set_interrupts_enabled(on);
++}
++
+ void SC6820i_timer_enabled(int enable)
+ {
+     if (gQemu) {
+@@ -236,8 +325,12 @@
          else
              REG(TIMER_INT(1)) |= TIMER_INT_CLEAR;
          clock_had_irq = TRUE;
@@ -12155,8 +13453,12 @@
 +        SC6820i_sample((arm_saved_state_t *) context);
          (void) SC6820i_get_timebase();
          rtclock_intr((arm_saved_state_t *) context);
++    } else if (id == SC6820I_USB_IRQ && !gQemu) {
++        SC6820i_usb_interrupt();
      } else {
-@@ -248,25 +324,385 @@
+         REG(gGicBase + gGicDistOff + GICD_ICENABLER + (id / 32) * 4) = 1 << (id % 32);
+         kprintf(KPRINTF_PREFIX "unexpected interrupt %u disabled\n", id);
+@@ -248,25 +341,385 @@
  static void adi_write(uint32_t off, uint32_t value)
  {
      int spin = 0x100000;
@@ -12542,7 +13844,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +715,9 @@
+@@ -279,6 +732,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -12552,7 +13854,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +733,143 @@
+@@ -294,6 +750,143 @@
      return 0;
  }
  
@@ -12698,7 +14000,7 @@
      PE_state.video.v_baseAddr = SC6820I_FB_PHYS;
 --- base4/pexpert/arm/pe_sc6820i.h
 +++ work/pexpert/arm/pe_sc6820i.h
-@@ -53,6 +53,31 @@
+@@ -53,6 +53,32 @@
  #define WDG_CTRL                0x48
  #define WDG_LOCK                0x60
  #define ANA_CLOCK_ENABLE        0x600
@@ -12724,6 +14026,7 @@
 +#define DSI_CMD_STATUS          0x3C
 +#define DSI_CMD_FULL            (1 << 1)
 +#define SC6820I_GREG_PHYS       0x4B000000
++#define SC6820I_USB_IRQ         67
 +#define SC6820I_PIN_PHYS        0x4C000000
 +#define GREG_CLK_EN             0x74
 +#define PIN_PWMA                0x138
