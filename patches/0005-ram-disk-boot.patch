@@ -3444,7 +3444,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
-@@ -0,0 +1,662 @@
+@@ -0,0 +1,683 @@
 +/*
 + * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
 + * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
@@ -3867,13 +3867,14 @@
 + *   w REG VALUE   writes one (see zt_allowed)  s        starts the chip anew
 + *   m MODE N      signal of every place: N lines, one for each look
 + *   p MODE        only the fingers, in that mode (3 is what the start sets)
++ *   h KIND        what is read of the map while a finger is down (zt.whole); 10 more: mode 3 only for so long
 + *   d             the whole of the last map
 + */
 +static char touch_ask[32];
 +static int touch_go;
 +SYSCTL_STRING(_kern, OID_AUTO, touch_ask, CTLFLAG_RW, touch_ask, sizeof(touch_ask), "");
 +SYSCTL_INT(_kern, OID_AUTO, touch_go, CTLFLAG_RW, &touch_go, 0, "");
-+static uint32_t map_lines;
++static uint32_t map_lines, held_kind = 1, held_lazy;
 +
 +static uint32_t number(const char **p)
 +{
@@ -3912,6 +3913,12 @@
 +    case 'p':
 +        map_lines = 0;
 +        e = zt_set_mode((uint16_t) a, 0);
++        break;
++    case 'h':
++        held_kind = a & 3;
++        held_lazy = a >> 4 & 1;
++        map_lines = 0;
++        e = zt_set_mode(held_lazy ? 0 : 3, 0);
 +        break;
 +    case 'm':
 +        e = zt_set_mode((uint16_t) a, 1);
@@ -3954,7 +3961,7 @@
 +static void touch_thread(__unused void *arg, __unused wait_result_t w)
 +{
 +    struct zt_state was, is, ios;
-+    uint32_t now, looked = 0, busy = 0, buttons = 0;
++    uint32_t now, looked = 0, busy = 0, buttons = 0, began = 0;
 +    int step = 0, tries, errors = 0, r, tick;
 +
 +    bzero(&was, sizeof(was));
@@ -3992,6 +3999,20 @@
 +            continue;
 +        if (tick)
 +            looked = now;
++        if (!touch_sim && !map_lines) {
++            int down = is.finger[0].down || is.finger[1].down;
++
++            if (down && !began)
++                began = now ? now : 1;
++            else if (!down)
++                began = 0;
++            if (held_lazy && down && !zt.mode)
++                (void) zt_set_mode(3, 0);
++            else if (held_lazy && !busy && zt.mode)
++                (void) zt_set_mode(0, 0);
++            /* A tap and a flick are over by then, and a finger that rests is not yet forgotten. */
++            zt.whole = zt.mode && down && now - began >= 60 ? (uint16_t) held_kind : 0;
++        }
 +        r = touch_sim ? sim_poll(&is) : zt_poll(&is, WIDTH, HEIGHT);
 +        if (r < 0 && ++errors >= 50) {
 +            errors = 0;
@@ -3999,7 +4020,7 @@
 +            printf("touch0: no sense from the chip (%d), restarting it: %d\n", r, touch_start());
 +            r = 1;
 +        }
-+        if (zt.whole)
++        if (zt.whole == 1 && map_lines)
 +            map_line(&is, now);
 +        if (r > 0) {
 +            errors = 0;
@@ -4109,7 +4130,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch_core.h
 +++ work/bsd/dev/sc6820i_touch_core.h
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,379 @@
 +/*
 + * Zinitix BT4xx touch controller on the Spreadtrum I2C block: polled, no interrupt.
 + *
@@ -4169,7 +4190,8 @@
 +    uint16_t chip, hw_id, firmware, use_sum;
 +    uint32_t errors;
 +    uint16_t status, sub[ZT_FINGERS];   /* of the last report, for the log */
-+    uint16_t mode, whole, columns, rows; /* whole: the map is read too, 11 ms each */
++    uint16_t mode, columns, rows;
++    uint16_t whole;                     /* what is read of the map: 0 nothing, 1 all (11 ms), 2 only the fingers behind it, 3 its first place */
 +    uint32_t maps;                      /* how many have been read */
 +} zt;
 +
@@ -4379,9 +4401,20 @@
 +    uint32_t size = (uint32_t) zt.columns * zt.rows * 2, i;
 +    int e;
 +
++    if (zt.whole == 2) {
++        b[0] = (uint8_t)(ZT_MAP + size / 2);
++        b[1] = (uint8_t)((ZT_MAP + size / 2) >> 8);
++        size = 0;
++    }
 +    if ((e = i2c_send(b, 2)))
 +        return e;
 +    touch_delay(200);
++    if (zt.whole == 3) {
++        if ((e = i2c_receive(zt_map, 2)))
++            return e;
++        touch_delay(10);
++        return zt_read(ZT_STATUS, points, n);
++    }
 +    if ((e = i2c_receive(zt_map, size + n)))
 +        return e;
 +    touch_delay(10);
@@ -4392,9 +4425,10 @@
 +}
 +
 +/*
-+ * In mode 0 the chip takes a finger that rests for part of the empty panel: after 200 ms or so it
-+ * calls it lifted, and the place is numb afterwards (-400 in the map). In mode 3 a finger was held
-+ * for 13 s. The mode is forgotten at the next start.
++ * Left to itself the chip takes a finger that rests for part of the empty panel: after 200 ms or so
++ * it calls it lifted, and the place is numb afterwards (-400 in the map). Of hundreds of touches none
++ * lasted more than 410 ms. Not so in mode 3 while the map is read: then one was held for 13 s.
++ * The mode is forgotten at the next start.
 + */
 +static int zt_set_mode(uint16_t mode, uint16_t whole)
 +{
@@ -4409,7 +4443,7 @@
 +    if (mode && whole)
 +        (void) zt_write(0x007F, 100);
 +    zt.mode = mode;
-+    zt.whole = mode && whole;
++    zt.whole = mode ? whole : 0;
 +    return zt_command(ZT_CLEAR_INT);
 +}
 +

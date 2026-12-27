@@ -61,7 +61,9 @@ int main(void) {
     mem[0x60] = 19; mem[0x61] = 10; CHECK(!zt_set_mode(3, 0) && mem[0x10] == 3 && zt_write(0x10, 7) == -3);
     report(0x0803, 111, 222, 3, 0, 0, 0, 0); CHECK(zt_poll(&s, 480, 800) == 1 && !line && s.finger[0].x == 111 && !zt.maps);
     CHECK(!zt_set_mode(3, 1)); for (int i = 0; i < 8; i++) mem[0x200 + 190 + i] = mem[0x80 + i]; mem[0x200 + 192] = 333; line = 1;
-    CHECK(zt_poll(&s, 480, 800) == 1 && !line && s.finger[0].x == 333 && zt.maps == 1); CHECK(!zt_set_mode(0, 0) && !zt.whole);
+    CHECK(zt_poll(&s, 480, 800) == 1 && !line && s.finger[0].x == 333 && zt.maps == 1);
+    zt.whole = 2; line = 1; mem[0x200 + 192] = 334; CHECK(zt_poll(&s, 480, 800) == 1 && !line && s.finger[0].x == 334);
+    zt.whole = 3; line = 1; mem[0x82] = 112; CHECK(zt_poll(&s, 480, 800) == 1 && !line && s.finger[0].x == 112); CHECK(!zt_set_mode(0, 0) && !zt.whole);
     report(0xFFFF, 0, 0, 0, 0, 0, 0, 0); CHECK(zt_poll(&s, 480, 800) == -5);
     line = 1; absent = 1; CHECK(zt_poll(&s, 480, 800) == -2); absent = 0; report(0x0803, 1, 2, 3, 0, 0, 0, 0); CHECK(zt_poll(&s, 480, 800) == 1 && s.finger[0].x == 1);
     int n = starts; uint16_t no[] = {0x0005, 0x0007, 0x0008, 0x000F, 0x01D0, 0x01D1, 0x01D2, 0xC003, 0x0018};
