@@ -9800,7 +9800,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,1203 @@
+@@ -0,0 +1,1205 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -9969,7 +9969,9 @@
 +    void jacked(void);
 +    uint32_t jack, steady;
 +    vm_offset_t gpio;
++ public:
 +    void describe(void);
++ private:
 +    static void thread(void *me, wait_result_t);
 +    void power(bool on);
 +    void mover(bool on);
