@@ -3447,7 +3447,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
-@@ -0,0 +1,722 @@
+@@ -0,0 +1,785 @@
 +/*
 + * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
 + * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
@@ -3510,7 +3510,70 @@
 +static inline void i2c_wr(uint32_t off, uint32_t value) { REG(i2c_base + off) = value; __asm__ volatile("dsb"); }
 +static inline uint64_t touch_us(void) { return SC6820i_get_timebase(); }
 +static inline int touch_irq_low(void) { return !(REG(gpio_base + GPIO_GROUP) & GPIO_BIT); }
++#define ZT_INTERRUPTS
 +#include "sc6820i_touch_core.h"
++
++/*
++ * The map is 396 bytes, 11 ms on the bus and 50 times a second. Waiting for each byte in a loop took 54 % of
++ * the processor while an icon was dragged; so the bus calls for every byte, and the rest of the time is free.
++ */
++#define I2C0_IRQ        49
++extern void SC6820i_interrupt_enable(uint32_t id), SC6820i_interrupt_disable(uint32_t id);
++void SC6820i_touch_interrupt(void);
++static struct { uint8_t *to; uint32_t n, i, idle, failures, off; volatile uint32_t active, done; } rx;
++
++void SC6820i_touch_interrupt(void)
++{
++    uint32_t spin = 2000;
++
++    if (!rx.active) {
++        SC6820i_interrupt_disable(I2C0_IRQ);
++        return;
++    }
++    if (!(i2c_rd(I2C_CTL) & I2C_CTL_INT)) {
++        if (++rx.idle > 100) {
++            rx.active = 0;
++            SC6820i_interrupt_disable(I2C0_IRQ);
++        }
++        return;
++    }
++    while ((i2c_rd(I2C_CMD) & I2C_CMD_BUSY) && --spin)
++        continue;
++    i2c_done();
++    rx.to[rx.i++] = (uint8_t)(i2c_rd(I2C_CMD) >> 8);
++    if (rx.i < rx.n) {
++        i2c_wr(I2C_CMD, I2C_CMD_READ | (rx.i == rx.n - 1 ? I2C_CMD_STOP | I2C_CMD_TX_NACK : 0));
++        return;
++    }
++    rx.active = 0;
++    rx.done = 1;
++    SC6820i_interrupt_disable(I2C0_IRQ);
++    thread_wakeup((event_t) &rx);
++}
++
++static int i2c_by_interrupt(uint8_t *data, uint32_t n)
++{
++    if (rx.off)
++        return 1;
++    rx.to = data;
++    rx.n = n;
++    rx.i = rx.idle = rx.done = 0;
++    rx.active = 1;
++    assert_wait_timeout((event_t) &rx, THREAD_UNINT, 60, 1000 * NSEC_PER_USEC);
++    i2c_wr(I2C_CMD, I2C_CMD_READ);
++    SC6820i_interrupt_enable(I2C0_IRQ);
++    thread_block(THREAD_CONTINUE_NULL);
++    SC6820i_interrupt_disable(I2C0_IRQ);
++    rx.active = 0;
++    if (rx.done) {
++        rx.failures = 0;
++        return 0;
++    }
++    printf("touch0: only %u of %u bytes by interrupt\n", rx.i, n);
++    if (++rx.failures >= 3)
++        rx.off = 1;                     /* the old way still works */
++    return -1;
++}
 +
 +static struct sc_touch_event queue[QUEUE];
 +static uint32_t q_in, q_out;            /* counters; the difference is the number of waiting events */
@@ -4172,7 +4235,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch_core.h
 +++ work/bsd/dev/sc6820i_touch_core.h
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,400 @@
 +/*
 + * Zinitix BT4xx touch controller on the Spreadtrum I2C block: polled, no interrupt.
 + *
@@ -4308,6 +4371,11 @@
 +    return 0;
 +}
 +
++#ifdef ZT_INTERRUPTS
++/* 0 when all has come, negative after a failure, 1 when it cannot be done that way. */
++static int i2c_by_interrupt(uint8_t *data, uint32_t n);
++#endif
++
 +static int i2c_receive(uint8_t *data, uint32_t n)
 +{
 +    uint32_t i;
@@ -4316,6 +4384,10 @@
 +    if ((e = i2c_step((ZT_ADDR << 1 | 1) << 8 | I2C_CMD_START | I2C_CMD_WRITE)))
 +        return i2c_abort(e);
 +    i2c_done();
++#ifdef ZT_INTERRUPTS
++    if (n > 64 && (e = i2c_by_interrupt(data, n)) <= 0)
++        return e ? i2c_abort(e) : 0;
++#endif
 +    for (i = 0; i < n; i++) {
 +        if ((e = i2c_step(I2C_CMD_READ | (i == n - 1 ? I2C_CMD_STOP | I2C_CMD_TX_NACK : 0))))
 +            return i2c_abort(e);
@@ -13732,11 +13804,17 @@
  }
  
  void SC6820i_interrupt_init(void)
-@@ -145,6 +219,21 @@
+@@ -145,6 +219,27 @@
      kprintf(KPRINTF_PREFIX "GIC ready, type 0x%08x\n", REG(dist + GICD_TYPER));
  }
  
-+extern void SC6820i_usb_interrupt(void);
++extern void SC6820i_usb_interrupt(void), SC6820i_touch_interrupt(void);
++
++void SC6820i_interrupt_disable(uint32_t id)
++{
++    REG(gGicBase + gGicDistOff + GICD_ICENABLER + (id / 32) * 4) = 1u << (id % 32);
++    __asm__ volatile("dsb");
++}
 +
 +void SC6820i_interrupt_enable(uint32_t id)
 +{
@@ -13754,7 +13832,7 @@
  void SC6820i_timer_enabled(int enable)
  {
      if (gQemu) {
-@@ -236,8 +325,12 @@
+@@ -236,8 +331,14 @@
          else
              REG(TIMER_INT(1)) |= TIMER_INT_CLEAR;
          clock_had_irq = TRUE;
@@ -13764,10 +13842,12 @@
          rtclock_intr((arm_saved_state_t *) context);
 +    } else if (id == SC6820I_USB_IRQ && !gQemu) {
 +        SC6820i_usb_interrupt();
++    } else if (id == SC6820I_I2C0_IRQ && !gQemu) {
++        SC6820i_touch_interrupt();
      } else {
          REG(gGicBase + gGicDistOff + GICD_ICENABLER + (id / 32) * 4) = 1 << (id % 32);
          kprintf(KPRINTF_PREFIX "unexpected interrupt %u disabled\n", id);
-@@ -248,25 +341,385 @@
+@@ -248,25 +349,385 @@
  static void adi_write(uint32_t off, uint32_t value)
  {
      int spin = 0x100000;
@@ -14153,7 +14233,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +732,9 @@
+@@ -279,6 +740,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -14163,7 +14243,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +750,143 @@
+@@ -294,6 +758,143 @@
      return 0;
  }
  
@@ -14309,7 +14389,7 @@
      PE_state.video.v_baseAddr = SC6820I_FB_PHYS;
 --- base4/pexpert/arm/pe_sc6820i.h
 +++ work/pexpert/arm/pe_sc6820i.h
-@@ -53,6 +53,32 @@
+@@ -53,6 +53,33 @@
  #define WDG_CTRL                0x48
  #define WDG_LOCK                0x60
  #define ANA_CLOCK_ENABLE        0x600
@@ -14336,6 +14416,7 @@
 +#define DSI_CMD_FULL            (1 << 1)
 +#define SC6820I_GREG_PHYS       0x4B000000
 +#define SC6820I_USB_IRQ         67
++#define SC6820I_I2C0_IRQ        49              /* the touch panel's bus */
 +#define SC6820I_PIN_PHYS        0x4C000000
 +#define GREG_CLK_EN             0x74
 +#define PIN_PWMA                0x138
