@@ -259,7 +259,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_bt.c
 +++ work/bsd/dev/sc6820i_bt.c
-@@ -0,0 +1,473 @@
+@@ -0,0 +1,480 @@
 +/*
 + * Bluetooth of the Samsung GT-S7262: the same BCM4330 as the Wi-Fi, but on the first serial port. iOS's own
 + * programs do everything above the port: BlueTool loads the chip's program, BTServer is the Bluetooth itself.
@@ -690,6 +690,7 @@
 +
 +void SC6820i_bt_start(void)
 +{
++    static const uint16_t radio[] = { 0x144, 0x144, 0x188, 0x131, 0x104, 0x134, 0x134, 0x132, 0x104 };
 +    static const char *const names[] = { "btreset", "btwake", "btpoweroff", "uart.bluetooth" };
 +    struct kern_ctl_reg r;
 +    lck_grp_t *g;
@@ -705,6 +706,12 @@
 +        return;
 +    now.cflag = CS8 | CREAD | CRTSCTS;
 +    now.ispeed = now.ospeed = 115200;
++    /*
++     * The pins of the telephone radio, as the phone's own kernel sets them. With their power-on state the chip gets
++     * its supply but never says that it is ready (found by trying them one group after another).
++     */
++    for (i = 0; i < (int) (sizeof(radio) / sizeof(radio[0])); i++)
++        REG(pin + 0x364 + 4 * i) = radio[i];
 +    line(RESET_LINE, 0);
 +    line(POWER_LINE, 0);
 +    line(WAKE_LINE, 0);
