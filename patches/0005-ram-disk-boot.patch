@@ -259,7 +259,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_bt.c
 +++ work/bsd/dev/sc6820i_bt.c
-@@ -0,0 +1,467 @@
+@@ -0,0 +1,473 @@
 +/*
 + * Bluetooth of the Samsung GT-S7262: the same BCM4330 as the Wi-Fi, but on the first serial port. iOS's own
 + * programs do everything above the port: BlueTool loads the chip's program, BTServer is the Bluetooth itself.
@@ -681,6 +681,12 @@
 +}
 +
 +SYSCTL_PROC(_kern, OID_AUTO, look, CTLTYPE_STRING | CTLFLAG_RW, 0, 0, look, "A", "");
++
++/* The sound driver is written in C++, its switches live here. */
++int SC6820i_snd_mode, SC6820i_snd_most = 26000, SC6820i_snd_amp;
++SYSCTL_INT(_kern, OID_AUTO, snd_mode, CTLFLAG_RW, &SC6820i_snd_mode, 0, "");
++SYSCTL_INT(_kern, OID_AUTO, snd_most, CTLFLAG_RW, &SC6820i_snd_most, 0, "");
++SYSCTL_INT(_kern, OID_AUTO, snd_amp, CTLFLAG_RW, &SC6820i_snd_amp, 0, "");
 +
 +void SC6820i_bt_start(void)
 +{
@@ -9111,7 +9117,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,821 @@
+@@ -0,0 +1,891 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -9177,6 +9183,53 @@
 +    OSDeclareDefaultStructors(IOAudio2Device);
 +};
 +
++/*
++ * The limiter looks 6 ms ahead. Every 32 samples it knows how loud the coming pieces are and turns the sound down in a
++ * straight line, so that it is low enough when the peak is there; afterwards it comes back within half a second.
++ */
++enum { kPiece = 32, kPieces = 8, kOne = 1 << 15, kDown = kOne / 10, kUp = 48 };
++
++struct limiter {
++    int32_t wait[kPiece * (kPieces + 1)], need[kPieces + 1], from, to;
++    uint32_t at, piece, loud;
++};
++
++static int limit(struct limiter *l, int32_t y, int32_t most)
++{
++    uint32_t place = l->at % kPiece, k;
++    int32_t size = y < 0 ? -y : y, out, g, next;
++
++    if ((uint32_t) size > l->loud)
++        l->loud = size;
++    out = l->wait[l->at];
++    l->wait[l->at] = y;
++    g = l->from + (l->to - l->from) * (int32_t) place / kPiece;
++    if (++l->at == kPiece * (kPieces + 1))
++        l->at = 0;
++    if (place == kPiece - 1) {                                  /* a piece is complete: what the next one needs */
++        l->need[l->piece] = l->loud > (uint32_t) most ? (int32_t) (((int64_t) most << 15) / l->loud) : kOne;
++        l->loud = 0;
++        l->piece = (l->piece + 1) % (kPieces + 1);
++        /* need[piece] is now that of the piece which goes out next, need[piece + 1] of the one after it */
++        next = l->need[l->piece];
++        for (k = 1; k <= kPieces; k++) {
++            int32_t n = l->need[(l->piece + k) % (kPieces + 1)] + (int32_t) (k - 1) * kDown;
++
++            if (n < next)
++                next = n;
++        }
++        if (next > l->to + kUp)
++            next = l->to + kUp;
++        l->from = l->to;
++        l->to = next;
++    }
++    out = (int32_t) ((int64_t) out * g >> 15);
++    return out > 32767 ? 32767 : out < -32768 ? -32768 : out;
++}
++
++/* For comparing by ear while it plays: 0 as above, 1 the limiter it had before, 2 the bare sound at half its size. */
++extern "C" int SC6820i_snd_mode, SC6820i_snd_most, SC6820i_snd_amp;
++
 +class SC6820iAudio : public IOAudio2Device {
 +    OSDeclareDefaultStructors(SC6820iAudio);
 +    vm_offset_t global, ahb, dma, vbc, digital, ring, nodes, output;
@@ -9191,9 +9244,11 @@
 +    uint32_t last, rounds, idle, level, muted, starts, other[kControls];
 +    uint32_t loudest, atLimit, jumps, played, cleared;                   /* of the sound itself, since it was last logged */
 +    int before;
++    int amp;
 +    uint32_t odd, oddAt, oddShown;                              /* a look at a spoiled sound, for the log */
 +    uint32_t late, slow, filtered;                              /* filtered: how far the second ring is ready */
-+    int32_t x1, x2, y1, y2, rest, gain;                         /* the filter's and the limiter's memory */
++    int32_t x1, x2, y1, y2, rest, gain, lowest;                 /* the filter's and the limiter's memory */
++    struct limiter soft;
 +    int soften(int x);
 +    void turn(void);
 +    void loudness(void);
@@ -9407,6 +9462,8 @@
 +
 +    if (gain < 1)
 +        gain = 1;
++    if (SC6820i_snd_amp > 0 && SC6820i_snd_amp < 9)
++        gain = SC6820i_snd_amp;
 +    SC6820i_ana(kGain3, 0xF0, (uint32_t) gain << 4);
 +    bits(digital + kDacControl, BIT(14), silent ? BIT(14) : 0);
 +}
@@ -9414,7 +9471,7 @@
 +/*
 + * A loudspeaker as small as this cannot move as far as low notes want it to: at loud ringtones it was hoarse. So what
 + * lies below 500 Hz is taken away (12 dB per octave, numbers with 14 bits behind the point); it cannot be heard from
-+ * it anyway. Peaks that the filter makes are not cut off, the sound becomes a little lower for a moment.
++ * it anyway. Peaks that the filter makes are not cut off, the limiter above turns the sound down for them.
 + */
 +int SC6820iAudio::soften(int x)
 +{
@@ -9426,6 +9483,16 @@
 +    x1 = x;
 +    y2 = y1;
 +    y1 = y;
++    if (SC6820i_snd_mode == 2)
++        return x / 2;
++    if (SC6820i_snd_mode != 1) {
++        int32_t most = SC6820i_snd_most;
++
++        y = limit(&soft, y, most < 4000 ? 4000 : most > 32000 ? 32000 : most);
++        if (soft.to < lowest)
++            lowest = soft.to;
++        return y;
++    }
 +    if (size > 28000 && (int64_t) size * gain > (int64_t) 28000 << 15)
 +        gain = (int32_t) (((int64_t) 28000 << 15) / size);
 +    else if (gain < 1 << 15)
@@ -9526,8 +9593,9 @@
 +        play[cleared] = 0;
 +    }
 +    if (played >= 3 * kRate) {                                  /* a hoarse sound: is it so already when it comes? */
-+        SC6820i_log("audio: 3 s of sound: loudest %u, at the limit %u, jumps %u, late %u, slow %u, volume %u of %u, amplifier %x", loudest, atLimit, jumps, late, slow,
-+                    level, (uint32_t) kSteps, SC6820i_ana(kGain3, 0, 0) >> 4);
++        SC6820i_log("audio: 3 s of sound: loudest %u, at the limit %u, jumps %u, late %u, slow %u, volume %u of %u, amplifier %x, turned down to %d%%, mode %d", loudest, atLimit, jumps, late, slow,
++                    level, (uint32_t) kSteps, SC6820i_ana(kGain3, 0, 0) >> 4, (int) (lowest * 100 >> 15), SC6820i_snd_mode);
++        lowest = 1 << 15;
 +        played = loudest = atLimit = jumps = late = slow = 0;
 +    }
 +    __asm__ volatile("dsb");
@@ -9543,6 +9611,10 @@
 +        while (!a->powered)
 +            IOLockSleep(a->lock, &a->powered, THREAD_UNINT);
 +        a->turn();
++        if (a->amp != SC6820i_snd_amp) {
++            a->amp = SC6820i_snd_amp;
++            a->loudness();
++        }
 +        a->idle = a->users ? 0 : a->idle + 1;
 +        if (a->idle > 150) {                                    /* silent for three seconds */
 +            a->power(false);
@@ -9568,7 +9640,11 @@
 +            __asm__ volatile("dsb");
 +            last = rounds = cleared = filtered = 0;
 +            x1 = x2 = y1 = y2 = rest = before = 0;
-+            gain = 1 << 15;
++            gain = lowest = 1 << 15;
++            bzero(&soft, sizeof(soft));
++            soft.from = soft.to = kOne;
++            for (i = 0; i <= kPieces; i++)
++                soft.need[i] = kOne;
 +            begin = 0;
 +            power(true);
 +            state->seed++;
@@ -9749,7 +9825,7 @@
 +    setProperty("is running", kOSBooleanFalse);
 +    setProperty("sample rate", fixed(kRate), 64);
 +    setProperty("input latency", kBlock, 32);
-+    setProperty("output latency", kBlock, 32);
++    setProperty("output latency", kBlock + kPiece * (kPieces + 1), 32);
 +    setProperty("input safety offset", 2 * kBlock, 32);
 +    setProperty("output safety offset", kSafety, 32);            /* the filter works ahead of the mover; the rest is for a busy processor */
 +    setProperty("io buffer frame size", kFrames, 32);
