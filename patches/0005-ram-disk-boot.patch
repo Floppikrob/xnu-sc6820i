@@ -10828,7 +10828,7 @@
 +#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iHID.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iHID.cpp
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,358 @@
 +/*
 + * IOHIDEventService for iOS 6 on the Samsung GT-S7262: fingers and buttons.
 + *
@@ -10837,8 +10837,8 @@
 + * stops being empty. Each entry is one event the way IOHIDEventCreateWithData
 + * reads it: a Header, then the event and its children, told apart by depth.
 + *
-+ * There are two services, made from the driver table: the touch panel (usage
-+ * page 13) and the buttons (usage page 12).
++ * There are three services, made from the driver table: the touch panel (usage
++ * page 13), the buttons (usage page 12) and the tilt sensor (page 0xFF00).
 + */
 +#ifdef BOARD_CONFIG_SC6820I
 +
@@ -10855,9 +10855,12 @@
 +int SC6820i_hid_ready(void);
 +int SC6820i_hid_fingers(const struct hid_finger *f);
 +int SC6820i_hid_key(uint32_t page, uint32_t usage, int down);
++int SC6820i_hid_tilt(int32_t x, int32_t y, int32_t z);
++void SC6820i_tilt_interval(uint32_t us);
++void SC6820i_tilt_start(void);
 +}
 +
-+enum { kKeyboard = 3, kDigitizer = 11, kFinger = 0x22, kHand = 0x23 };
++enum { kKeyboard = 3, kDigitizer = 11, kAccelerometer = 13, kFinger = 0x22, kHand = 0x23 };
 +enum { kMaskRange = 1, kMaskTouch = 2, kMaskPosition = 4 };
 +enum { kOptAbsolute = 1, kOptRange = 0x10000, kOptTouch = 0x20000 };
 +
@@ -10886,6 +10889,13 @@
 +    uint32_t down;
 +};
 +
++struct Accelerometer {
++    Base base;
++    int32_t x, y, z;
++    uint32_t kind, detail;
++};
++
++typedef char accelerometer_is_0x34[sizeof(Accelerometer) == 0x34 ? 1 : -1];
 +typedef char digitizer_is_0x68[sizeof(Digitizer) == 0x68 ? 1 : -1];
 +typedef char keyboard_is_0x28[sizeof(Keyboard) == 0x28 ? 1 : -1];
 +
@@ -10920,7 +10930,7 @@
 +                                    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference);
 +};
 +
-+static IOHIDEventService *panel, *buttons;
++static IOHIDEventService *panel, *buttons, *tilt;
 +
 +#undef super
 +#define super IOService
@@ -10934,7 +10944,10 @@
 +        return false;
 +    if (page->unsigned32BitValue() == 13)
 +        panel = this;
-+    else
++    else if (page->unsigned32BitValue() == 0xFF00) {
++        tilt = this;
++        SC6820i_tilt_start();
++    } else
 +        buttons = this;
 +    setProperty("IOUserClientClass", "IOHIDEventServiceUserClient");
 +    registerService();
@@ -10942,10 +10955,15 @@
 +    return true;
 +}
 +
-+/* iOS stores its settings here (sensitivity and the like); none of them matters. */
++/* iOS stores its settings here (sensitivity and the like); only how often the tilt sensor is to report matters. */
 +IOReturn IOHIDEventService::setProperties(OSObject *properties)
 +{
-+    return OSDynamicCast(OSDictionary, properties) ? kIOReturnSuccess : kIOReturnBadArgument;
++    OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++    OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("ReportInterval")) : NULL;
++
++    if (this == tilt && n)
++        SC6820i_tilt_interval(n->unsigned32BitValue());
++    return d ? kIOReturnSuccess : kIOReturnBadArgument;
 +}
 +
 +bool IOHIDEventService::open(IODataQueue *q)
@@ -11011,6 +11029,24 @@
 +    e.key.usage = (uint16_t) usage;
 +    e.key.down = down != 0;
 +    return buttons->post(&e, sizeof(e));
++}
++
++/* x to the right, y up, z out of the screen; lying on the table with the screen up it is 0, 0, -1 g. */
++extern "C" int SC6820i_hid_tilt(int32_t x, int32_t y, int32_t z)
++{
++    struct { Header head; Accelerometer a; } e;
++
++    if (!tilt)
++        return 0;
++    bzero(&e, sizeof(e));
++    e.head.options = e.a.base.options = kOptAbsolute;
++    e.head.count = 1;
++    e.a.base.size = sizeof(e.a);
++    e.a.base.type = kAccelerometer;
++    e.a.x = x;
++    e.a.y = y;
++    e.a.z = z;
++    return tilt->post(&e, sizeof(e));
 +}
 +
 +static void digitizer(Digitizer *d, uint32_t transducer, uint32_t index, uint32_t mask, bool down, uint32_t x, uint32_t y)
@@ -11733,6 +11769,239 @@
  }
  
  #endif                          /* BOARD_CONFIG_SC6820I */
+--- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iTilt.cpp
++++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iTilt.cpp
+@@ -0,0 +1,230 @@
++/*
++ * The tilt sensor of the Samsung GT-S7262, a Bosch BMA2x2 on the third I2C bus.
++ *
++ * iOS turns the screen by it. It says how often it wants to hear of it with the
++ * property ReportInterval, in microseconds; 0 or nothing said means not at all,
++ * and then the sensor sleeps.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <IOKit/IOLib.h>
++#include <sys/sysctl.h>
++
++extern "C" {
++void SC6820i_log(const char *fmt, ...);
++int SC6820i_simulated(void);
++uint64_t SC6820i_get_timebase(void);            /* microseconds */
++vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size);
++int SC6820i_hid_tilt(int32_t x, int32_t y, int32_t z);          /* 1 g = 1 << 16 */
++void SC6820i_tilt_interval(uint32_t us);
++void SC6820i_tilt_start(void);
++}
++
++#define REG(a) (*(volatile uint32_t *) (a))
++
++enum { kI2C2 = 0x46002000, kGlobal = 0x4B000000, kPins = 0x4C000000 };
++enum { kCtl = 0x00, kCmd = 0x04, kClkD0 = 0x08, kClkD1 = 0x0C, kReset = 0x10 };
++enum { kCtlInt = 1, kCtlIE = 8, kCtlEnable = 16 };
++enum { kAck = 1, kNoAck = 2, kWrite = 4, kRead = 8, kStop = 16, kStart = 32, kNacked = 64, kBusy = 128 };
++enum { kSensor = 0x18, kChipID = 0x00, kData = 0x02, kRange = 0x0F, kBandwidth = 0x10, kPower = 0x11 };
++enum { k2G = 3, k31Hz = 0x0A, kAwake = 0x00, kAsleep = 0x80 };
++enum { kFastest = 16000, kSlowest = 200000 };   /* microseconds */
++
++static vm_offset_t bus;
++static IOLock *lock;
++static volatile uint32_t interval;
++/* Bits 0 to 2: turn x, y, z round; bit 3: swap x and y. For trying out how the sensor sits. */
++static int tilt_place = 2, tilt_x, tilt_y, tilt_z;
++SYSCTL_INT(_kern, OID_AUTO, tilt_place, CTLFLAG_RW, &tilt_place, 0, "");
++SYSCTL_INT(_kern, OID_AUTO, tilt_x, CTLFLAG_RD, &tilt_x, 0, "");
++SYSCTL_INT(_kern, OID_AUTO, tilt_y, CTLFLAG_RD, &tilt_y, 0, "");
++SYSCTL_INT(_kern, OID_AUTO, tilt_z, CTLFLAG_RD, &tilt_z, 0, "");
++
++static void connect(void)
++{
++    vm_offset_t global = ml_io_map(kGlobal, PAGE_SIZE), pins = ml_io_map(kPins, PAGE_SIZE);
++
++    bus = ml_io_map(kI2C2, PAGE_SIZE);
++    REG(pins + 0x2A8) = 0x188;                  /* clock and data wires: function 0, pull-up */
++    REG(pins + 0x2AC) = 0x188;
++    __asm__ volatile("cpsid i");
++    REG(global + 0x08) |= 1u << 30;             /* the bus gets its clock */
++    __asm__ volatile("dsb\n cpsie i");
++    IODelay(10);
++    REG(bus + kCtl) = 0;
++    REG(bus + kReset) = 1;
++    REG(bus + kReset) = 0;
++    REG(bus + kClkD0) = 26000000 / (4 * 325000) - 1;
++    REG(bus + kClkD1) = 0;
++    REG(bus + kCtl) = kCtlEnable | kCtlIE;
++    REG(bus + kCmd) = kAck;
++    __asm__ volatile("dsb");
++}
++
++static int step(uint32_t command)
++{
++    uint64_t end = SC6820i_get_timebase() + 20000;
++    int nacked;
++
++    REG(bus + kCmd) = command;
++    __asm__ volatile("dsb");
++    while (!(REG(bus + kCtl) & kCtlInt) || (REG(bus + kCmd) & kBusy))
++        if (SC6820i_get_timebase() > end)
++            return -1;
++    nacked = (command & kWrite) && (REG(bus + kCmd) & kNacked);
++    REG(bus + kCmd) = (REG(bus + kCmd) & 0xFF00) | kAck;
++    __asm__ volatile("dsb");
++    return nacked ? -2 : 0;
++}
++
++static int done(int e)
++{
++    if (e) {                                    /* frees the bus */
++        REG(bus + kCmd) = kStop;
++        IODelay(100);
++        REG(bus + kReset) = 1;
++        REG(bus + kReset) = 0;
++        REG(bus + kCmd) = kAck;
++        __asm__ volatile("dsb");
++    }
++    return e;
++}
++
++static int get(uint8_t reg, uint8_t *data, uint32_t n)
++{
++    uint32_t i;
++    int e;
++
++    if (!(e = step((kSensor << 1) << 8 | kStart | kWrite)) && !(e = step((uint32_t) reg << 8 | kWrite)) &&
++        !(e = step((kSensor << 1 | 1) << 8 | kStart | kWrite)))
++        for (i = 0; i < n && !e; i++) {
++            e = step(kRead | (i == n - 1 ? kStop | kNoAck : 0));
++            data[i] = (uint8_t) (REG(bus + kCmd) >> 8);
++        }
++    return done(e);
++}
++
++static int put(uint8_t reg, uint8_t value)
++{
++    int e;
++
++    if (!(e = step((kSensor << 1) << 8 | kStart | kWrite)) && !(e = step((uint32_t) reg << 8 | kWrite)))
++        e = step((uint32_t) value << 8 | kWrite | kStop);
++    return done(e);
++}
++
++/* The upper bits of two bytes, lower one first; 1 g is 1 << 14 there with every chip of the family. */
++static int32_t axis(const uint8_t *d)
++{
++    return (int16_t) (d[1] << 8 | (d[0] & 0xC0)) * 4;
++}
++
++static int wake(int on)
++{
++    int e = put(kPower, on ? kAwake : kAsleep);
++
++    if (on && !e) {
++        IOSleep(5);
++        if (!(e = put(kRange, k2G)))
++            e = put(kBandwidth, k31Hz);
++        IOSleep(40);
++    }
++    return e;
++}
++
++static void run(void *, wait_result_t)
++{
++    uint32_t awake = 0, told = 0, failures = 0, us;
++    uint8_t id = 0, d[6];
++    int e;
++
++    if (SC6820i_simulated()) {
++        SC6820i_log("tilt: simulated, no sensor");
++        return;
++    }
++    connect();
++    IOSleep(5);
++    e = get(kChipID, &id, 1);
++    SC6820i_log("tilt: sensor %x (%d)", id, e);
++    if (e)
++        return;
++    wake(0);
++    for (;;) {
++        IOLockLock(lock);
++        while (!interval) {
++            if (awake) {
++                awake = 0;
++                (void) wake(0);
++                SC6820i_log("tilt: asleep after %u reports", told);
++            }
++            IOLockSleep(lock, (void *) &interval, THREAD_UNINT);
++        }
++        us = interval;
++        IOLockUnlock(lock);
++        if (!awake) {
++            if ((e = wake(1))) {
++                if (failures++ < 5)
++                    SC6820i_log("tilt: does not wake (%d)", e);
++                IOSleep(1000);
++                continue;
++            }
++            awake = 1;
++        }
++        if ((e = get(kData, d, sizeof(d)))) {
++            if (failures++ < 5)
++                SC6820i_log("tilt: no answer (%d)", e);
++            awake = 0;
++            IOSleep(1000);
++            continue;
++        }
++        int place = tilt_place;
++        int32_t x = axis(d), y = axis(d + 2), z = axis(d + 4), t;
++
++        if (place & 8) {
++            t = x;
++            x = y;
++            y = t;
++        }
++        x = place & 1 ? -x : x;
++        y = place & 2 ? -y : y;
++        z = place & 4 ? -z : z;
++        tilt_x = x * 1000 / 65536;
++        tilt_y = y * 1000 / 65536;
++        tilt_z = z * 1000 / 65536;
++        if (SC6820i_hid_tilt(x, y, z) && ++told <= 3)
++            SC6820i_log("tilt: %d %d %d thousandths of g, every %u us", tilt_x, tilt_y, tilt_z, us);
++        IOSleep(us / 1000);
++    }
++}
++
++extern "C" void SC6820i_tilt_interval(uint32_t us)
++{
++    static uint32_t shown;
++
++    if (!lock)
++        return;
++    if (us)
++        us = us < kFastest ? kFastest : us > kSlowest ? kSlowest : us;
++    IOLockLock(lock);
++    if (us != interval && shown++ < 40)
++        SC6820i_log("tilt: iOS wants a report every %u us", us);
++    interval = us;
++    IOLockWakeup(lock, (void *) &interval, false);
++    IOLockUnlock(lock);
++}
++
++extern "C" void SC6820i_tilt_start(void)
++{
++    thread_t t;
++
++    if (lock || !(lock = IOLockAlloc()))
++        return;
++    sysctl_register_oid(&sysctl__kern_tilt_place);
++    sysctl_register_oid(&sysctl__kern_tilt_x);
++    sysctl_register_oid(&sysctl__kern_tilt_y);
++    sysctl_register_oid(&sysctl__kern_tilt_z);
++    if (kernel_thread_start(run, NULL, &t) == KERN_SUCCESS)
++        thread_deallocate(t);
++}
++
++#endif
 --- base4/iokit/Kernel/IOPMrootDomain.cpp
 +++ work/iokit/Kernel/IOPMrootDomain.cpp
 @@ -5428,6 +5428,11 @@
@@ -11760,7 +12029,7 @@
          * messages the kernel after the in-kernel linker has been
 --- base4/iokit/KernelConfigTables.cpp
 +++ work/iokit/KernelConfigTables.cpp
-@@ -47,6 +47,97 @@
+@@ -47,6 +47,116 @@
  "     'IOProviderClass' = IOPlatformExpertDevice;"
  "     'IOProbeScore'    = 1000:32;"
  "   },"
@@ -11855,6 +12124,25 @@
 +"     'DeviceUsagePairs' = ({ 'DeviceUsagePage' = 12:32; 'DeviceUsage' = 1:32; });"
 +"     'IOCFPlugInTypes' = { '0516B563-B15B-11DA-96EB-0014519758EF' = 'IOHIDFamily.kext/PlugIns/IOHIDLib.plugin'; };"
 +"   },"
++"   {"
++"     'IOClass'         = IOHIDEventService;"
++"     'IOProviderClass' = IOResources;"
++"     'IOResourceMatch' = IOKit;"
++"     'IOMatchCategory' = SC6820iTilt;"
++"     'HIDServiceSupport' = .true.;"
++"     'Transport'       = I2C;"
++"     'Product'         = 'Accelerometer';"
++"     'Built-In'        = .true.;"
++"     'VendorID'        = 0:32;"
++"     'ProductID'       = 0:32;"
++"     'VersionNumber'   = 0:32;"
++"     'CountryCode'     = 0:32;"
++"     'LocationID'      = 14:32;"
++"     'PrimaryUsagePage' = 65280:32;"
++"     'PrimaryUsage'    = 3:32;"
++"     'DeviceUsagePairs' = ({ 'DeviceUsagePage' = 65280:32; 'DeviceUsage' = 3:32; });"
++"     'IOCFPlugInTypes' = { '0516B563-B15B-11DA-96EB-0014519758EF' = 'IOHIDFamily.kext/PlugIns/IOHIDLib.plugin'; };"
++"   },"
  #endif
  "   {"
  "     'IOClass'         = AppleARMPE;"
@@ -11900,7 +12188,7 @@
  //
 --- base4/iokit/conf/files.arm
 +++ work/iokit/conf/files.arm
-@@ -16,6 +16,15 @@
+@@ -16,6 +16,16 @@
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMNMI.cpp        optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMCHRPNVRAM.cpp  optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp         optional iokitcpp
@@ -11909,6 +12197,7 @@
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp    optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iHID.cpp        optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBattery.cpp    optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iTilt.cpp    optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp      optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iNetworkStack.cpp optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iIdentity.cpp   optional iokitcpp
