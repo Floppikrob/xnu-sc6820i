@@ -258,13 +258,14 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,887 @@
+@@ -0,0 +1,1069 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN, /dev/ios0 and /dev/ios1 for the SC6820i. Only the last two can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
 + * knows no sectors but those of the iOS volumes.
 + *
-+ * Polled, no DMA and no interrupt, so nothing else has to work first.
++ * At first polled, so that nothing else has to work. Once the controller has shown that it moves the data right, it
++ * does so by itself and the reader or writer sleeps until its interrupt (see emmc_dma_begin).
 + */
 +#if defined(BOARD_CONFIG_SC6820I)
 +
@@ -305,10 +306,156 @@
 +static inline void emmc_wr(uint32_t off, uint32_t value) { *(volatile uint32_t *)(emmc_base + off) = value; }
 +static inline uint64_t emmc_us(void) { return SC6820i_get_timebase(); }
 +static int emmc_may_write(uint32_t sector, uint32_t blocks);
++#define EMMC_DMA
++static uint32_t emmc_dma_begin(uint32_t *memory, uint32_t blocks, int out);
++static void emmc_dma_end(uint32_t *memory, uint32_t blocks, int out);
++static void emmc_dma_failed(void);
++static int emmc_wait_end(uint32_t us);
 +#include "sc6820i_emmc_core.h"
 +
 +static struct { uint32_t start, count, blksize; } part[MAX_PARTS];
-+static uint32_t bounce[EMMC_MAX_BLOCKS * 128];
++static uint32_t bounce_room[2 * EMMC_MAX_BLOCKS * 128];
++/* 64 KB that begin at a multiple of 64 KB: the controller stops at every 512 KB. */
++static uint32_t (*bounce_at)[EMMC_MAX_BLOCKS * 128];
++#define bounce (*bounce_at)
++
++/* kern.emmc_dma: 0 never, 1 for reading, 2 for writing too. dma_good says what has been tried and found right. */
++#define EMMC_IRQ 85
++static int dma_wish = 2, dma_good, dma_bad, dma_now;
++static uint32_t dma_sleeps, dma_transfers;
++SYSCTL_INT(_kern, OID_AUTO, emmc_dma, CTLFLAG_RW, &dma_wish, 0, "");
++SYSCTL_INT(_kern, OID_AUTO, emmc_dma_good, CTLFLAG_RD, &dma_good, 0, "");
++SYSCTL_INT(_kern, OID_AUTO, emmc_dma_bad, CTLFLAG_RD, &dma_bad, 0, "");
++extern void arm_dcache_wbinv_range(uint32_t va, uint32_t length);
++extern void SC6820i_l2_flush(uint32_t phys, uint32_t bytes);
++extern vm_offset_t ml_vtophys(vm_offset_t va);
++extern boolean_t ml_get_interrupts_enabled(void);
++extern int get_preemption_level(void);
++extern void SC6820i_interrupt_enable(uint32_t id);
++extern void SC6820i_interrupt_disable(uint32_t id);
++void SC6820i_emmc_interrupt(void);
++
++/* Both caches write back and forget this memory. In pieces: the second cache does it with interrupts off. */
++static void caches_forget(uint32_t *memory, uint32_t bytes)
++{
++    vm_offset_t va = (vm_offset_t) memory;
++    uint32_t at, phys = (uint32_t) ml_vtophys(va);
++
++    for (at = 0; at < bytes; at += 2048) {
++        uint32_t n = bytes - at < 2048 ? bytes - at : 2048;
++
++        arm_dcache_wbinv_range(va + at, n);
++        SC6820i_l2_flush(phys + at, n);
++        arm_dcache_wbinv_range(va + at, n);
++    }
++    __asm__ volatile("dsb");
++}
++
++static uint32_t emmc_dma_begin(uint32_t *memory, uint32_t blocks, int out)
++{
++    dma_now = 0;
++    if (memory != bounce || (dma_wish < dma_good ? dma_wish : dma_good) < (out ? 2 : 1))
++        return 0;
++    caches_forget(memory, blocks * 512);
++    emmc_wr(SDHCI_HOST, emmc_rd(SDHCI_HOST) & ~0x18u);  /* the simple kind: one address, one piece */
++    dma_now = 1;
++    dma_transfers++;
++    return (uint32_t) ml_vtophys((vm_offset_t) memory);
++}
++
++static void emmc_dma_end(uint32_t *memory, uint32_t blocks, __unused int out)
++{
++    caches_forget(memory, blocks * 512);                /* in case they have read ahead into it */
++    dma_now = 0;
++}
++
++/* The next try goes the old way; after a few failures everything does. */
++static void emmc_dma_failed(void)
++{
++    if (!dma_now)
++        return;
++    dma_now = 0;
++    printf("emmc0: DMA failed, command %u, status %08x\n", emmc.last_cmd, emmc.last_status);
++    if (++dma_bad >= 3)
++        dma_good = 0;
++}
++
++void SC6820i_emmc_interrupt(void)
++{
++    if (emmc_base)
++        emmc_wr(SDHCI_SIGNAL_EN, 0);
++    SC6820i_interrupt_disable(EMMC_IRQ);
++    thread_wakeup((event_t) &dma_sleeps);
++}
++
++static int emmc_wait_end(uint32_t us)
++{
++    uint64_t end = emmc_us() + us;
++    uint32_t s;
++
++    for (;;) {
++        s = emmc_rd(SDHCI_INT);
++        if (s & INT_ERRORS)
++            break;
++        if (s & INT_XFER)
++            return 0;
++        if (emmc_us() > end)
++            break;
++        if (!ml_get_interrupts_enabled() || get_preemption_level())
++            continue;
++        dma_sleeps++;
++        assert_wait_timeout((event_t) &dma_sleeps, THREAD_UNINT, 50, 1000 * NSEC_PER_USEC);
++        /* What is there already raises the interrupt as soon as it may. */
++        emmc_wr(SDHCI_SIGNAL_EN, 0x01FF0000u | INT_XFER);
++        SC6820i_interrupt_enable(EMMC_IRQ);
++        thread_block(THREAD_CONTINUE_NULL);
++        emmc_wr(SDHCI_SIGNAL_EN, 0);
++        SC6820i_interrupt_disable(EMMC_IRQ);
++    }
++    emmc.last_status = s;
++    return -1;
++}
++
++static uint32_t sum_of(const uint32_t *p, uint32_t blocks)
++{
++    uint32_t h = 2166136261u, i;
++
++    for (i = 0; i < blocks * 128; i++)
++        h = (h ^ p[i]) * 16777619u;
++    return h;
++}
++
++/* Reads the same sectors the old way and by the controller. */
++static void dma_try_reading(void)
++{
++    static const uint16_t lengths[] = { 1, 8, 3, 128, 64, 128, 17, 128 };
++    uint32_t i, k, want, got = 0, blocks, sector, since, us = 0, slept;
++
++    for (i = 0; i < 8; i++) {
++        blocks = lengths[i];
++        sector = i * 4099 % 60000;
++        dma_good = 0;
++        if (emmc_read(sector, blocks, bounce))
++            break;
++        want = sum_of(bounce, blocks);
++        for (k = 0; k < blocks * 128; k++)
++            bounce[k] = 0xA5A5A5A5u ^ k;
++        dma_good = 1;
++        slept = dma_sleeps;
++        since = (uint32_t) emmc_us();
++        if (emmc_read(sector, blocks, bounce) || dma_bad)
++            break;
++        us = (uint32_t) emmc_us() - since;
++        slept = dma_sleeps - slept;
++        if ((got = sum_of(bounce, blocks)) != want)
++            break;
++        printf("emmc0: DMA reads %u sectors right in %u us, slept %u times\n", blocks, us, slept);
++    }
++    if (i < 8) {
++        dma_good = 0;
++        printf("emmc0: DMA reads wrong in round %u, status %08x, stays off\n", i, emmc.last_status);
++    }
++}
 +static lck_mtx_t *disk_lock;
 +static int disk_bmajor = -1, disk_cmajor = -1;
 +static uint32_t disk_sim;
@@ -841,6 +988,35 @@
 +    pic_shown[slot] = shown;
 +}
 +
++/* Writes by the controller into the place for pictures, reads it back the old way. Called with disk_lock held. */
++static void dma_try_writing(uint32_t sector)
++{
++    static const uint16_t lengths[] = { 1, 8, 128, 5, 128, 64 };
++    uint32_t i, k, want, blocks, since, us = 0;
++
++    if (disk_sim || dma_good != 1)
++        return;
++    for (i = 0; i < 6; i++) {
++        blocks = lengths[i];
++        for (k = 0; k < blocks * 128; k++)
++            bounce[k] = (k * 2654435761u) ^ (i * 0x01010101u);
++        want = sum_of(bounce, blocks);
++        dma_good = 2;
++        since = (uint32_t) emmc_us();
++        if (disk_write(sector, blocks) || dma_bad)
++            break;
++        us = (uint32_t) emmc_us() - since;
++        for (k = 0; k < blocks * 128; k++)
++            bounce[k] = 0;
++        dma_good = 0;
++        if (disk_read(sector, blocks) || sum_of(bounce, blocks) != want)
++            break;
++        printf("emmc0: DMA writes %u sectors right in %u us\n", blocks, us);
++    }
++    dma_good = i < 6 ? dma_bad ? 0 : 1 : 2;
++    printf("emmc0: DMA for %s\n", dma_good == 2 ? "reading and writing" : dma_good ? "reading only" : "nothing");
++}
++
 +static void log_restart(__unused void *a, __unused wait_result_t w)
 +{
 +    SC6820i_box_close();
@@ -946,6 +1122,7 @@
 +        }
 +    }
 +    log_at = at;
++    dma_try_writing(at + LOG_TEXT);
 +    lck_mtx_unlock(disk_lock);
 +    seq++;
 +    printf("log: start %u at sector %u\n", seq, log_at);
@@ -1074,6 +1251,10 @@
 +
 +    if (done++)
 +        return;
++    bounce_at = (uint32_t (*)[EMMC_MAX_BLOCKS * 128]) (((vm_offset_t) bounce_room + 0xFFFF) & ~0xFFFFu);
++    sysctl_register_oid(&sysctl__kern_emmc_dma);
++    sysctl_register_oid(&sysctl__kern_emmc_dma_good);
++    sysctl_register_oid(&sysctl__kern_emmc_dma_bad);
 +    grp = lck_grp_alloc_init("emmc", LCK_GRP_ATTR_NULL);
 +    disk_lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
 +    if (PE_parse_boot_argn("qemu", &disk_sim, sizeof(disk_sim)) && disk_sim) {
@@ -1104,6 +1285,7 @@
 +            (void) emmc_read(0, EMMC_MAX_BLOCKS, bounce);
 +            fast = (uint32_t) emmc_us() - fast;
 +            printf("emmc0: %u lines at %u MHz, 64 KB in %u us, before %u us\n", lines, emmc.mhz, fast, slow);
++            dma_try_reading();
 +        }
 +    }
 +    disk_bmajor = bdevsw_add(-1, &disk_bdevsw);
@@ -1148,7 +1330,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_emmc_core.h
 +++ work/bsd/dev/sc6820i_emmc_core.h
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,424 @@
 +/*
 + * eMMC on an SDHCI controller: polled, 1 bit wide.
 + *
@@ -1269,18 +1451,43 @@
 +    return 0;
 +}
 +
++#ifdef EMMC_DMA
++/*
++ * The controller moves the data itself and the processor does something else meanwhile. The includer supplies
++ * emmc_dma_begin(memory, blocks, out), which gives the address for the controller or 0 when this transfer has to go
++ * the old way, emmc_dma_end(memory, blocks, out), and emmc_wait_end(us), which sleeps until INT_XFER or an error.
++ */
++#define SDHCI_DMA       0x00
++#define MODE_DMA        1u
++#else
++#define MODE_DMA        0u
++#endif
++
 +/* CMD8, CMD17 and CMD18: data towards us. */
 +static int emmc_read_cmd(uint32_t index, uint32_t arg, uint32_t blocks, uint32_t *to)
 +{
-+    uint32_t i, n;
++    uint32_t i, n, dma = 0;
 +
++#ifdef EMMC_DMA
++    if ((dma = emmc_dma_begin(to, blocks, 0)))
++        emmc_wr(SDHCI_DMA, dma);
++#endif
 +    emmc_wr(SDHCI_BLOCK, 0x7200u | blocks << 16);       /* 512 byte blocks */
-+    if (emmc_cmd(index, arg, R_1 | F_DATA, blocks > 1 ? 0x36 : 0x10))
++    if (emmc_cmd(index, arg, R_1 | F_DATA, (blocks > 1 ? 0x36 : 0x10) | (dma ? MODE_DMA : 0)))
 +        return -1;
 +    if (emmc_rd(SDHCI_RESP) & 0xFDF90080u) {            /* error bits of R1 */
 +        emmc.last_status = emmc_rd(SDHCI_RESP);
 +        return -1;
 +    }
++#ifdef EMMC_DMA
++    if (dma) {
++        if (emmc_wait_end(1000000))
++            return -1;
++        emmc_wr(SDHCI_INT, 0xFFFFFFFFu);
++        emmc_dma_end(to, blocks, 0);
++        return 0;
++    }
++#endif
 +    for (n = 0; n < blocks; n++) {
 +        if (emmc_wait_int(INT_READ_READY, 1000000))
 +            return -1;
@@ -1307,6 +1514,9 @@
 +        if (!emmc_read_cmd(blocks > 1 ? 18 : 17,
 +                           emmc.sector_addressed ? sector : sector * 512, blocks, to))
 +            return 0;
++#ifdef EMMC_DMA
++        emmc_dma_failed();
++#endif
 +        emmc_reset_lines();
 +        (void) emmc_cmd(12, 0, R_1B, 0);                /* out of the data state, if it is there */
 +        emmc_reset_lines();
@@ -1342,15 +1552,27 @@
 +/* CMD24 and CMD25: data to the card. */
 +static int emmc_write_cmd(uint32_t index, uint32_t arg, uint32_t blocks, const uint32_t *from)
 +{
-+    uint32_t i, n;
++    uint32_t i, n, dma = 0;
 +
++#ifdef EMMC_DMA
++    if ((dma = emmc_dma_begin((uint32_t *) (uintptr_t) from, blocks, 1)))
++        emmc_wr(SDHCI_DMA, dma);
++#endif
 +    emmc_wr(SDHCI_BLOCK, 0x7200u | blocks << 16);
-+    if (emmc_cmd(index, arg, R_1 | F_DATA, blocks > 1 ? 0x26 : 0))
++    if (emmc_cmd(index, arg, R_1 | F_DATA, (blocks > 1 ? 0x26 : 0) | (dma ? MODE_DMA : 0)))
 +        return -1;
 +    if (emmc_rd(SDHCI_RESP) & 0xFDF90080u) {
 +        emmc.last_status = emmc_rd(SDHCI_RESP);
 +        return -1;
 +    }
++#ifdef EMMC_DMA
++    if (dma) {
++        if (emmc_wait_end(5000000))
++            return -1;
++        emmc_wr(SDHCI_INT, 0xFFFFFFFFu);
++        return emmc_settled();
++    }
++#endif
 +    for (n = 0; n < blocks; n++) {
 +        if (emmc_wait_int(INT_WRITE_READY, 2000000))
 +            return -1;
@@ -1377,6 +1599,9 @@
 +                           emmc.sector_addressed ? sector : sector * 512, blocks, from);
 +        emmc.writing = 0;
 +        if (r) {
++#ifdef EMMC_DMA
++            emmc_dma_failed();
++#endif
 +            emmc_reset_lines();
 +            (void) emmc_cmd(12, 0, R_1B, 0);
 +            emmc_reset_lines();
@@ -3450,7 +3675,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
-@@ -0,0 +1,889 @@
+@@ -0,0 +1,917 @@
 +/*
 + * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
 + * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
@@ -4056,6 +4281,28 @@
 +    return v;
 +}
 +
++/* A made-up finger goes from one place to another, to measure how iOS draws without anybody at the phone. */
++static void practice(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms)
++{
++    uint32_t start = (uint32_t) touch_us(), t = 0;
++    struct zt_state s;
++
++    if (x0 >= WIDTH || x1 >= WIDTH || y0 >= HEIGHT || y1 >= HEIGHT || !ms || ms > 3000)
++        return;
++    bzero(&s, sizeof(s));
++    s.finger[0].down = 1;
++    while (t <= ms) {
++        s.finger[0].x = x0 + ((int) x1 - (int) x0) * (int) t / (int) ms;
++        s.finger[0].y = y0 + ((int) y1 - (int) y0) * (int) t / (int) ms;
++        tell_ios(&s, (uint32_t) (touch_us() / 1000), 1);
++        (void) tsleep(&start, PZERO, "swipe", 1);
++        t = ((uint32_t) touch_us() - start) / 1000;
++        SC6820i_finger[3] = (uint32_t) touch_us();
++    }
++    s.finger[0].down = 0;
++    tell_ios(&s, (uint32_t) (touch_us() / 1000), 1);
++}
++
 +static void answer(void)
 +{
 +    const char *p = touch_ask + 1;
@@ -4064,6 +4311,12 @@
 +    int e = 0;
 +
 +    switch (touch_ask[0]) {
++    case 'f':
++        i = number(&p);
++        a |= b << 16;
++        b = number(&p);
++        practice(a & 0xFFFF, a >> 16, i, b, number(&p));
++        break;
 +    case 'r':
 +        for (i = 0; !e && i < (b ? b : 1) && i < 64; i++) {
 +            e = zt_read16((uint16_t)(a + i), &v);
@@ -14502,10 +14755,11 @@
  }
  
  void SC6820i_interrupt_init(void)
-@@ -145,6 +306,27 @@
+@@ -145,6 +306,28 @@
      kprintf(KPRINTF_PREFIX "GIC ready, type 0x%08x\n", REG(dist + GICD_TYPER));
  }
  
++extern void SC6820i_emmc_interrupt(void);
 +extern void SC6820i_usb_interrupt(void), SC6820i_touch_interrupt(void);
 +
 +void SC6820i_interrupt_disable(uint32_t id)
@@ -14530,7 +14784,7 @@
  void SC6820i_timer_enabled(int enable)
  {
      if (gQemu) {
-@@ -230,14 +412,23 @@
+@@ -230,14 +413,25 @@
  
      if (id >= 1020)                         /* spurious */
          return;
@@ -14549,12 +14803,14 @@
          rtclock_intr((arm_saved_state_t *) context);
 +    } else if (id == SC6820I_USB_IRQ && !gQemu) {
 +        SC6820i_usb_interrupt();
++    } else if (id == SC6820I_EMMC_IRQ && !gQemu) {
++        SC6820i_emmc_interrupt();
 +    } else if (id == SC6820I_I2C0_IRQ && !gQemu) {
 +        SC6820i_touch_interrupt();
      } else {
          REG(gGicBase + gGicDistOff + GICD_ICENABLER + (id / 32) * 4) = 1 << (id % 32);
          kprintf(KPRINTF_PREFIX "unexpected interrupt %u disabled\n", id);
-@@ -248,25 +439,385 @@
+@@ -248,25 +442,385 @@
  static void adi_write(uint32_t off, uint32_t value)
  {
      int spin = 0x100000;
@@ -14940,7 +15196,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +830,9 @@
+@@ -279,6 +833,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -14950,7 +15206,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +848,143 @@
+@@ -294,6 +851,143 @@
      return 0;
  }
  
@@ -15096,7 +15352,7 @@
      PE_state.video.v_baseAddr = SC6820I_FB_PHYS;
 --- base4/pexpert/arm/pe_sc6820i.h
 +++ work/pexpert/arm/pe_sc6820i.h
-@@ -53,6 +53,33 @@
+@@ -53,6 +53,34 @@
  #define WDG_CTRL                0x48
  #define WDG_LOCK                0x60
  #define ANA_CLOCK_ENABLE        0x600
@@ -15123,6 +15379,7 @@
 +#define DSI_CMD_FULL            (1 << 1)
 +#define SC6820I_GREG_PHYS       0x4B000000
 +#define SC6820I_USB_IRQ         67
++#define SC6820I_EMMC_IRQ        85
 +#define SC6820I_I2C0_IRQ        49              /* the touch panel's bus */
 +#define SC6820I_PIN_PHYS        0x4C000000
 +#define GREG_CLK_EN             0x74
