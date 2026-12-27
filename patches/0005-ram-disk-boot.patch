@@ -3440,7 +3440,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
-@@ -0,0 +1,655 @@
+@@ -0,0 +1,662 @@
 +/*
 + * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
 + * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
@@ -3845,8 +3845,11 @@
 +    SC6820i_touch_power(1);
 +    IOSleep(20);
 +    i2c_setup(26000000 / (4 * 100000) - 1);
++    zt.mode = zt.whole = 0;
 +    if ((step = zt_start(WIDTH, HEIGHT)))
 +        return step;
++    if (zt_set_mode(3, 0))
++        printf("touch0: mode 3 refused\n");
 +    i2c_wr(I2C_CTL, 0);
 +    i2c_wr(I2C_CLKD0, 0x13);            /* about 325 kHz; the vendor runs it at 400 */
 +    i2c_wr(I2C_CTL, I2C_CTL_EN | I2C_CTL_IE);
@@ -3858,7 +3861,8 @@
 + * and kern.touch_go = 1 puts it. The answer is in the log. Numbers are hexadecimal.
 + *   r REG [N]     reads registers          c 6          soft calibration
 + *   w REG VALUE   writes one (see zt_allowed)  s        starts the chip anew
-+ *   m MODE N      signal of every place: N lines, one for each look; m 0 0 ends it
++ *   m MODE N      signal of every place: N lines, one for each look
++ *   p MODE        only the fingers, in that mode (3 is what the start sets)
 + *   d             the whole of the last map
 + */
 +static char touch_ask[32];
@@ -3899,11 +3903,14 @@
 +        e = a == ZT_CALIBRATE ? zt_command(ZT_CALIBRATE) : -3;
 +        break;
 +    case 's':
-+        zt.mode = 0;
 +        e = touch_start();
 +        break;
++    case 'p':
++        map_lines = 0;
++        e = zt_set_mode((uint16_t) a, 0);
++        break;
 +    case 'm':
-+        e = zt_set_mode((uint16_t) a);
++        e = zt_set_mode((uint16_t) a, 1);
 +        map_lines = b;
 +        printf("ask: %u columns, %u rows\n", zt.columns, zt.rows);
 +        break;
@@ -3988,7 +3995,7 @@
 +            printf("touch0: no sense from the chip (%d), restarting it: %d\n", r, touch_start());
 +            r = 1;
 +        }
-+        if (zt.mode)
++        if (zt.whole)
 +            map_line(&is, now);
 +        if (r > 0) {
 +            errors = 0;
@@ -4098,7 +4105,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch_core.h
 +++ work/bsd/dev/sc6820i_touch_core.h
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,366 @@
 +/*
 + * Zinitix BT4xx touch controller on the Spreadtrum I2C block: polled, no interrupt.
 + *
@@ -4158,7 +4165,7 @@
 +    uint16_t chip, hw_id, firmware, use_sum;
 +    uint32_t errors;
 +    uint16_t status, sub[ZT_FINGERS];   /* of the last report, for the log */
-+    uint16_t mode, columns, rows;
++    uint16_t mode, whole, columns, rows; /* whole: the map is read too, 11 ms each */
 +    uint32_t maps;                      /* how many have been read */
 +} zt;
 +
@@ -4380,8 +4387,12 @@
 +    return 0;
 +}
 +
-+/* Every register below is forgotten at the next start. */
-+static int zt_set_mode(uint16_t mode)
++/*
++ * In mode 0 the chip takes a finger that rests for part of the empty panel: after 200 ms or so it
++ * calls it lifted, and the place is numb afterwards (-400 in the map). In mode 3 a finger was held
++ * for 13 s. The mode is forgotten at the next start.
++ */
++static int zt_set_mode(uint16_t mode, uint16_t whole)
 +{
 +    int e;
 +
@@ -4391,9 +4402,10 @@
 +        return -6;
 +    if ((e = zt_write(ZT_MODE, mode)))
 +        return e;
-+    if (mode)
++    if (mode && whole)
 +        (void) zt_write(0x007F, 100);
 +    zt.mode = mode;
++    zt.whole = mode && whole;
 +    return zt_command(ZT_CLEAR_INT);
 +}
 +
@@ -4410,13 +4422,13 @@
 +
 +    if (!touch_irq_low())
 +        return 0;
-+    if (zt.mode)
++    if (zt.whole)
 +        e = zt_read_map(b, sizeof(b));
 +    else if (zt.use_sum)
 +        e = zt_write(ZT_SUM_COUNT, sizeof(b) / 2);
-+    if (!e && !zt.mode)
++    if (!e && !zt.whole)
 +        e = zt_read(ZT_STATUS, b, sizeof(b));
-+    if (!e && !zt.mode && zt.use_sum) {
++    if (!e && !zt.whole && zt.use_sum) {
 +        for (i = 0; i < sizeof(b); i += 2)
 +            sum = (uint16_t)(sum + (b[i] | b[i + 1] << 8));
 +        e = zt_read16(ZT_SUM_RESULT, &want);
