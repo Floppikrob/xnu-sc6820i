@@ -53,6 +53,48 @@ class Conn:
             if not s.dead: s.dead = True; s.mux.tcp(s, 4, b''); s.q.put(b'')
         s.mux.conns.pop((s.port, s.mine), None)
 
+class AppleConn:
+    """A port of the phone, reached through Apple's service on this computer."""
+    def __init__(s, sock): s.sock = sock
+    def send(s, data): s.sock.sendall(data)
+    def recv(s, timeout=10):
+        s.sock.settimeout(timeout)
+        try: return s.sock.recv(0x10000)
+        except socket.timeout: raise queue.Empty()
+        except ConnectionError: return b''
+    def close(s): s.sock.close()
+
+class AppleMux:
+    """When Windows has put another driver on our own interface, Apple's service still carries the same ports."""
+    v = 'by Apple\'s service'
+    def ask(s, **what):
+        import plistlib
+        c = socket.create_connection(('127.0.0.1', 27015), 5); b = plistlib.dumps(dict(what, ClientVersionString='phone.py', ProgName='phone.py', kLibUSBMuxVersion=3))
+        c.sendall(struct.pack('<4I', 16 + len(b), 1, 8, 1) + b); h = b''
+        while len(h) < 16 or len(h) < struct.unpack('<I', h[:4])[0]:
+            d = c.recv(16 - len(h) if len(h) < 16 else struct.unpack('<I', h[:4])[0] - len(h))
+            if not d: raise IOError('Apple\'s service hung up')
+            h += d
+        return c, plistlib.loads(h[16:])
+    def __init__(s):
+        c, r = s.ask(MessageType='ListDevices'); c.close()
+        s.ids = [d['DeviceID'] for d in r.get('DeviceList', []) if d['Properties'].get('ConnectionType') == 'USB' and d['Properties'].get('ProductID') == 0x1294]
+        if not s.ids: raise IOError('no iPhone 3GS on the cable')
+    def connect(s, port, timeout=8):
+        c, r = s.ask(MessageType='Connect', DeviceID=s.ids[0], PortNumber=socket.htons(port))
+        if r.get('Number'): c.close(); raise IOError('port %d is closed' % port)
+        return AppleConn(c)
+    def close(s): pass
+
+def Phone(wait=20):
+    end = time.time() + wait
+    while True:
+        if find(): return Mux(max(1, end - time.time()))
+        try: return AppleMux()
+        except OSError:
+            if time.time() > end: raise IOError('no iPhone 3GS on the cable')
+        time.sleep(.5)
+
 class Mux:
     def __init__(s, wait=20, log=print):
         end = time.time() + wait; s.log = log
@@ -151,7 +193,7 @@ def lockdown(m, *keys):
 
 if __name__ == '__main__':
     a = sys.argv[1:] or ['wait']
-    m = Mux(float(a[1]) if a[0] == 'wait' and len(a) > 1 else 20); print('connected, usbmux', m.v)
+    m = Phone(float(a[1]) if a[0] == 'wait' and len(a) > 1 else 20); print('connected, usbmux', m.v)
     if a[0] == 'echo':
         import os
         for port in (9, int(a[1])):
