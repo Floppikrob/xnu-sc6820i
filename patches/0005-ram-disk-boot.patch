@@ -258,7 +258,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,1069 @@
+@@ -0,0 +1,1066 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN, /dev/ios0 and /dev/ios1 for the SC6820i. Only the last two can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -1252,9 +1252,6 @@
 +    if (done++)
 +        return;
 +    bounce_at = (uint32_t (*)[EMMC_MAX_BLOCKS * 128]) (((vm_offset_t) bounce_room + 0xFFFF) & ~0xFFFFu);
-+    sysctl_register_oid(&sysctl__kern_emmc_dma);
-+    sysctl_register_oid(&sysctl__kern_emmc_dma_good);
-+    sysctl_register_oid(&sysctl__kern_emmc_dma_bad);
 +    grp = lck_grp_alloc_init("emmc", LCK_GRP_ATTR_NULL);
 +    disk_lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
 +    if (PE_parse_boot_argn("qemu", &disk_sim, sizeof(disk_sim)) && disk_sim) {
@@ -12024,7 +12021,7 @@
  #endif                          /* BOARD_CONFIG_SC6820I */
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iTilt.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iTilt.cpp
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,226 @@
 +/*
 + * The tilt sensor of the Samsung GT-S7262, a Bosch BMA2x2 on the third I2C bus.
 + *
@@ -12246,10 +12243,6 @@
 +
 +    if (lock || !(lock = IOLockAlloc()))
 +        return;
-+    sysctl_register_oid(&sysctl__kern_tilt_place);
-+    sysctl_register_oid(&sysctl__kern_tilt_x);
-+    sysctl_register_oid(&sysctl__kern_tilt_y);
-+    sysctl_register_oid(&sysctl__kern_tilt_z);
 +    if (kernel_thread_start(run, NULL, &t) == KERN_SUCCESS)
 +        thread_deallocate(t);
 +}
