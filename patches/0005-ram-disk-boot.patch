@@ -3709,7 +3709,7 @@
 +#define FAR(a, b, d) ((a).x > (b).x + (d) || (b).x > (a).x + (d) || (a).y > (b).y + (d) || (b).y > (a).y + (d))
 +
 +/* To be tried on the running phone: how long a quick finger may be gone, in ms, and whether its way is smoothed. */
-+static int bridge_short = 50 /* BRIDGE_SHORT */, touch_smooth = 0;
++static int bridge_short = 10, touch_smooth = 0;
 +SYSCTL_INT(_kern, OID_AUTO, touch_bridge, CTLFLAG_RW, &bridge_short, 0, "");
 +SYSCTL_INT(_kern, OID_AUTO, touch_smooth, CTLFLAG_RW, &touch_smooth, 0, "");
 +
@@ -13524,7 +13524,29 @@
      /*
       * We do not want anything entering sleh_abort recursively.
       */
-@@ -371,6 +789,8 @@
+@@ -196,7 +614,20 @@
+     /*
+      * Panic if it's an alignment fault?
+      */
+-    if ((ifsr == 1) || (dfsr == 1)) {
++    if (ifsr == 1 || (dfsr & 0x40F) == 1) {
++        /* A program's own mistake (ldm, ldrd or a NEON access marked as aligned on an odd address) ends the program, not the phone. */
++        if ((arm_ctx->cpsr & 0x1F) == 0x10 && thread && !ml_at_interrupt_context()) {
++            __abort_count--;
++            ml_set_interrupts_enabled(TRUE);
++            printf("%s[%d]: alignment fault at 0x%08x, pc 0x%08x lr 0x%08x cpsr 0x%08x sp 0x%08x fsr 0x%x\n"
++                   "  r0: 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x\n",
++                   proc_name_address(thread->task->bsd_info), proc_pid(thread->task->bsd_info), dfar, arm_ctx->pc, arm_ctx->lr,
++                   arm_ctx->cpsr, arm_ctx->sp, dfsr, arm_ctx->r[0], arm_ctx->r[1], arm_ctx->r[2], arm_ctx->r[3], arm_ctx->r[4],
++                   arm_ctx->r[5], arm_ctx->r[6], arm_ctx->r[7], arm_ctx->r[8], arm_ctx->r[9], arm_ctx->r[10], arm_ctx->r[11],
++                   arm_ctx->r[12]);
++            doexception(EXC_BAD_ACCESS, 0x101 /* EXC_ARM_DA_ALIGN */, dfar);
++            return;
++        }
+         sleh_fatal_exception(arm_ctx, "sleh_abort: alignment fault");
+     }
+ 
+@@ -371,6 +802,8 @@
                   */
                  assert(get_preemption_level() == 0);
                  __abort_count--;
@@ -13533,7 +13555,7 @@
                  code =
                      vm_fault(map, vm_map_trunc_page(arm_ctx->pc),
                               (VM_PROT_EXECUTE | VM_PROT_READ), FALSE,
-@@ -412,7 +832,7 @@
+@@ -412,7 +845,7 @@
                             arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
                             arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
                      printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -13542,7 +13564,7 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -442,6 +862,8 @@
+@@ -442,6 +875,8 @@
                   */
                  assert(get_preemption_level() == 0);
                  __abort_count--;
@@ -13551,7 +13573,7 @@
                  code =
                      vm_fault(map, vm_map_trunc_page(dfar),
                               (dfsr & 0x800) ? (VM_PROT_READ | VM_PROT_WRITE)
-@@ -471,7 +893,7 @@
+@@ -471,7 +906,7 @@
                             arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
                             arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
                      printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -13560,7 +13582,7 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -589,50 +1011,20 @@
+@@ -589,50 +1024,20 @@
                        arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                        arm_ctx->pc, arm_ctx->cpsr);
      } else if (cpsr == 0x10) {
@@ -13582,11 +13604,11 @@
 -        copyin((uint8_t *) (arm_ctx->pc + thumb_offset), &instruction,
 -               sizeof(uint32_t));
 -        splx(spl);
--
--        /* i should really fix this crap properly........ */
 +        if (!thread->machine.vfp_enable) {
 +            spl_t spl = splhigh();
  
+-        /* i should really fix this crap properly........ */
+-
 -        /*
 -         * Check the instruction encoding to see if it's a coprocessor instruction.
 -         */
@@ -13620,7 +13642,7 @@
              return;
          }
  
-@@ -651,7 +1043,7 @@
+@@ -651,7 +1056,7 @@
                 arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                 arm_ctx->pc, arm_ctx->cpsr);
          printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
