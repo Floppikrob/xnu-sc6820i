@@ -3476,7 +3476,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_gl_core.h
 +++ work/bsd/dev/sc6820i_gl_core.h
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,354 @@
 +/*
 + * The Mali for programs: OpenGL ES. Part of sc6820i_mali.c.
 + *
@@ -3513,7 +3513,6 @@
 +
 +extern void *IOMallocAligned(vm_size_t bytes, vm_size_t align);
 +extern void IOFreeAligned(void *at, vm_size_t bytes);
-+extern void *get_task_pmap(task_t t);
 +
 +static uint32_t gl_now(void) { return (uint32_t) SC6820i_get_timebase(); }
 +
