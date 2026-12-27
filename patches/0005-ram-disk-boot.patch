@@ -1302,7 +1302,7 @@
 +}
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,1123 @@
+@@ -0,0 +1,1127 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN, /dev/ios0 and /dev/ios1 for the SC6820i. Only the last two can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -1993,10 +1993,11 @@
 +SYSCTL_INT(_kern, OID_AUTO, who, CTLFLAG_RW, &SC6820i_who, 0, "");
 +
 +/*
-+ * kern.mark="program address address ...": see SC6820i_marks, up to 128 of them. kern.peek="program address words".
++ * kern.mark="program address address ...": see SC6820i_marks, up to 128 of them, with + in front they are added to
++ * the ones that are there. kern.peek="program address words".
 + * The program's number is decimal, the rest hexadecimal. The answers are in the log.
 + */
-+extern void SC6820i_marks(vm_map_t map, const uint32_t *list, uint32_t n);
++extern void SC6820i_marks(vm_map_t map, const uint32_t *list, uint32_t n, int more);
 +extern void SC6820i_peek(vm_map_t map, uint32_t at, uint32_t n);
 +extern vm_map_t get_task_map_reference(task_t);
 +extern void vm_map_deallocate(vm_map_t);
@@ -2008,11 +2009,14 @@
 +    int e = sysctl_handle_string(oid, arg1, arg1 == peek_text ? sizeof(peek_text) : sizeof(mark_text), req);
 +    const char *p = (const char *) arg1;
 +    uint32_t pid = 0, n = 0;
++    int more;
 +    vm_map_t map;
 +    proc_t who;
 +
 +    if (e || !req->newptr)
 +        return e;
++    if ((more = *p == '+'))
++        p++;
 +    for (; *p >= '0' && *p <= '9'; p++)
 +        pid = pid * 10 + *p - '0';
 +    while (n < 128) {
@@ -2033,7 +2037,7 @@
 +    if (!map)
 +        return ESRCH;
 +    if (arg1 != peek_text)
-+        SC6820i_marks(map, list, n);
++        SC6820i_marks(map, list, n, more);
 +    else if (n)
 +        SC6820i_peek(map, list[0], n > 1 ? list[1] : 8);
 +    vm_map_deallocate(map);
@@ -16069,7 +16073,7 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -549,6 +1060,104 @@
+@@ -549,6 +1060,108 @@
      }
  }
  
@@ -16081,9 +16085,10 @@
 +extern void SC6820i_log(const char *fmt, ...);
 +extern void arm_icache_sync_all(void);
 +extern void arm_dcache_wbinv_range(vaddr_t, vsize_t);
-+#define MARKS 128
++#define MARKS 6000
 +#define MARK 0xDE5C
 +static struct { uint32_t at; uint16_t *place, was, set; } marks[MARKS];
++static uint32_t marked;                         /* how many there are; a call can add to them */
 +
 +/* Where a place of a program lies for the kernel; 0 if it has none. */
 +static uint8_t *place_of(vm_map_t map, uint32_t at)
@@ -16104,30 +16109,33 @@
 +    arm_icache_sync_all();
 +}
 +
-+void SC6820i_marks(vm_map_t map, const uint32_t *list, uint32_t n)
++void SC6820i_marks(vm_map_t map, const uint32_t *list, uint32_t n, int more)
 +{
 +    uint32_t i, bad = 0;
 +
-+    for (i = 0; i < MARKS; i++) {               /* the old ones that nobody came by */
++    for (i = 0; !more && i < marked; i++) {     /* the old ones that nobody came by */
 +        if (marks[i].set && *marks[i].place == MARK)
 +            mark_write(marks[i].place, marks[i].was);
 +        marks[i].set = 0;
 +        marks[i].at = 0;
 +    }
-+    for (i = 0; i < n && i < MARKS; i++) {
++    if (!more)
++        marked = 0;
++    for (i = 0; i < n && marked < MARKS; i++) {
 +        uint16_t *p = (uint16_t *) place_of(map, list[i] & ~1u);
 +
 +        if (!p || *p == MARK) {
 +            bad++;
 +            continue;
 +        }
-+        marks[i].place = p;
-+        marks[i].was = *p;
-+        marks[i].at = list[i] & ~1u;
-+        marks[i].set = 1;
++        marks[marked].place = p;
++        marks[marked].was = *p;
++        marks[marked].at = list[i] & ~1u;
++        marks[marked++].set = 1;
 +        mark_write(p, MARK);
 +    }
-+    SC6820i_log("mark: %u set, %u not", i - bad, bad);
++    if (!more || bad)
++        SC6820i_log("mark: %u set, %u not", i - bad, bad);
 +}
 +
 +void SC6820i_peek(vm_map_t map, uint32_t at, uint32_t n)
@@ -16152,10 +16160,10 @@
 +
 +    if (!(s->cpsr & 0x20))
 +        return 0;
-+    for (i = 0; i < MARKS; i++)
++    for (i = 0; i < marked; i++)
 +        if (marks[i].at && marks[i].at == s->pc)
 +            break;
-+    if (i == MARKS)
++    if (i == marked)
 +        return 0;
 +    if (marks[i].set) {
 +        marks[i].set = 0;
@@ -16174,7 +16182,7 @@
  /**
   * sleh_undef
   *
-@@ -568,6 +1177,7 @@
+@@ -568,6 +1181,7 @@
       * See if the abort was in Kernel or User mode. 
       */
      cpsr = arm_ctx->cpsr & 0x1F;
@@ -16182,7 +16190,7 @@
  
      /*
       * Kernel mode. (ARM Supervisor) 
-@@ -589,50 +1199,23 @@
+@@ -589,50 +1203,23 @@
                        arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                        arm_ctx->pc, arm_ctx->cpsr);
      } else if (cpsr == 0x10) {
@@ -16244,7 +16252,7 @@
              return;
          }
  
-@@ -651,7 +1234,7 @@
+@@ -651,7 +1238,7 @@
                 arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                 arm_ctx->pc, arm_ctx->cpsr);
          printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
