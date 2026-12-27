@@ -4663,7 +4663,7 @@
 +#endif
 --- base4/bsd/dev/sc6820i_usb.c
 +++ work/bsd/dev/sc6820i_usb.c
-@@ -0,0 +1,432 @@
+@@ -0,0 +1,435 @@
 +/*
 + * The cable: the phone shows itself to a computer as an iPhone 3GS, and what the
 + * computer opens through usbmux ends at the ports of this phone. The controller is
@@ -4732,7 +4732,8 @@
 +/*
 + * On 2026-12-27 the thread went to sleep in one of the calls below and never woke
 + * up, while both computers' programs were loading; the cable was dead until the
-+ * next start. So another thread looks after it: it says where the first one is
++ * next start. That was a deadlock of the shell's socket, see sowakeup(). In case
++ * there is one more, another thread looks after it: it says where the first one is
 + * stuck and puts a new one in its place. Should the first one ever come back, it
 + * finds that it is no longer the owner and stays out of the way.
 + */
@@ -4755,7 +4756,9 @@
 +    thread_wakeup((event_t) &usb_event);
 +}
 +
-+static void usb_upcall(__unused socket_t so, __unused void *cookie, __unused int wait) { usb_wake(); }
++/* Called with the socket's lock held, see sowakeup(): nothing here may touch a socket. */
++void SC6820i_usb_upcall(socket_t so, void *cookie, int wait);
++void SC6820i_usb_upcall(__unused socket_t so, __unused void *cookie, __unused int wait) { usb_wake(); }
 +
 +static int m_open(int s, uint16_t port)
 +{
@@ -4767,7 +4770,7 @@
 +    usb_sock[s].so = NULL;
 +    usb_sock[s].local = local;
 +    GO(s, "open");
-+    if ((e = sock_socket(local ? PF_LOCAL : PF_INET, SOCK_STREAM, 0, usb_upcall, NULL, &usb_sock[s].so))) {
++    if ((e = sock_socket(local ? PF_LOCAL : PF_INET, SOCK_STREAM, 0, SC6820i_usb_upcall, NULL, &usb_sock[s].so))) {
 +        U_LOG("usb: no socket, error %d", e);
 +        usb_sock[s].so = NULL;
 +        return -1;
@@ -8113,6 +8116,39 @@
 +440	AUE_NULL	ALL	{ int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, user_addr_t buffer, size_t buffersize) NO_SYSCALL_STUB; }
 +441	AUE_OPEN_RWTC	ALL	{ int guarded_open_np(user_addr_t path, user_addr_t guard, u_int guardflags, int flags, int mode) NO_SYSCALL_STUB; }
 +442	AUE_CLOSE	ALL	{ int guarded_close_np(int fd, user_addr_t guard) NO_SYSCALL_STUB; }
+--- base4/bsd/kern/uipc_socket2.c
++++ work/bsd/kern/uipc_socket2.c
+@@ -559,6 +559,10 @@
+ 	}
+ }
+ 
++#ifdef BOARD_CONFIG_SC6820I
++extern void SC6820i_usb_upcall(struct socket *so, caddr_t cookie, int wait);
++#endif
++
+ /*
+  * Wakeup processes waiting on a socket buffer.
+  * Do asynchronous notification via SIGIO
+@@ -593,6 +597,19 @@
+ 
+ 		so_upcall = so->so_upcall;
+ 		so_upcallarg = so->so_upcallarg;
++#ifdef BOARD_CONFIG_SC6820I
++		/*
++		 * A writer to a local socket is here with the locks of both
++		 * ends. Giving this one up and taking it again is out of
++		 * order when the other end has the higher address: a reader
++		 * that slips in then waits for that end, and we for the
++		 * reader, for ever. The cable's upcall takes no lock.
++		 */
++		if (so_upcall == SC6820i_usb_upcall) {
++			(*so_upcall)(so, so_upcallarg, M_DONTWAIT);
++			return;
++		}
++#endif
+ 		/* Let close know that we're about to do an upcall */
+ 		so->so_upcallusecount++;
+ 
 --- base4/bsd/sys/spawn_internal.h
 +++ work/bsd/sys/spawn_internal.h
 @@ -54,6 +54,7 @@
