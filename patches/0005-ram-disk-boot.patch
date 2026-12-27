@@ -10376,7 +10376,7 @@
 +#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
-@@ -0,0 +1,1178 @@
+@@ -0,0 +1,1180 @@
 +/*
 + * What iOS 6 needs to show something on the Samsung GT-S7262:
 + *
@@ -11090,6 +11090,7 @@
 +
 +/* ---- The screen. ---- */
 +
++extern "C" { extern volatile uint32_t SC6820i_frame_at; void SC6820i_pause(uint32_t us); }
 +extern "C" { extern volatile uint32_t SC6820i_finger[4]; volatile uint32_t SC6820i_refresh, SC6820i_refresh_at; }
 +
 +/* What the library sends for a frame. Layers it did not touch keep what they had. */
@@ -11274,7 +11275,8 @@
 +        static uint32_t before, late[4], worst, told;
 +        uint32_t gap = t[2] - before;
 +
-+        before = t[2];
++        before = SC6820i_frame_at = t[2];
++        SC6820i_pause(gap > 42000 && gap < 400000 && told < 400 ? gap : 0);
 +        if (gap < 400000) {
 +            late[0] += gap > 25000 && gap <= 42000;
 +            late[1] += gap > 42000 && gap <= 75000;
@@ -14259,7 +14261,7 @@
  void sleh_fatal_exception(abort_information_context_t * arm_ctx, char *message)
  {
      debug_mode = TRUE;
-@@ -161,6 +167,420 @@
+@@ -161,6 +167,488 @@
   * Handle prefetch and data aborts. (EXC_BAD_ACCESS IS NOT HERE YET)
   */
  static int __abort_count = 0;
@@ -14439,6 +14441,8 @@
 +
 +/* The same since the last line of the pulse: ticks, idle ones, and those of the programs with a low number. */
 +static uint32_t pulse_all, pulse_idle, pulse_kernel, pulse_by[128];
++static void SC6820i_sample_all(arm_saved_state_t *regs, int user, int pid);
++extern int snprintf(char *, size_t, const char *, ...);
 +
 +/* Since the last call: page faults, those that wanted an empty page, those that copied one, and pages read in. */
 +void SC6820i_faults(uint32_t *out)
@@ -14474,11 +14478,77 @@
 +    ml_set_interrupts_enabled(s);
 +}
 +
++/*
++ * Where the time goes while a frame stands too long: from 20 ms on each tick is kept, and when the next frame comes
++ * the display's driver asks for the account.
++ */
++volatile uint32_t SC6820i_frame_at;
++static struct { int pid; uint32_t pc, lr; } wait_tick[96];
++static volatile uint32_t wait_ticks;
++static uint32_t wait_was[4];
++
++void SC6820i_pause(uint32_t us)
++{
++    static struct { int pid; uint32_t pc, lr, n; } top[96];
++    vm_statistics64_t v = &PROCESSOR_DATA(current_processor(), vm_stat);
++    uint32_t now[4] = { (uint32_t) v->faults, (uint32_t) v->zero_fill_count, (uint32_t) v->cow_faults, (uint32_t) v->pageins };
++    uint32_t n = wait_ticks, i, k, kinds = 0, idle = 0, w;
++    char text[230];
++
++    if (us) {
++        for (i = 0; i < n; i++) {
++            if (wait_tick[i].pid < 0) {
++                idle++;
++                continue;
++            }
++            for (k = 0; k < kinds && (top[k].pid != wait_tick[i].pid || top[k].pc != wait_tick[i].pc); k++)
++                continue;
++            if (k == kinds) {
++                top[kinds].pid = wait_tick[i].pid;
++                top[kinds].pc = wait_tick[i].pc;
++                top[kinds].lr = wait_tick[i].lr;
++                top[kinds++].n = 0;
++            }
++            top[k].n++;
++        }
++        w = snprintf(text, sizeof(text), "PAUSE %u ms: %u ticks, idle %u; faults %u empty %u copied %u read %u;", us / 1000, n, idle,
++                     now[0] - wait_was[0], now[1] - wait_was[1], now[2] - wait_was[2], now[3] - wait_was[3]);
++        for (i = 0; i < 6 && w < sizeof(text) - 32; i++) {
++            uint32_t m = 0;
++
++            for (k = 1; k < kinds; k++)
++                if (top[k].n > top[m].n)
++                    m = k;
++            if (m >= kinds || !top[m].n)
++                break;
++            w += snprintf(text + w, sizeof(text) - w, " %d:%x<%x %u", top[m].pid, top[m].pc, top[m].lr, top[m].n);
++            top[m].n = 0;
++        }
++        SC6820i_log("%s", text);
++    }
++    for (i = 0; i < 4; i++)
++        wait_was[i] = now[i];
++    wait_ticks = 0;
++}
++
 +void SC6820i_sample(arm_saved_state_t *regs)
 +{
 +    thread_t thread = current_thread();
 +    void *p = thread->task ? thread->task->bsd_info : NULL;
 +    int user = (regs->cpsr & 0x1F) == 0x10, pid = p ? proc_pid(p) : 0;
++
++    if (wait_ticks < 96 && (uint32_t) SC6820i_get_timebase() - SC6820i_frame_at - 20000 < 400000) {
++        wait_tick[wait_ticks].pid = thread->state & TH_IDLE ? -1 : pid;
++        wait_tick[wait_ticks].pc = user ? regs->pc & ~127u : regs->pc & ~63u;
++        wait_tick[wait_ticks].lr = regs->lr;
++        wait_ticks++;
++    }
++    SC6820i_sample_all(regs, user, pid);
++}
++
++static void SC6820i_sample_all(arm_saved_state_t *regs, int user, int pid)
++{
++    thread_t thread = current_thread();
 +    uint32_t pc = user ? regs->pc & ~255u : regs->pc & ~63u, h = ((pc >> 6) * 2654435761u + pid * 40503u) >> 22, i;
 +
 +    spots_all++;
@@ -14680,7 +14750,7 @@
  void sleh_abort(void *context, int reason)
  {
      uint32_t dfsr = 0, dfar = 0, ifsr = 0, ifar = 0, cpsr, exception_type =
-@@ -185,6 +605,11 @@
+@@ -185,6 +673,11 @@
          sleh_fatal_exception(arm_ctx, "sleh_abort: weird abort");
      }
  
@@ -14692,7 +14762,7 @@
      /*
       * We do not want anything entering sleh_abort recursively.
       */
-@@ -196,7 +621,20 @@
+@@ -196,7 +689,20 @@
      /*
       * Panic if it's an alignment fault?
       */
@@ -14714,7 +14784,7 @@
          sleh_fatal_exception(arm_ctx, "sleh_abort: alignment fault");
      }
  
-@@ -371,6 +809,8 @@
+@@ -371,6 +877,8 @@
                   */
                  assert(get_preemption_level() == 0);
                  __abort_count--;
@@ -14723,7 +14793,7 @@
                  code =
                      vm_fault(map, vm_map_trunc_page(arm_ctx->pc),
                               (VM_PROT_EXECUTE | VM_PROT_READ), FALSE,
-@@ -412,7 +852,7 @@
+@@ -412,7 +920,7 @@
                             arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
                             arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
                      printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -14732,7 +14802,7 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -442,6 +882,8 @@
+@@ -442,6 +950,8 @@
                   */
                  assert(get_preemption_level() == 0);
                  __abort_count--;
@@ -14741,7 +14811,7 @@
                  code =
                      vm_fault(map, vm_map_trunc_page(dfar),
                               (dfsr & 0x800) ? (VM_PROT_READ | VM_PROT_WRITE)
-@@ -471,7 +913,7 @@
+@@ -471,7 +981,7 @@
                             arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
                             arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
                      printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -14750,7 +14820,7 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -568,6 +1010,7 @@
+@@ -568,6 +1078,7 @@
       * See if the abort was in Kernel or User mode. 
       */
      cpsr = arm_ctx->cpsr & 0x1F;
@@ -14758,7 +14828,7 @@
  
      /*
       * Kernel mode. (ARM Supervisor) 
-@@ -589,50 +1032,20 @@
+@@ -589,50 +1100,20 @@
                        arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                        arm_ctx->pc, arm_ctx->cpsr);
      } else if (cpsr == 0x10) {
@@ -14768,13 +14838,10 @@
 -         * Get the current thread map. 
 -         */
 -        map = thread->map;
-+        vm_map_t map = thread->map;
- 
-         /*
+-
+-        /*
 -         * Get the current instruction. Do not let the pmaps change.
-+         * VFP and NEON are off until a thread uses them. Turn them on and run
-+         * the instruction again; if they were already on, it is really undefined.
-          */
+-         */
 -        spl_t spl = splhigh();
 -        thumb_offset = (arm_ctx->cpsr & (1 << 5)) ? 1 : 0;
 -        copyin((uint8_t *) (arm_ctx->pc + thumb_offset), &instruction,
@@ -14782,14 +14849,17 @@
 -        splx(spl);
 -
 -        /* i should really fix this crap properly........ */
++        vm_map_t map = thread->map;
+ 
+         /*
+-         * Check the instruction encoding to see if it's a coprocessor instruction.
++         * VFP and NEON are off until a thread uses them. Turn them on and run
++         * the instruction again; if they were already on, it is really undefined.
+          */
+-        instruction = OSSwapInt32(instruction);
 +        if (!thread->machine.vfp_enable) {
 +            spl_t spl = splhigh();
  
--        /*
--         * Check the instruction encoding to see if it's a coprocessor instruction.
--         */
--        instruction = OSSwapInt32(instruction);
--
 -        /*
 -         * dyld's faulting one. I really just need to redo all of the VFP detection
 -         * code, which will happen one day... I just hate myself for this.
@@ -14818,7 +14888,7 @@
              return;
          }
  
-@@ -651,7 +1064,7 @@
+@@ -651,7 +1132,7 @@
                 arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                 arm_ctx->pc, arm_ctx->cpsr);
          printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
