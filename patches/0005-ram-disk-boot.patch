@@ -262,7 +262,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_bt.c
 +++ work/bsd/dev/sc6820i_bt.c
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,507 @@
 +/*
 + * Bluetooth of the Samsung GT-S7262: the same BCM4330 as the Wi-Fi, but on the first serial port. iOS's own
 + * programs do everything above the port: BlueTool loads the chip's program, BTServer is the Bluetooth itself.
@@ -748,6 +748,28 @@
 +}
 +
 +#endif /* BOARD_CONFIG_SC6820I */
++
++/* kern.sound_control="vlme 0 4": one more control for the sound service: its kind, 1 for what comes in, its number. */
++extern int SC6820i_sound_control(uint32_t kind, uint32_t in, uint32_t element);
++
++static int sound_control(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++    char s[32] = "";
++    uint32_t v[2] = { 0, 0 }, i, at = 4;
++    int e;
++
++    if ((e = sysctl_handle_string(oidp, s, sizeof(s), req)) || !req->newptr)
++        return e;
++    for (i = 0; i < 2; i++) {
++        while (s[at] == ' ')
++            at++;
++        while (s[at] >= '0' && s[at] <= '9')
++            v[i] = v[i] * 10 + (uint32_t) (s[at++] - '0');
++    }
++    return SC6820i_sound_control((uint32_t) s[0] << 24 | (uint32_t) s[1] << 16 | (uint32_t) s[2] << 8 | (uint32_t) s[3], v[0], v[1]) ? EINVAL : 0;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sound_control, CTLTYPE_STRING | CTLFLAG_RW, 0, 0, sound_control, "A", "");
 --- base4/bsd/dev/sc6820i_cam.c
 +++ work/bsd/dev/sc6820i_cam.c
 @@ -0,0 +1,154 @@
@@ -9778,7 +9800,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,1175 @@
+@@ -0,0 +1,1203 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -9848,7 +9870,7 @@
 +/* What iOS reads while it plays: when the ring last came to its start. It writes its own places behind that. */
 +struct status { uint64_t sample, host, seed, readHead, writeHead; };
 +
-+enum { kVolume = 1, kMute = 2, kSource = 3, kInVolume = 4, kInMute = 5, kInSource = 6, kReceiver = 7, kDeepMute = 8, kControls = 9,
++enum { kVolume = 1, kMute = 2, kSource = 3, kInVolume = 4, kInMute = 5, kInSource = 6, kReceiver = 7, kDeepMute = 8, kMaster = 9, kExtra = 10, kControls = 32,
 +       /* iOS knows each output by the number of its volume: without number 4 there is no loudspeaker for it. */
 +       kReceiverElement = 3, kSpeakerElement = 4,
 +       kCreep = 8000,                                           /* nanoseconds in 20 ms */
@@ -10746,6 +10768,9 @@
 +    one->release();
 +}
 +
++static struct extra { uint32_t kind, element; bool in; } wished[16];
++static uint32_t extras;
++
 +void SC6820iAudio::describe(void)
 +{
 +    static const struct choice out[] = {
@@ -10783,11 +10808,35 @@
 +    add(a, volume(kInVolume, other[kInVolume], true, 0));
 +    add(a, controlled(kInMute, 'mute', 'togl', 0, true));
 +    add(a, chooser(kInSource, other[kInSource], in, sizeof(in) / sizeof(in[0]), true));
++    add(a, volume(kMaster, other[kMaster], false, 0));           /* as on an iPod touch */
++    for (uint32_t i = kExtra; i < kExtra + extras; i++) {
++        const struct extra *x = &wished[i - kExtra];
++
++        if (x->kind == 'vlme')
++            add(a, volume(i, other[i], x->in, x->element));
++        else if (x->kind == 'dsrc')
++            add(a, chooser(i, other[i], out, sizeof(out) / sizeof(out[0]), x->in));
++        else
++            add(a, controlled(i, x->kind, 'togl', other[i], x->in, x->element));
++    }
 +    setProperty("controls", a);
 +    a->release();
 +}
 +
 +static SC6820iAudio *gAudio;
++
++/* One more control for iOS, which sees it when the sound service starts again: what kind, for what comes in or goes out, which number. */
++extern "C" int SC6820i_sound_control(uint32_t kind, uint32_t in, uint32_t element)
++{
++    if (!gAudio || extras >= sizeof(wished) / sizeof(wished[0]))
++        return -1;
++    wished[extras].kind = kind;
++    wished[extras].in = in != 0;
++    wished[extras].element = element;
++    extras++;
++    gAudio->describe();
++    return 0;
++}
 +
 +extern "C" vm_offset_t pmap_extract(pmap_t pmap, vm_offset_t virt);
 +
@@ -10844,6 +10893,7 @@
 +    other[kSource] = 'ispk';
 +    other[kInVolume] = 50;
 +    other[kReceiver] = 50;
++    other[kMaster] = kSteps;
 +    other[kInSource] = 'imic';
 +    bzero(silence->getBytesNoCopy(), kRingSize);
 +    describe();
