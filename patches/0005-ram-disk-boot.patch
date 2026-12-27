@@ -4345,7 +4345,7 @@
 +#endif
 --- base4/bsd/dev/sc6820i_usb.c
 +++ work/bsd/dev/sc6820i_usb.c
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,350 @@
 +/*
 + * The cable: the phone shows itself to a computer as an iPhone 3GS, and what the
 + * computer opens through usbmux ends at the ports of this phone. The controller is
@@ -4388,8 +4388,8 @@
 +
 +#define U_LOG(...)      do { printf(__VA_ARGS__); printf("\n"); } while (0)
 +
-+static uint32_t u_rd(uint32_t off) { return REG(usb_base + off); }
-+static void u_wr(uint32_t off, uint32_t v) { REG(usb_base + off) = v; __asm__ volatile("dsb"); }
++static uint32_t u_rd(uint32_t off) { return usb_base ? REG(usb_base + off) : 0; }     /* none in the simulation */
++static void u_wr(uint32_t off, uint32_t v) { if (usb_base) { REG(usb_base + off) = v; __asm__ volatile("dsb"); } }
 +static uint64_t u_us(void) { return SC6820i_get_timebase(); }
 +static void usb_took(int pipe, const uint8_t *p, uint32_t n);
 +
@@ -4625,18 +4625,72 @@
 +    }
 +}
 +
++/*
++ * The simulation has no controller. The computer's part is played here: its
++ * packets go in where the controller would bring them, and what is answered is
++ * looked at in the place from which it would be sent.
++ */
++static uint32_t sim_say(uint32_t port, uint32_t seq, uint32_t ack, uint32_t flags)
++{
++    uint8_t p[36];
++    int i;
++
++    bzero(p, sizeof(p));
++    p32(p, 6);
++    p32(p + 4, sizeof(p));
++    p32(p + 8, 0xFEEDFACE);
++    p16(p + 16, 40000);
++    p16(p + 18, port);
++    p32(p + 20, seq);
++    p32(p + 24, ack);
++    p[28] = 5 << 4;
++    p[29] = (uint8_t) flags;
++    p16(p + 30, 0x100);
++    usb_took(0, p, sizeof(p));
++    bzero(mux.tx, 64);
++    for (i = 0; i < 100 && !usb_pipe[0].tx_busy; i++) {
++        (void) mux_work(0);
++        IOSleep(10);
++    }
++    usb_pipe[0].tx_busy = usb_pipe[0].tx_left = 0;
++    return mux.tx[29];
++}
++
++static void usb_sim(__unused void *arg, __unused wait_result_t w)
++{
++    uint8_t hello[20] = { 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 2 };
++    uint32_t closed, lockdown, bye, i;
++
++    IOSleep(12000);                             /* until launchd has its sockets, or not */
++    usb_took(0, hello, sizeof(hello));
++    (void) mux_work(0);
++    usb_pipe[0].tx_busy = usb_pipe[0].tx_left = 0;
++    closed = sim_say(9, 0, 0, T_SYN);
++    lockdown = sim_say(62078, 0, 0, T_SYN);
++    for (i = 0; i < MUX_SLOTS && mux_slot[i].state == MUX_FREE; i++)
++        continue;
++    bye = sim_say(62078, 1, 1, T_RST);
++    printf("usb: simulated computer: port 9 answers %02x, 62078 %02x, after the end %02x\n", closed, lockdown, bye);
++    printf("%s\n", mux.version == 2 && closed == (T_RST | T_ACK) ? "USB PORTS OK" : "USB PORTS FAILED");
++}
++
 +void SC6820i_usb_init(void)
 +{
 +    thread_t thread;
 +    int sim;
 +
-+    if (usb_base || (PE_parse_boot_argn("qemu", &sim, sizeof(sim)) && sim))
++    if (usb_base)
 +        return;
++    if (PE_parse_boot_argn("qemu", &sim, sizeof(sim)) && sim) {     /* no controller there: only the way to the ports */
++        usb.config = 1;
++        usb.up = 1;
++        usb.mps = 512;
++        if (kernel_thread_start(usb_sim, NULL, &thread) == KERN_SUCCESS)
++            thread_deallocate(thread);
++        return;
++    }
 +    usb_base = ml_io_map(0x20300000, 0x10000);
 +    strlcpy(usb.serial, "0000000000000000000000000000000000007262", sizeof(usb.serial));
-+    sysctl_register_oid(&sysctl__kern_usb_serial);
-+    sysctl_register_oid(&sysctl__kern_usb_again);
-+    sysctl_register_oid(&sysctl__kern_stay);
 +    if (kernel_thread_start(usb_thread, NULL, &thread) == KERN_SUCCESS)
 +        thread_deallocate(thread);
 +}
