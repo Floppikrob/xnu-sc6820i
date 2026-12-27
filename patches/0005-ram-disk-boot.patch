@@ -3428,7 +3428,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
-@@ -0,0 +1,498 @@
+@@ -0,0 +1,523 @@
 +/*
 + * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
 + * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
@@ -3657,48 +3657,73 @@
 +}
 +
 +/*
-+ * The panel loses a finger that moves fast for a moment, and one drag becomes
-+ * two. So a finger counts as lifted only after 60 ms without a sign of it; one
-+ * that comes back far away is another touch, though. A finger that has rested is
-+ * also lost at times: it gets 150 ms.
++ * The panel loses a finger for a moment, one that moves fast and one that rests
++ * as well; one drag becomes two, and an icon that is held is opened. So a finger
++ * counts as lifted only after 60 ms without a sign of it. One that has stayed in
++ * its place for longer than a tap gets 260 ms, and has to come back near there.
++ * One that comes back far away is another touch.
 + */
++#define BRIDGE_TAP      15              /* looks, 10 ms each: until then it may be a tap */
++#define BRIDGE_SHORT    5
++#define BRIDGE_LONG     25
++
 +static void bridge(struct zt_state *is)
 +{
-+    static struct zt_finger last[ZT_FINGERS];
-+    static uint32_t gone[ZT_FINGERS], held[ZT_FINGERS], lost[ZT_FINGERS], bridged, shown;
-+    static struct zt_finger first[ZT_FINGERS];
++    static struct zt_finger last[ZT_FINGERS], first[ZT_FINGERS];
++    static struct { uint32_t gone, held, looks, lost, longest, errors, thin, wide; uint16_t status, sub; } t[ZT_FINGERS];
++    static uint32_t shown;
 +    int i;
 +
 +    for (i = 0; i < ZT_FINGERS; i++) {
 +#define FAR(a, b, d) ((a).x > (b).x + (d) || (b).x > (a).x + (d) || (a).y > (b).y + (d) || (b).y > (a).y + (d))
-+        if (is->finger[i].down && last[i].down && gone[i] && FAR(is->finger[i], last[i], 130)) {
++        int over = 0;
++
++        if (is->finger[i].down && last[i].down && t[i].gone
++            && FAR(is->finger[i], last[i], t[i].gone > BRIDGE_SHORT ? 40 : 130)) {
 +            is->finger[i].down = 0;                     /* lifted now; the new one comes with the next look */
-+            last[i].down = 0;
-+            gone[i] = 0;
++            over = 1;
 +        } else if (is->finger[i].down) {
-+            if (!last[i].down || FAR(is->finger[i], first[i], 16)) {
++            if (!last[i].down) {
++                bzero(&t[i], sizeof(t[i]));
++                t[i].errors = zt.errors;
++                t[i].thin = 0xFFFF;
 +                first[i] = is->finger[i];
-+                held[i] = lost[i] = 0;
-+            } else if (++held[i] == 60 && shown < 60) {
-+                shown++;
-+                printf("touch0: finger %d rests at %d,%d, lost %u times\n", i, is->finger[i].x, is->finger[i].y, lost[i]);
++            } else if (FAR(is->finger[i], first[i], 24)) {
++                first[i] = is->finger[i];
++                t[i].held = 0;
++            } else
++                t[i].held++;
++            t[i].looks++;
++            if (t[i].gone) {
++                t[i].lost++;
++                if (t[i].gone > t[i].longest)
++                    t[i].longest = t[i].gone;
++                t[i].gone = 0;
 +            }
-+            if (last[i].down && gone[i])
-+                lost[i]++;
-+            if (last[i].down && gone[i] && ++bridged <= 40)
-+                printf("touch0: gap of %u polls, %d,%d to %d,%d\n", gone[i], last[i].x, last[i].y, is->finger[i].x,
-+                       is->finger[i].y);
-+            gone[i] = 0;
++            if (is->finger[i].width < t[i].thin)
++                t[i].thin = is->finger[i].width;
++            if (is->finger[i].width > t[i].wide)
++                t[i].wide = is->finger[i].width;
 +            last[i] = is->finger[i];
 +        } else if (last[i].down) {
-+            if (++gone[i] <= (held[i] > 40 ? 15u : 5u))
-+                is->finger[i] = last[i];
-+            else {
-+                if (held[i] >= 60 && shown < 60)
-+                    printf("touch0: finger %d rested %u ms\n", i, held[i] * 10);
-+                gone[i] = 0;
-+                last[i].down = 0;
++            if (!t[i].gone) {
++                t[i].status = zt.status;
++                t[i].sub = zt.sub[i];
 +            }
++            if (++t[i].gone <= (t[i].held > BRIDGE_TAP ? BRIDGE_LONG : BRIDGE_SHORT))
++                is->finger[i] = last[i];
++            else
++                over = 1;
++        }
++        if (over) {
++            last[i].down = 0;
++            if (shown < 200) {
++                shown++;
++                printf("touch0: touch %d at %d,%d for %u ms, still %u ms, lost %u times up to %u ms, width %u to %u, end %x/%x, %u errors\n",
++                       i, last[i].x, last[i].y, t[i].looks * 10, t[i].held * 10, t[i].lost, t[i].longest * 10, t[i].thin,
++                       t[i].wide, t[i].status, t[i].sub, zt.errors - t[i].errors);
++            }
++            t[i].gone = 0;
 +        }
 +    }
 +}
@@ -3929,7 +3954,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch_core.h
 +++ work/bsd/dev/sc6820i_touch_core.h
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,315 @@
 +/*
 + * Zinitix BT4xx touch controller on the Spreadtrum I2C block: polled, no interrupt.
 + *
@@ -3984,6 +4009,7 @@
 +static struct {
 +    uint16_t chip, hw_id, firmware, use_sum;
 +    uint32_t errors;
++    uint16_t status, sub[ZT_FINGERS];   /* of the last report, for the log */
 +} zt;
 +
 +static void touch_delay(uint32_t us)
@@ -4225,10 +4251,12 @@
 +        if (icons & (1u << (8 + i)))
 +            s->buttons &= ~(1u << i);
 +    }
++    zt.status = status;
 +    for (i = 0; i < ZT_FINGERS; i++) {
 +        const uint8_t *c = b + 4 + i * 6;
 +        uint16_t x = (uint16_t)(c[0] | c[1] << 8), y = (uint16_t)(c[2] | c[3] << 8);
 +
++        zt.sub[i] = c[5];
 +        if (!(status & ZT_ST_EXIST) || !(c[5] & 1) || (status & ZT_ST_ICON)) {
 +            s->finger[i].down = 0;
 +            continue;
