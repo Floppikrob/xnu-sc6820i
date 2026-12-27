@@ -15283,7 +15283,15 @@
 +    bx      lr
 --- base4/osfmk/arm/bcopyinout.s
 +++ work/osfmk/arm/bcopyinout.s
-@@ -1038,7 +1038,7 @@
+@@ -1015,6 +1015,7 @@
+ 	mov	r1, #0x00000000
+ 	str	r1, [r4, TH_RECOVER]
+ 	RESTORE_REGS
++	mov	r0, #0xE    /* EFAULT; r0 was the address, and an address of 0 looked like success */
+     bx      lr
+ 
+ copyio_kernel:
+@@ -1038,7 +1039,7 @@
      subs    r2, r2, #2
      ldrb    r3, [r0], #1
      ldrbpl  r12, [r0], #1
