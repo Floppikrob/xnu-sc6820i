@@ -4168,7 +4168,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch_core.h
 +++ work/bsd/dev/sc6820i_touch_core.h
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,391 @@
 +/*
 + * Zinitix BT4xx touch controller on the Spreadtrum I2C block: polled, no interrupt.
 + *
@@ -4228,7 +4228,7 @@
 +    uint16_t chip, hw_id, firmware, use_sum;
 +    uint32_t errors;
 +    uint16_t status, sub[ZT_FINGERS];   /* of the last report, for the log */
-+    uint16_t mode, columns, rows;
++    uint16_t mode, columns, rows, fresh; /* fresh: looks to throw away, what comes first after a change of mode is rubbish */
 +    uint16_t whole;                     /* what is read of the map: 0 nothing, 1 all (11 ms), 2 only the fingers behind it, 3 its first place */
 +    uint32_t maps;                      /* how many have been read */
 +} zt;
@@ -4487,6 +4487,7 @@
 +        (void) zt_write(0x007F, 100);
 +    zt.mode = mode;
 +    zt.whole = mode ? whole : 0;
++    zt.fresh = mode ? 2 : 0;
 +    return zt_command(ZT_CLEAR_INT);
 +}
 +
@@ -4521,6 +4522,12 @@
 +        e = -5;
 +    if (!e && (status & ZT_ST_ICON))
 +        e = zt_read16(ZT_ICONS, &icons);
++    if (zt.mode && zt.fresh && (!e || e == -5 || e == -7)) {
++        zt.fresh--;
++        return zt_command(ZT_CLEAR_INT);
++    }
++    if (zt.mode && (e == -5 || e == -7))
++        (void) zt_command(ZT_CLEAR_INT);    /* or the chip shows the same rubbish for ever */
 +    if (e)
 +        return e;                       /* the line stays low, so the next poll tries again */
 +    if ((e = zt_command(ZT_CLEAR_INT)))

@@ -58,9 +58,13 @@ int main(void) {
     report(0x8000, 0, 0, 0, 0, 0, 0, 0x0002); CHECK(zt_poll(&s, 480, 800) == 1 && s.buttons == 2);
     report(0x8000, 0, 0, 0, 0, 0, 0, 0x0200); CHECK(zt_poll(&s, 480, 800) == 1 && s.buttons == 0);
     report(0, 0, 0, 0, 0, 0, 0, 0); CHECK(zt_poll(&s, 480, 800) == 0 && !line);
-    mem[0x60] = 19; mem[0x61] = 10; CHECK(!zt_set_mode(3, 0) && mem[0x10] == 3 && zt_write(0x10, 7) == -3);
+    mem[0x60] = 19; mem[0x61] = 10; CHECK(!zt_set_mode(3, 0) && mem[0x10] == 3 && zt_write(0x10, 7) == -3 && zt.fresh == 2); zt.fresh = 0;
     report(0x0803, 111, 222, 3, 0, 0, 0, 0); CHECK(zt_poll(&s, 480, 800) == 1 && !line && s.finger[0].x == 111 && !zt.maps);
-    CHECK(!zt_set_mode(3, 1)); for (int i = 0; i < 8; i++) mem[0x200 + 190 + i] = mem[0x80 + i]; mem[0x200 + 192] = 333; line = 1;
+    CHECK(!zt_set_mode(3, 1));
+    /* rubbish first: thrown away, answered, and the state stays */
+    for (int i = 0; i < 2; i++) { mem[0x200 + 190] = 0xFFFF; line = 1; CHECK(!zt_poll(&s, 480, 800) && !line && s.finger[0].x == 111); }
+    line = 1; CHECK(zt_poll(&s, 480, 800) == -5 && !line && s.finger[0].x == 111 && !zt.fresh); zt.maps = 0;
+    for (int i = 0; i < 8; i++) mem[0x200 + 190 + i] = mem[0x80 + i]; mem[0x200 + 192] = 333; line = 1;
     CHECK(zt_poll(&s, 480, 800) == 1 && !line && s.finger[0].x == 333 && zt.maps == 1);
     zt.whole = 2; line = 1; mem[0x200 + 192] = 334; CHECK(zt_poll(&s, 480, 800) == 1 && !line && s.finger[0].x == 334);
     zt.whole = 3; line = 1; mem[0x82] = 112; CHECK(zt_poll(&s, 480, 800) == 1 && !line && s.finger[0].x == 112); CHECK(!zt_set_mode(0, 0) && !zt.whole);
