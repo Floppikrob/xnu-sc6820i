@@ -3447,7 +3447,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
-@@ -0,0 +1,691 @@
+@@ -0,0 +1,693 @@
 +/*
 + * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
 + * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
@@ -3823,6 +3823,9 @@
 +    return 1;
 +}
 +
++/* How the map is read, see touch_ask below. 0: the chip stays in its ordinary mode. */
++static uint32_t map_lines, held_kind, held_lazy, always;
++
 +/* Power, pins and clocks that Linux would have set up; then the chip itself. */
 +static int touch_start(void)
 +{
@@ -3879,7 +3882,6 @@
 +static int touch_go;
 +SYSCTL_STRING(_kern, OID_AUTO, touch_ask, CTLFLAG_RW, touch_ask, sizeof(touch_ask), "");
 +SYSCTL_INT(_kern, OID_AUTO, touch_go, CTLFLAG_RW, &touch_go, 0, "");
-+static uint32_t map_lines, held_kind, held_lazy, always;
 +
 +static uint32_t number(const char **p)
 +{
