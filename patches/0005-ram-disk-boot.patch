@@ -5225,7 +5225,7 @@
 +#define T_RST           4
 +#define T_ACK           16
 +
-+enum { M_FREE, M_OPENING, M_ON };
++enum { MUX_FREE, MUX_OPENING, MUX_ON };
 +
 +static struct {
 +    int state, tell, reset, ending;             /* tell: an acknowledgement is due; ending: the computer has said its last */
@@ -5256,9 +5256,9 @@
 +
 +static void mux_drop(int i)
 +{
-+    if (mux_slot[i].state != M_FREE)
++    if (mux_slot[i].state != MUX_FREE)
 +        m_close(M_SLOT(i));
-+    mux_slot[i].state = M_FREE;
++    mux_slot[i].state = MUX_FREE;
 +    mux_slot[i].reset = mux_slot[i].tell = 0;
 +}
 +
@@ -5323,13 +5323,13 @@
 +    seq = g32(t + 4);
 +    flags = t[13];
 +    for (i = 0; i < MUX_SLOTS; i++)
-+        if (mux_slot[i].state == M_FREE) {
++        if (mux_slot[i].state == MUX_FREE) {
 +            if (empty < 0)
 +                empty = (int) i;
 +        } else if (mux_slot[i].theirs == theirs && mux_slot[i].port == port)
 +            slot = (int) i;
 +    if (flags & T_RST) {
-+        if (slot >= 0 && mux_slot[slot].state == M_ON && mux_slot[slot].in != mux_slot[slot].out)
++        if (slot >= 0 && mux_slot[slot].state == MUX_ON && mux_slot[slot].in != mux_slot[slot].out)
 +            mux_slot[slot].ending = 1;          /* what came before this still goes to the port */
 +        else if (slot >= 0)
 +            mux_drop(slot);
@@ -5349,7 +5349,7 @@
 +            mux_slot[slot].ack = seq + 1;
 +            mux_slot[slot].window = g16(t + 14) << 8;
 +            if (room && !m_open(M_SLOT(slot), (uint16_t) port)) {
-+                mux_slot[slot].state = M_OPENING;
++                mux_slot[slot].state = MUX_OPENING;
 +                mux.opened++;
 +                if (mux.opened <= 40)
 +                    U_LOG("usb: the computer opens port %u", port);
@@ -5357,7 +5357,7 @@
 +            }
 +        }
 +    }
-+    if (slot < 0 || mux_slot[slot].state == M_FREE) {   /* nobody there: say so */
++    if (slot < 0 || mux_slot[slot].state == MUX_FREE) {   /* nobody there: say so */
 +        uint8_t *o = mux.orphan_packet;
 +
 +        mux.refused++;
@@ -5457,7 +5457,7 @@
 +    for (i = 0; i < MUX_SLOTS; i++) {           /* to the phone's programs */
 +        uint32_t n = mux_slot[i].in - mux_slot[i].out, at = mux_slot[i].out % MUX_ROOM;
 +
-+        if (mux_slot[i].state != M_ON || mux_slot[i].reset || !n)
++        if (mux_slot[i].state != MUX_ON || mux_slot[i].reset || !n)
 +            continue;
 +        if (n > MUX_ROOM - at)
 +            n = MUX_ROOM - at;
@@ -5500,13 +5500,13 @@
 +        uint32_t head = mux.version >= 2 ? 16 : 8, under, n;
 +
 +        i = (int)(mux.turn++ % MUX_SLOTS);
-+        if (mux_slot[i].state == M_FREE || mux_slot[i].ending)
++        if (mux_slot[i].state == MUX_FREE || mux_slot[i].ending)
 +            continue;
-+        if (mux_slot[i].state == M_OPENING) {
++        if (mux_slot[i].state == MUX_OPENING) {
 +            if (!(r = m_ready(M_SLOT(i))))
 +                continue;
 +            if (r > 0) {
-+                mux_slot[i].state = M_ON;
++                mux_slot[i].state = MUX_ON;
 +                mux_tcp(i, T_SYN | T_ACK, 0);
 +                mux_slot[i].acked = mux_slot[i].seq;
 +                return 1;
@@ -11079,7 +11079,7 @@
 +    uint32_t version = 0;
 +
 +    if (serial) {
-+        root->setProperty(kIOPlatformSerialNumberKey, serial);
++        root->setProperty("IOPlatformSerialNumber", serial);
 +        serial->release();
 +    }
 +    if (product) {
