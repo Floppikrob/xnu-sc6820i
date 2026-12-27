@@ -11553,7 +11553,7 @@
 +#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
-@@ -0,0 +1,1249 @@
+@@ -0,0 +1,1298 @@
 +/*
 + * What iOS 6 needs to show something on the Samsung GT-S7262:
 + *
@@ -12317,11 +12317,60 @@
 +    return s;
 +}
 +
++/* The same for any form that is known, up to three parts. */
++void *SC6820i_surface_look(uint32_t id, SC6820iView view[3], uint32_t *format)
++{
++    IOCoreSurfaceRoot *root = IOCoreSurfaceRoot::root;
++    SC6820iSurface *s = root ? root->holdLocked(id) : NULL;
++    uint32_t i, dot;
++    uint8_t *p;
++
++    if (!s)
++        return NULL;
++    IOLockLock(root->lock);
++    p = (uint8_t *) (uintptr_t) s->pixels();
++    IOLockUnlock(root->lock);
++    bzero(view, 3 * sizeof(view[0]));
++    *format = s->format;
++    if (p && s->planes >= 2) {
++        for (i = 0; i < 3 && i < s->planes; i++) {
++            SC6820iSurface::Plane *a = &s->plane[i];
++
++            view[i].at = p + a->offset;
++            view[i].row = a->row;
++            view[i].width = a->width;
++            view[i].height = a->height;
++            if ((uint64_t) a->offset + (uint64_t) a->row * a->height > s->size || a->row < a->width * (i && s->planes == 2 ? 2 : 1)
++                || (i && (a->width < (view[0].width + 1) / 2 || a->height < (view[0].height + 1) / 2)))
++                p = NULL;
++        }
++        if (s->planes == 2 ? s->format != 0x34323076 && s->format != 0x34323066 : s->format != 0x79343230 && s->format != 0x66343230)
++            p = NULL;
++    } else if (p) {
++        view[0].at = p + s->offset;
++        view[0].row = s->row;
++        view[0].width = s->width;
++        view[0].height = s->height;
++        dot = s->format == 0x42475241 ? 4 : 2;
++        if (s->row < s->width * dot || (uint64_t) s->offset + (uint64_t) s->row * s->height > s->size || s->format == 0x34323076 || s->format == 0x34323066 || s->format == 0x79343230 || s->format == 0x66343230)
++            p = NULL;
++    }
++    if (!p) {
++        static uint32_t told;
++
++        if (told++ < 40)
++            SC6820i_log("surface: %u is not for the scaler: %ux%u form %x, %u planes, %u bytes", id, s->width, s->height, s->format, s->planes, s->size);
++        root->dropLocked(s);
++        return NULL;
++    }
++    return s;
++}
++
 +void SC6820i_surface_drop(void *surface, const char *key, const void *data, uint32_t n)
 +{
 +    IOCoreSurfaceRoot *root = IOCoreSurfaceRoot::root;
 +    SC6820iSurface *s = (SC6820iSurface *) surface;
-+    OSData *d = OSData::withBytes(data, n);
++    OSData *d = key ? OSData::withBytes(data, n) : NULL;
 +
 +    IOLockLock(root->lock);
 +    if (d) {
@@ -13874,6 +13923,556 @@
  }
  
  #endif                          /* BOARD_CONFIG_SC6820I */
+--- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iScaler.cpp
++++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iScaler.cpp
+@@ -0,0 +1,547 @@
++/*
++ * AppleM2ScalerCSCDriver: what iOS 6 knows as the part that copies a picture into another one of a different size, form
++ * or orientation. Photos, their small previews, films and the recording of them all ask it (IOSurfaceAccelerator...).
++ * There is no such part here that iOS would know, so the processor does it.
++ *
++ * Command numbers and structures follow from the way IOSurface.framework calls the driver.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++
++struct SC6820iView { uint8_t *at; uint32_t row, width, height; };
++
++extern "C" {
++void SC6820i_log(const char *fmt, ...);
++uint64_t SC6820i_get_timebase(void);
++void proc_selfname(char *buf, int size);
++}
++/* In SC6820iDisplay.cpp, with the surfaces. */
++void *SC6820i_surface_look(uint32_t id, SC6820iView view[3], uint32_t *format);
++void SC6820i_surface_drop(void *surface, const char *key, const void *data, uint32_t n);
++
++enum { k420v = 0x34323076, k420f = 0x34323066, k2vuy = 0x32767579, kyuvs = 0x79757673, kyuvf = 0x79757666,
++       ky420 = 0x79343230, kf420 = 0x66343230, kBGRA = 0x42475241, kL565 = 0x4C353635, k565 = 0x36353635 };
++enum { kMost = 4096 };
++
++struct Picture { SC6820iView view[3]; uint32_t format; };
++struct Area { uint32_t x, y, w, h; };
++
++/* ---- Forms. ---- */
++
++static bool isRGB(uint32_t f) { return f == kBGRA || f == kL565 || f == k565; }
++static bool isPacked(uint32_t f) { return f == kyuvs || f == kyuvf || f == k2vuy; }
++static bool isFull(uint32_t f) { return f == k420f || f == kyuvf || f == kf420; }
++static bool isPlanes(uint32_t f) { return f == k420v || f == k420f || f == ky420 || f == kf420; }
++
++/* Light and colour of the narrow range (16-235, 16-240) and of the whole one, and what they add to red, green and blue. */
++static struct Sums {
++    uint8_t light[2][256], colour[2][256];              /* [0]: whole to narrow, [1]: narrow to whole */
++    int light6[2][256], red[2][256], green1[2][256], green2[2][256], blue[2][256];     /* [whole], in 64ths */
++    uint8_t held[1024];                                 /* from -384 on */
++    bool had;
++} sums;
++
++static uint8_t hold(int v) { return (uint8_t) (v < 0 ? 0 : v > 255 ? 255 : v); }
++
++static void prepare(void)
++{
++    int i;
++
++    if (sums.had)
++        return;
++    for (i = 0; i < 256; i++) {
++        int c = i - 128;
++
++        sums.light[0][i] = (uint8_t) (16 + (i * 219 + 127) / 255);
++        sums.colour[0][i] = hold(128 + (c * 224 + (c < 0 ? -127 : 127)) / 255);
++        sums.light[1][i] = hold(((i - 16) * 255 + 109) / 219);
++        sums.colour[1][i] = hold(128 + (c * 255 + (c < 0 ? -112 : 112)) / 224);
++        sums.light6[1][i] = i * 64 + 32;
++        sums.red[1][i] = c * 8973 / 100;                /* 1.402 */
++        sums.green1[1][i] = c * -2202 / 100;            /* 0.344 */
++        sums.green2[1][i] = c * -4570 / 100;            /* 0.714 */
++        sums.blue[1][i] = c * 11341 / 100;              /* 1.772 */
++        sums.light6[0][i] = (i - 16) * 7452 / 100 + 32;
++        sums.red[0][i] = c * 10215 / 100;
++        sums.green1[0][i] = c * -2507 / 100;
++        sums.green2[0][i] = c * -5203 / 100;
++        sums.blue[0][i] = c * 12910 / 100;
++    }
++    for (i = 0; i < 1024; i++)
++        sums.held[i] = hold(i - 384);
++    sums.had = true;
++}
++
++/* ---- One line of the new picture. ---- */
++
++/* The way through one direction of the old picture: where the k-th dot of the new one is, in 65536ths. */
++struct Way {
++    int from, step;
++    int second;                                         /* how far on to take a second dot for the average, 0: none */
++};
++
++static Way way(uint32_t first, uint32_t old, uint32_t now, bool back)
++{
++    Way w;
++    int step = (int) ((old << 16) / now);
++
++    w.second = step >= 0x18000 ? step / 2 >> 16 : 0;
++    w.from = w.second ? step / 4 : step / 2;
++    w.step = step;
++    if (back) {
++        w.from = (int) (old << 16) - w.from;
++        w.step = -step;
++        w.second = -w.second;
++    }
++    w.from += (int) (first << 16);
++    return w;
++}
++
++/* n dots of one part of a picture; x and y go on by dx and dy, a dot takes size bytes. */
++static void pick(uint8_t *to, uint32_t apart, const uint8_t *base, uint32_t row, uint32_t size, int x, int y, int dx, int dy, uint32_t n,
++                 int moreX, int moreY)
++{
++    int a = moreX * (int) size, b = moreY * (int) row;
++
++    if (!dy) {
++        base += (uint32_t) (y >> 16) * row;
++        if (a || b)
++            for (; n; n--, to += apart, x += dx) {
++                const uint8_t *p = base + (uint32_t) (x >> 16) * size;
++
++                *to = (uint8_t) ((p[0] + p[a] + p[b] + p[a + b] + 2) >> 2);
++            }
++        else if (dx == 0x10000 && size == 1 && apart == 1)
++            bcopy(base + (x >> 16), to, n);
++        else
++            for (; n; n--, to += apart, x += dx)
++                *to = base[(uint32_t) (x >> 16) * size];
++        return;
++    }
++    base += (uint32_t) (x >> 16) * size;
++    for (; n; n--, to += apart, y += dy) {
++        const uint8_t *p = base + (uint32_t) (y >> 16) * row;
++
++        *to = a || b ? (uint8_t) ((p[0] + p[a] + p[b] + p[a + b] + 2) >> 2) : *p;
++    }
++}
++
++struct Lines { uint8_t a[4][kMost + 8]; };              /* light, colour in pairs, or blue, green, red, alpha */
++
++static void toRGB(const Lines *l, uint32_t n, bool full, uint8_t *to, bool small)
++{
++    const int *light = sums.light6[full], *red = sums.red[full], *g1 = sums.green1[full], *g2 = sums.green2[full], *blue = sums.blue[full];
++    const uint8_t *held = sums.held + 384, *y = l->a[0], *c = l->a[1];
++    uint32_t *d = (uint32_t *) to, i;
++    uint16_t *s = (uint16_t *) to;
++
++    for (i = 0; i < n; i += 2, y += 2, c += 2) {
++        int r = red[c[1]], g = g1[c[0]] + g2[c[1]], b = blue[c[0]], k, v;
++
++        for (k = 0; k < 2 && i + k < n; k++) {
++            v = light[y[k]];
++            if (small)
++                *s++ = (uint16_t) ((held[(v + r) >> 6] & 0xF8) << 8 | (held[(v + g) >> 6] & 0xFC) << 3 | held[(v + b) >> 6] >> 3);
++            else
++                *d++ = 0xFF000000 | (uint32_t) held[(v + r) >> 6] << 16 | (uint32_t) held[(v + g) >> 6] << 8 | held[(v + b) >> 6];
++        }
++    }
++}
++
++/* From red, green and blue to light and colour, both of the whole range. */
++static void toLight(Lines *l, uint32_t n)
++{
++    uint8_t *b = l->a[0], *g = l->a[1], *r = l->a[2];
++    uint32_t i;
++
++    for (i = 0; i < n; i++) {
++        int R = r[i], G = g[i], B = b[i];
++
++        if (!(i & 1)) {
++            l->a[3][i] = (uint8_t) (((-43 * R - 85 * G + 128 * B) >> 8) + 128);
++            l->a[3][i + 1] = (uint8_t) (((128 * R - 107 * G - 21 * B) >> 8) + 128);
++        }
++        b[i] = (uint8_t) ((77 * R + 150 * G + 29 * B + 128) >> 8);
++    }
++    bcopy(l->a[3], l->a[1], (n + 1) & ~1u);
++}
++
++/* turn: 0 to 3 quarters clockwise, after the picture was mirrored. */
++static void convert(const Picture *from, Area f, const Picture *to, Area t, uint32_t turn, bool mirror, bool flip, Lines *l)
++{
++    bool cross = turn & 1, rgb = isRGB(from->format), full = isFull(from->format), rgbTo = isRGB(to->format), fullTo = isFull(to->format), same;
++    Way X = way(f.x, f.w, cross ? t.h : t.w, (turn >= 2) != mirror), Y = way(f.y, f.h, cross ? t.w : t.h, (turn == 1 || turn == 2) != flip);
++    const SC6820iView *v = from->view, *d = to->view;
++    uint32_t j, i, half = (t.w + 1) / 2, k;
++
++    same = rgb ? !rgbTo && fullTo : full == fullTo;     /* no other range needed; light from red, green and blue is of the whole one */
++    for (j = 0; j < t.h; j++) {
++        int x = X.from + (cross ? (int) j * X.step : 0), y = Y.from + (cross ? 0 : (int) j * Y.step);
++        int dx = cross ? 0 : X.step, dy = cross ? Y.step : 0;
++        uint8_t *out = d[0].at + (t.y + j) * d[0].row;
++        bool colour = !isPlanes(to->format) || !(j & 1);
++
++        if (rgb) {
++            if (from->format == kBGRA)
++                for (k = 0; k < (to->format == kBGRA ? 4u : 3u); k++)
++                    pick(l->a[k], 1, v[0].at + k, v[0].row, 4, x, y, dx, dy, t.w, X.second, Y.second);
++            else {
++                pick(l->a[0], 1, v[0].at, v[0].row, 2, x, y, dx, dy, t.w, 0, 0);
++                pick(l->a[1], 1, v[0].at + 1, v[0].row, 2, x, y, dx, dy, t.w, 0, 0);
++                for (i = 0; i < t.w; i++) {
++                    uint32_t p = l->a[0][i] | l->a[1][i] << 8;
++
++                    l->a[0][i] = (uint8_t) ((p & 31) << 3 | (p & 31) >> 2);
++                    l->a[1][i] = (uint8_t) ((p >> 5 & 63) << 2 | (p >> 9 & 3));
++                    l->a[2][i] = (uint8_t) ((p >> 11) << 3 | p >> 13);
++                    l->a[3][i] = 0xFF;
++                }
++            }
++            if (!rgbTo)
++                toLight(l, t.w);
++        } else {
++            /* Colour goes by pairs of dots of the new picture; the old one has half as many across, and maybe down. */
++            int cx = x + (dx > 0 ? dx / 2 - 1 : dx / 2), cy = y + (dy > 0 ? dy / 2 - 1 : dy / 2), down = isPacked(from->format) ? 0 : 1;
++
++            if (isPacked(from->format)) {
++                uint32_t at = from->format == k2vuy;
++
++                pick(l->a[0], 1, v[0].at + at, v[0].row, 2, x, y, dx, dy, t.w, X.second, Y.second);
++                if (colour) {
++                    pick(l->a[1], 2, v[0].at + !at, v[0].row, 4, cx >> 1, cy, dx, 2 * dy, half, 0, 0);
++                    pick(l->a[1] + 1, 2, v[0].at + !at + 2, v[0].row, 4, cx >> 1, cy, dx, 2 * dy, half, 0, 0);
++                }
++            } else {
++                bool three = from->format == ky420 || from->format == kf420;
++
++                pick(l->a[0], 1, v[0].at, v[0].row, 1, x, y, dx, dy, t.w, X.second, Y.second);
++                if (colour) {
++                    pick(l->a[1], 2, v[1].at, v[1].row, three ? 1 : 2, cx >> 1, cy >> down, dx, dy, half, 0, 0);
++                    pick(l->a[1] + 1, 2, three ? v[2].at : v[1].at + 1, three ? v[2].row : v[1].row, three ? 1 : 2, cx >> 1, cy >> down, dx, dy, half, 0, 0);
++                }
++            }
++        }
++
++        if (rgbTo) {
++            bool small = to->format != kBGRA;
++
++            out += t.x * (small ? 2 : 4);
++            if (!rgb)
++                toRGB(l, t.w, full, out, small);
++            else if (small)
++                for (i = 0; i < t.w; i++)
++                    ((uint16_t *) out)[i] = (uint16_t) ((l->a[2][i] & 0xF8) << 8 | (l->a[1][i] & 0xFC) << 3 | l->a[0][i] >> 3);
++            else
++                for (i = 0; i < t.w; i++)
++                    ((uint32_t *) out)[i] = l->a[0][i] | l->a[1][i] << 8 | l->a[2][i] << 16 | (uint32_t) l->a[3][i] << 24;
++            continue;
++        }
++        if (!same) {
++            const uint8_t *a = sums.light[fullTo], *b = sums.colour[fullTo];
++
++            for (i = 0; i < t.w; i++)
++                l->a[0][i] = a[l->a[0][i]];
++            if (colour)
++                for (i = 0; i < half * 2; i++)
++                    l->a[1][i] = b[l->a[1][i]];
++        }
++        if (isPacked(to->format)) {
++            uint32_t *q = (uint32_t *) (out + t.x * 2);
++            const uint8_t *a = l->a[0], *c = l->a[1];
++
++            for (i = 0; i + 1 < t.w; i += 2, a += 2, c += 2)
++                *q++ = to->format == k2vuy ? c[0] | a[0] << 8 | c[1] << 16 | (uint32_t) a[1] << 24 : a[0] | c[0] << 8 | a[1] << 16 | (uint32_t) c[1] << 24;
++            continue;
++        }
++        bcopy(l->a[0], out + t.x, t.w);
++        if (!colour)
++            continue;
++        if (to->format == k420v || to->format == k420f)
++            bcopy(l->a[1], d[1].at + (t.y + j) / 2 * d[1].row + t.x, half * 2);
++        else
++            for (k = 0; k < 2; k++) {
++                uint8_t *q = d[1 + k].at + (t.y + j) / 2 * d[1 + k].row + t.x / 2;
++
++                for (i = 0; i < half; i++)
++                    q[i] = l->a[1][2 * i + k];
++            }
++    }
++}
++
++/* ---- The driver. ---- */
++
++class AppleM2ScalerCSCDriver : public IOService {
++    OSDeclareDefaultStructors(AppleM2ScalerCSCDriver);
++    void selfTest(void);
++ public:
++    virtual bool start(IOService *provider);
++};
++#define super IOService
++OSDefineMetaClassAndStructors(AppleM2ScalerCSCDriver, IOService);
++
++bool AppleM2ScalerCSCDriver::start(IOService *provider)
++{
++    OSDictionary *d = OSDictionary::withCapacity(2);
++    OSNumber *one = OSNumber::withNumber(1ULL, 64);
++
++    if (!super::start(provider) || !d || !one)
++        return false;
++    d->setObject("IOSurfaceAcceleratorFormatInInterleaved422", one);
++    d->setObject("IOSurfaceAcceleratorCapabilitiesIdentityCSC", one);
++    setProperty("IOSurfaceAcceleratorCapabilitiesDict", d);
++    d->release();
++    one->release();
++    setProperty("IOUserClientClass", "AppleM2ScalerCSCUserClient");
++    setName("AppleM2ScalerCSCDriver");
++    prepare();
++    selfTest();
++    registerService();
++    return true;
++}
++
++/* A picture of four colours goes from red, green and blue to every other form and back, and once round. */
++void AppleM2ScalerCSCDriver::selfTest(void)
++{
++    static const uint32_t forms[] = { k420v, k420f, kyuvs, kyuvf, k2vuy, ky420, kL565, kBGRA };
++    static const uint32_t four[4] = { 0xFFE02020, 0xFF20C040, 0xFF3050F0, 0xFFD0D0D0 };         /* top left, top right, bottom left, bottom right */
++    enum { kSide = 64, kSize = kSide * kSide * 4 };
++    uint8_t *m = (uint8_t *) IOMalloc(3 * kSize);
++    Lines *l = (Lines *) IOMalloc(sizeof(Lines));
++    Picture a, b, c;
++    Area all = { 0, 0, kSide, kSide }, small = { 0, 0, 24, 24 };
++    uint32_t i, j, bad = 0, t = 0;
++    int worst = 0;
++
++    if (m && l) {
++        bzero(&a, sizeof(a));
++        a.format = kBGRA;
++        a.view[0].at = m;
++        a.view[0].row = kSide * 4;
++        a.view[0].width = a.view[0].height = kSide;
++        c = a;
++        c.view[0].at = m + 2 * kSize;
++        for (i = 0; i < kSide * kSide; i++)
++            ((uint32_t *) m)[i] = four[(i / kSide >= kSide / 2) * 2 + (i % kSide >= kSide / 2)];
++        for (j = 0; j < sizeof(forms) / sizeof(forms[0]); j++) {
++            bzero(&b, sizeof(b));
++            b.format = forms[j];
++            b.view[0].at = m + kSize;
++            b.view[0].width = b.view[0].height = kSide;
++            b.view[0].row = isRGB(b.format) || isPacked(b.format) ? b.format == kBGRA ? kSide * 4 : kSide * 2 : kSide;
++            b.view[1].at = m + kSize + kSide * kSide;
++            b.view[1].row = b.format == ky420 ? kSide / 2 : kSide;
++            b.view[2].at = b.view[1].at + kSide * kSide / 4;
++            b.view[2].row = kSide / 2;
++            convert(&a, all, &b, all, j & 3, j & 1, false, l);
++            convert(&b, all, &c, small, (4 - (j & 3)) & 3, false, false, l);
++            for (i = 0; i < 4; i++) {
++                /* After a quarter turn a mirrored picture that is turned back is still mirrored. */
++                uint32_t want = four[i ^ ((j & 1) ? 1 : 0)], got = ((uint32_t *) c.view[0].at)[(i >> 1 ? 18 : 6) * kSide + ((i & 1) ? 18 : 6)];
++
++                for (t = 0; t < 24; t += 8) {
++                    int e = (int) (want >> t & 255) - (int) (got >> t & 255);
++
++                    if (e < 0)
++                        e = -e;
++                    if (e > worst)
++                        worst = e;
++                    if (e > 9)
++                        bad |= 1 << j;
++                }
++            }
++        }
++    }
++    SC6820i_log("scaler: self test %s: forms %x, the furthest colour is off by %d", bad || !m || !l ? "FAILED" : "OK", bad, worst);
++    if (l)
++        IOFree(l, sizeof(Lines));
++    if (m)
++        IOFree(m, 3 * kSize);
++}
++
++/* What the library sends; the longer one has the areas. */
++struct Order {
++    uint64_t call, reference, second;                   /* what to call when it is done, 0: the command waits */
++    uint32_t from, to;                                  /* 0x18 */
++    uint32_t screen, swap, layer, flags;                /* 0x20; flags: 1 for the screen, then mirror, flip, -, 90, 180, 270 degrees */
++    union {
++        uint32_t fast;                                  /* 0x30 */
++        struct { uint32_t area[8], fast, part[2], zero[2], pad; } more;
++    };
++};
++enum { kShort = 0x38, kLong = 0x68 };
++
++class AppleM2ScalerCSCUserClient : public IOUserClient {
++    OSDeclareDefaultStructors(AppleM2ScalerCSCUserClient);
++    IOLock *lock;
++    Lines *lines;
++    mach_port_t port;
++    uint32_t calls;
++    char name[20];
++
++    IOReturn transfer(const Order *o, bool areas);
++ public:
++    virtual bool initWithTask(task_t task, void *token, UInt32 type);
++    virtual bool start(IOService *provider);
++    virtual void free(void);
++    virtual IOReturn clientClose(void);
++    virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon);
++    virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++                                    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference);
++};
++#undef super
++#define super IOUserClient
++OSDefineMetaClassAndStructors(AppleM2ScalerCSCUserClient, IOUserClient);
++
++bool AppleM2ScalerCSCUserClient::initWithTask(task_t task, void *token, UInt32 type)
++{
++    /* The program that draws the screen has the Mali for this; with a scaler around it would go other ways. */
++    proc_selfname(name, sizeof(name));
++    if (!strncmp(name, "backboardd", sizeof(name)))
++        return false;
++    return super::initWithTask(task, token, type);
++}
++
++bool AppleM2ScalerCSCUserClient::start(IOService *provider)
++{
++    return OSDynamicCast(AppleM2ScalerCSCDriver, provider) && super::start(provider) && (lock = IOLockAlloc()) != NULL
++        && (lines = (Lines *) IOMalloc(sizeof(Lines))) != NULL;
++}
++
++void AppleM2ScalerCSCUserClient::free(void)
++{
++    if (port)
++        releaseNotificationPort(port);
++    if (lines)
++        IOFree(lines, sizeof(Lines));
++    if (lock)
++        IOLockFree(lock);
++    super::free();
++}
++
++IOReturn AppleM2ScalerCSCUserClient::clientClose(void)
++{
++    terminate();
++    return kIOReturnSuccess;
++}
++
++IOReturn AppleM2ScalerCSCUserClient::registerNotificationPort(mach_port_t newPort, UInt32 type, UInt32 refCon)
++{
++    mach_port_t old;
++
++    IOLockLock(lock);
++    old = port;
++    port = newPort;
++    IOLockUnlock(lock);
++    if (old)
++        releaseNotificationPort(old);
++    return kIOReturnSuccess;
++}
++
++static bool known(uint32_t f) { return isRGB(f) || isPacked(f) || isPlanes(f); }
++
++static bool inside(const Picture *p, const Area *a)
++{
++    return a->w && a->h && a->w <= kMost && a->h <= kMost && a->x < kMost && a->y < kMost
++        && a->x + a->w <= p->view[0].width && a->y + a->h <= p->view[0].height;
++}
++
++IOReturn AppleM2ScalerCSCUserClient::transfer(const Order *o, bool areas)
++{
++    IOReturn r = kIOReturnBadArgument;
++    Picture from, to;
++    Area f, t;
++    void *a, *b = NULL;
++    uint32_t took = (uint32_t) SC6820i_get_timebase(), turn = o->flags >> 4 & 7;
++
++    bzero(&from, sizeof(from));
++    bzero(&to, sizeof(to));
++    bzero(&f, sizeof(f));
++    bzero(&t, sizeof(t));
++    if ((a = SC6820i_surface_look(o->from, from.view, &from.format)) && (b = SC6820i_surface_look(o->to, to.view, &to.format))) {
++        f.w = from.view[0].width;
++        f.h = from.view[0].height;
++        t.w = to.view[0].width;
++        t.h = to.view[0].height;
++        if (areas) {
++            const uint32_t *n = o->more.area;
++
++            f.x = n[0], f.y = n[1], f.w = n[2], f.h = n[3];
++            t.x = n[4], t.y = n[5], t.w = n[6], t.h = n[7];
++        }
++        if (!isRGB(to.format)) {
++            t.x &= ~1u;
++            t.y &= ~1u;
++        }
++        if (!known(from.format) || !known(to.format))
++            r = kIOReturnUnsupported;
++        else if (inside(&from, &f) && inside(&to, &t)) {
++            IOLockLock(lock);
++            convert(&from, f, &to, t, turn == 4 ? 3 : turn, o->flags >> 1 & 1, o->flags >> 2 & 1, lines);
++            IOLockUnlock(lock);
++            r = kIOReturnSuccess;
++        }
++    }
++    if (b)
++        SC6820i_surface_drop(b, NULL, NULL, 0);
++    if (a)
++        SC6820i_surface_drop(a, NULL, NULL, 0);
++    took = (uint32_t) SC6820i_get_timebase() - took;
++    if (r || calls < 30) {
++        calls++;
++        SC6820i_log("scaler: %s: %u %x %ux%u (%u %u %u %u) to %u %x %ux%u (%u %u %u %u), flags %x, %u us: %x", name, o->from, from.format, from.view[0].width,
++                    from.view[0].height, f.x, f.y, f.w, f.h, o->to, to.format, to.view[0].width, to.view[0].height, t.x, t.y, t.w, t.h, o->flags, took, r);
++    }
++    return r;
++}
++
++IOReturn AppleM2ScalerCSCUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++                                                    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
++{
++    IOReturn r;
++    Order o;
++
++    if (isInactive())
++        return kIOReturnNotAttached;
++    switch (selector) {
++    case 0:                                             /* a whole surface */
++    case 4:                                             /* a part of one */
++        if (a->structureInputSize != (selector ? kLong : kShort))
++            return kIOReturnBadArgument;
++        bzero(&o, sizeof(o));
++        bcopy(a->structureInput, &o, a->structureInputSize);
++        r = transfer(&o, selector == 4);
++        if (!o.call || r)
++            return r;
++        IOLockLock(lock);
++        if (port) {
++            OSAsyncReference64 whom;
++            io_user_reference_t second = o.second;
++
++            bzero(whom, sizeof(whom));
++            setAsyncReference64(whom, port, (mach_vm_address_t) o.call, o.reference);
++            r = sendAsyncResult64(whom, kIOReturnSuccess, &second, 1);
++        } else
++            r = kIOReturnNotOpen;
++        IOLockUnlock(lock);
++        if (r)
++            SC6820i_log("scaler: %s was not told of a finished picture: %x", name, r);
++        return kIOReturnSuccess;
++    case 2:                                             /* nothing is ever waiting */
++    case 3:
++    case 5:
++    case 10:
++        return kIOReturnSuccess;
++    case 6:
++        if (a->scalarOutputCount < 1)
++            return kIOReturnBadArgument;
++        a->scalarOutput[0] = 1;
++        return kIOReturnSuccess;
++    }
++    SC6820i_log("scaler: %s: command %u is not there, %u bytes", name, selector, a->structureInputSize);
++    return kIOReturnUnsupported;
++}
++
++#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iTilt.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iTilt.cpp
 @@ -0,0 +1,226 @@
@@ -14130,7 +14729,7 @@
          * messages the kernel after the in-kernel linker has been
 --- base4/iokit/KernelConfigTables.cpp
 +++ work/iokit/KernelConfigTables.cpp
-@@ -47,6 +47,121 @@
+@@ -47,6 +47,126 @@
  "     'IOProviderClass' = IOPlatformExpertDevice;"
  "     'IOProbeScore'    = 1000:32;"
  "   },"
@@ -14191,6 +14790,11 @@
 +"     'IOClass'         = AppleH2CamIn;"
 +"     'IOProviderClass' = IOCoreSurfaceRoot;"
 +"     'IOMatchCategory' = AppleH2CamIn;"
++"   },"
++"   {"
++"     'IOClass'         = AppleM2ScalerCSCDriver;"
++"     'IOProviderClass' = IOCoreSurfaceRoot;"
++"     'IOMatchCategory' = AppleM2ScalerCSCDriver;"
 +"   },"
 +"   {"
 +"     'IOClass'         = IOHIDEventService;"
@@ -14294,7 +14898,7 @@
  //
 --- base4/iokit/conf/files.arm
 +++ work/iokit/conf/files.arm
-@@ -16,6 +16,17 @@
+@@ -16,6 +16,18 @@
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMNMI.cpp        optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMCHRPNVRAM.cpp  optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp         optional iokitcpp
@@ -14306,6 +14910,7 @@
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iTilt.cpp    optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp      optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iCamera.cpp     optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iScaler.cpp     optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iNetworkStack.cpp optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iIdentity.cpp   optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBacklight.cpp  optional iokitcpp
