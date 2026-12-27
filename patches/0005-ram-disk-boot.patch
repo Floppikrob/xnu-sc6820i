@@ -1,6 +1,6 @@
 --- base4/bsd/conf/files
 +++ work/bsd/conf/files
-@@ -151,6 +151,16 @@
+@@ -151,6 +151,23 @@
  bsd/dev/random/YarrowCoreLib/src/yarrowUtils.c		standard
  
  bsd/dev/memdev.c			standard
@@ -10,6 +10,13 @@
 +bsd/dev/sc6820i_wifi.c		standard
 +bsd/dev/sc6820i_bt.c		standard
 +bsd/dev/sc6820i_modem.c		standard
++bsd/dev/sc6820i_sd.c		standard
++bsd/msdosfs/msdosfs_conv.c		standard
++bsd/msdosfs/msdosfs_denode.c		standard
++bsd/msdosfs/msdosfs_fat.c		standard
++bsd/msdosfs/msdosfs_lookup.c		standard
++bsd/msdosfs/msdosfs_vfsops.c		standard
++bsd/msdosfs/msdosfs_vnops.c		standard
 +bsd/dev/sc6820i_cam.c		standard
 +bsd/dev/sc6820i_wlan.c		standard
 +bsd/dev/sc6820i_touch.c		standard
@@ -1337,7 +1344,7 @@
 +}
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,1131 @@
+@@ -0,0 +1,1132 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN, /dev/ios0 and /dev/ios1 for the SC6820i. Only the last two can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -1379,7 +1386,7 @@
 +
 +extern uint64_t SC6820i_get_timebase(void);
 +void SC6820i_disk_init(void);
-+extern void SC6820i_modem_start(void);
++extern void SC6820i_modem_start(void), SC6820i_sd_start(void);
 +int SC6820i_disk_lookup(const char *name, dev_t *dev);
 +
 +static vm_offset_t emmc_base;
@@ -2439,6 +2446,7 @@
 +    disk_find_ios();
 +    lck_mtx_unlock(disk_lock);
 +    SC6820i_modem_start();
++    SC6820i_sd_start();
 +    if (log_places) {
 +        thread_t t;
 +
@@ -17729,7 +17737,7 @@
 +#include <IOKit/IOTypes.h>
 +#include <libkern/OSMalloc.h>
 +#include <libkern/OSKextLib.h>
-+#include <TargetConditionals.h>
++#define MSDOSFS_AUTO_UNLOAD 0	/* built into the kernel */
 +
 +#include "bpb.h"
 +#include "bootsect.h"
@@ -17876,7 +17884,7 @@
 +		error = 0;
 +		if (!(pmp->pm_flags & MSDOSFSMNT_RONLY) && vfs_isrdonly(mp)) {
 +			/* Downgrading from read/write to read-only */
-+			/* ¥ Is vflush() sufficient?  Is there more we should flush out? */
++			/* * Is vflush() sufficient?  Is there more we should flush out? */
 +			flags = WRITECLOSE;
 +			if (vfs_isforce(mp))
 +				flags |= FORCECLOSE;
@@ -17888,7 +17896,7 @@
 +		if (error)
 +			goto error_exit;
 +		if ((pmp->pm_flags & MSDOSFSMNT_RONLY) && vfs_iswriteupgrade(mp)) {
-+			/* ¥ Assuming that VFS has verified we can write to the device */
++			/* * Assuming that VFS has verified we can write to the device */
 +
 +			pmp->pm_flags &= ~MSDOSFSMNT_RONLY;
 +
@@ -17949,7 +17957,7 @@
 +	 * (except for root, which might share swap device for miniroot).
 +	 * Flush out any old buffers remaining from a previous use.
 +	 *
-+	 *¥ Obsolete?
++	 ** Obsolete?
 +
 +	error = vfs_mountedon(devvp);
 +	if (error)
@@ -18652,7 +18660,7 @@
 +	KERNEL_DEBUG_CONSTANT(MSDOSFS_VFS_STATFS|DBG_FUNC_START, pmp, 0, 0, 0, 0);
 +
 +	/*
-+	 * ¥ VFS fills in everything from a cached copy.
++	 * * VFS fills in everything from a cached copy.
 +	 * We only need to fill in fields that can change.
 +	 */
 +	sbp->f_bfree = pmp->pm_freeclustercount;
@@ -20970,7 +20978,7 @@
 +	else
 +	{
 +        error = msdosfs_uniqdosname(tddep, toname, needs_generation ? to_diroffset - to_long_count * sizeof(struct dosdirentry) : 1, context);
-+        /*¥ What if we get an error and we already deleted the target? */
++        /** What if we get an error and we already deleted the target? */
 +        if (error)
 +		{
 +			if (DEBUG) panic("msdosfs_vnop_rename: msdosfs_uniqdosname returned %d\n", error);
@@ -21012,7 +21020,7 @@
 +	{
 +		if (DEBUG) panic("msdosfs_vnop_rename: msdosfs_createde returned %d\n", error);
 +		bcopy(oldname, fdep->de_Name, SHORT_NAME_LEN);
-+		/*¥ What if we already deleted the target? */
++		/** What if we already deleted the target? */
 +		/* And shouldn't we also restore fdep->de_LowerCase? */
 +		goto flush_exit;
 +	}
@@ -30821,7 +30829,7 @@
  }
  
 +extern void SC6820i_emmc_interrupt(void);
-+extern void SC6820i_usb_interrupt(void), SC6820i_touch_interrupt(void), SC6820i_bt_interrupt(void);
++extern void SC6820i_usb_interrupt(void), SC6820i_touch_interrupt(void), SC6820i_bt_interrupt(void), SC6820i_sd_interrupt(void);
 +
 +void SC6820i_interrupt_disable(uint32_t id)
 +{
@@ -30845,7 +30853,7 @@
  void SC6820i_timer_enabled(int enable)
  {
      if (gQemu) {
-@@ -230,14 +413,27 @@
+@@ -230,14 +413,29 @@
  
      if (id >= 1020)                         /* spurious */
          return;
@@ -30866,6 +30874,8 @@
 +        SC6820i_usb_interrupt();
 +    } else if (id == SC6820I_EMMC_IRQ && !gQemu) {
 +        SC6820i_emmc_interrupt();
++    } else if (id == 82 && !gQemu) {
++        SC6820i_sd_interrupt();
 +    } else if (id == SC6820I_BT_IRQ && !gQemu) {
 +        SC6820i_bt_interrupt();
 +    } else if (id == SC6820I_I2C0_IRQ && !gQemu) {
@@ -30873,7 +30883,7 @@
      } else {
          REG(gGicBase + gGicDistOff + GICD_ICENABLER + (id / 32) * 4) = 1 << (id % 32);
          kprintf(KPRINTF_PREFIX "unexpected interrupt %u disabled\n", id);
-@@ -248,25 +444,385 @@
+@@ -248,25 +446,385 @@
  static void adi_write(uint32_t off, uint32_t value)
  {
      int spin = 0x100000;
@@ -31259,7 +31269,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +835,9 @@
+@@ -279,6 +837,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -31269,7 +31279,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +853,143 @@
+@@ -294,6 +855,143 @@
      return 0;
  }
  
