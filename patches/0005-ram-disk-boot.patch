@@ -875,7 +875,7 @@
 +                CAM_REG(cam.greg + 0x70), SC6820i_ana(0x610, 0, 0), SC6820i_ana(0x620, 0, 0));
 +}
 +
-+/* kern.camera = 1 shows the camera to iOS; 0 since the start: iOS does not know of it. */
++/* kern.camera = 1 tells iOS of the camera once more. */
 +extern void SC6820i_camera_show(void);
 +static int shown;
 +
@@ -4714,7 +4714,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
-@@ -0,0 +1,917 @@
+@@ -0,0 +1,926 @@
 +/*
 + * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
 + * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
@@ -4907,6 +4907,10 @@
 +#define KPD_PHYS        0x47000000
 +#define KEYS            6
 +
++/* kern.press = 2 presses Home for a moment, 5 the power button: to wake the screen for a test from the computer. */
++static int press, press_turns;
++SYSCTL_INT(_kern, OID_AUTO, press, CTLFLAG_RW, &press, 0, "");
++
 +static uint32_t keys_poll(int start)
 +{
 +    static vm_offset_t kpd, glb;
@@ -4964,6 +4968,11 @@
 +    if ((before ^ down) & 1u << 5 && shown < 20) {
 +        shown++;
 +        printf("keys: power %s\n", down & 1u << 5 ? "down" : "up");
++    }
++    if (press >= 2 && press <= 5) {
++        if (++press_turns < 12)
++            return down | 1u << press;
++        press = press_turns = 0;
 +    }
 +    return down;
 +}
@@ -10927,7 +10936,7 @@
 +#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iCamera.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iCamera.cpp
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,442 @@
 +/*
 + * AppleH2CamIn: the camera as iOS 6 knows it from the iPhone 3GS. There a picture processor with a program of its own
 + * does the work; here the sensor sends finished pictures, and this driver copies them into the surfaces that the
@@ -10940,6 +10949,8 @@
 +#include <IOKit/IOLib.h>
 +#include <IOKit/IOService.h>
 +#include <IOKit/IOUserClient.h>
++
++extern const IORegistryPlane *gIODTPlane;
 +
 +struct SC6820iView { uint8_t *at; uint32_t row, width, height; };
 +
@@ -10984,6 +10995,31 @@
 +#define super IOService
 +OSDefineMetaClassAndStructors(AppleH2CamIn, IOService);
 +
++/* iOS looks up in the description of the machine whether there is a camera on the back, and there is no such place in ours. */
++static void describe(void)
++{
++    static const char *const names[] = { "arm-io", "isp" };
++    IORegistryEntry *at = IORegistryEntry::fromPath("/", gIODTPlane), *e;
++    uint32_t i, one = 1;
++
++    for (i = 0; at && i < 2; i++) {
++        if (!(e = new IORegistryEntry))
++            break;
++        if (!e->init() || !e->attachToParent(at, gIODTPlane)) {
++            e->release();
++            break;
++        }
++        e->setName(names[i]);
++        at->release();                          /* the plane holds what is in it */
++        at = e;
++    }
++    if (at && i == 2)
++        at->setProperty("camera-rear", &one, sizeof(one));
++    if (at)
++        at->release();
++    SC6820i_log("camera: described: %d", i);
++}
++
 +bool AppleH2CamIn::start(IOService *provider)
 +{
 +    uint32_t kind = 1;                          /* the first sensor of the 3GS */
@@ -10993,7 +11029,9 @@
 +    setProperty("sensor-type", &kind, sizeof(kind));
 +    setProperty("IOUserClientClass", "AppleH2CamInUserClient");
 +    setName("AppleH2CamIn");
-+    root = this;                                /* and nobody hears of it before it is asked for */
++    root = this;
++    describe();
++    registerService();
 +    return true;
 +}
 +
