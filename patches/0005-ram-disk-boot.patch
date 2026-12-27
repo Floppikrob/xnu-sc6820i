@@ -14619,7 +14619,7 @@
 +    	{
 +	    AbsoluteTime deadline;
 +
-+	    clock_interval_to_deadline(msdosfs_meta_delay, kMillisecondScale, &deadline);
++	    clock_interval_to_deadline(msdosfs_meta_delay, kMillisecondScale, (uint64_t *) &deadline);
 +
 +	    KERNEL_DEBUG_CONSTANT(MSDOSFS_META_FLUSH|DBG_FUNC_NONE, 0, 0, 0, 0, 0);
 +
@@ -14631,7 +14631,7 @@
 +	     * callback is waiting to complete.
 +	     */
 +	    OSIncrementAtomic(&pmp->pm_sync_scheduled);
-+	    if (thread_call_enter_delayed(pmp->pm_sync_timer, deadline))
++	    if (thread_call_enter_delayed(pmp->pm_sync_timer, *(uint64_t *) &deadline))
 +		OSDecrementAtomic(&pmp->pm_sync_scheduled);
 +	    else
 +		OSIncrementAtomic(&pmp->pm_sync_incomplete);
@@ -17640,7 +17640,7 @@
 +}
 --- base4/bsd/msdosfs/msdosfs_vfsops.c
 +++ work/bsd/msdosfs/msdosfs_vfsops.c
-@@ -0,0 +1,1746 @@
+@@ -0,0 +1,1749 @@
 +/*
 + * Copyright (c) 2000-2011 Apple Inc. All rights reserved.
 + *
@@ -17738,6 +17738,9 @@
 +#include <libkern/OSMalloc.h>
 +#include <libkern/OSKextLib.h>
 +#define MSDOSFS_AUTO_UNLOAD 0	/* built into the kernel */
++#ifndef DEBUG
++#define DEBUG 0
++#endif
 +
 +#include "bpb.h"
 +#include "bootsect.h"
