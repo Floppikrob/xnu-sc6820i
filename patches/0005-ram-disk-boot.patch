@@ -3447,7 +3447,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
-@@ -0,0 +1,786 @@
+@@ -0,0 +1,889 @@
 +/*
 + * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
 + * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
@@ -3706,18 +3706,106 @@
 + * not fit into its queue is told 10 ms later. Movement goes out every 15 ms or so.
 + * Both touch keys stand for Home, like the button between them.
 + */
-+static void tell_ios(const struct zt_state *is, uint32_t now)
++#define FAR(a, b, d) ((a).x > (b).x + (d) || (b).x > (a).x + (d) || (a).y > (b).y + (d) || (b).y > (a).y + (d))
++
++/* To be tried on the running phone: how long a quick finger may be gone, in ms, and whether its way is smoothed. */
++static int bridge_short = 50 /* BRIDGE_SHORT */, touch_smooth = 0;
++SYSCTL_INT(_kern, OID_AUTO, touch_bridge, CTLFLAG_RW, &bridge_short, 0, "");
++SYSCTL_INT(_kern, OID_AUTO, touch_smooth, CTLFLAG_RW, &touch_smooth, 0, "");
++
++/* For the screen's log, in us: when iOS was told of the finger, of its first move and of its end, and when it was last seen. */
++volatile uint32_t SC6820i_finger[4];
++extern volatile uint32_t SC6820i_refresh, SC6820i_refresh_at;   /* the number and time of the last frame iOS was called for */
++
++/*
++ * The chip gives 50 places a second and the screen wants 60 frames: every sixth frame has no new place and what
++ * hangs on the finger jerks. So each frame gets the place where the finger is by now, from its last two places
++ * and for no more than 10 ms ahead.
++ */
++static struct { struct zt_finger at[2]; uint32_t when[2]; int n; } way[ZT_FINGERS];
++
++static void way_add(const struct zt_state *is, uint32_t us)
++{
++    int i;
++
++    for (i = 0; i < ZT_FINGERS; i++) {
++        if (!is->finger[i].down) {
++            way[i].n = 0;
++            continue;
++        }
++        way[i].at[0] = way[i].at[1];
++        way[i].when[0] = way[i].when[1];
++        way[i].at[1] = is->finger[i];
++        way[i].when[1] = us;
++        if (way[i].n < 2)
++            way[i].n++;
++    }
++}
++
++static uint16_t way_on(int a, int b, int ahead, int apart, int top)
++{
++    int r = b + (b - a) * ahead / apart;
++
++    return (uint16_t)(r < 0 ? 0 : r >= top ? top - 1 : r);
++}
++
++/* Where finger i is at the time us. */
++static struct zt_finger way_now(int i, uint32_t us)
++{
++    struct zt_finger f = way[i].at[1];
++    int apart = (int)(way[i].when[1] - way[i].when[0]), ahead = (int)(us - way[i].when[1]) - 3000;
++
++    if (way[i].n < 2 || apart < 4000 || apart > 45000 || !FAR(way[i].at[0], way[i].at[1], 5))
++        return f;
++    if (ahead > 10000)
++        ahead = 10000;
++    if (ahead < -apart)
++        ahead = -apart;
++    f.x = way_on(way[i].at[0].x, f.x, ahead, apart, WIDTH);
++    f.y = way_on(way[i].at[0].y, f.y, ahead, apart, HEIGHT);
++    return f;
++}
++
++static int smooth_on(void)
++{
++    return touch_smooth && !touch_sim && (uint32_t) touch_us() - SC6820i_refresh_at < 40000;
++}
++
++static int smooth_due(void)
++{
++    static uint32_t seen;
++
++    if (!smooth_on() || SC6820i_refresh == seen)
++        return 0;
++    seen = SC6820i_refresh;
++    return way[0].n || way[1].n;
++}
++
++static void tell_ios(const struct zt_state *is, uint32_t now, int frame)
 +{
 +    static const uint16_t usage[KEYS] = { 0x40, 0x40, 0x40, 0xE9, 0xEA, 0x30 };
 +    static struct zt_state told;
 +    static uint32_t before;
 +    struct hid_finger f[ZT_FINGERS];
-+    int i, changed = 0, moved = 0;
++    struct zt_state soft;
++    int i, changed = 0, moved = 0, smooth = smooth_on();
 +
 +    if (!SC6820i_hid_ready()) {
 +        bzero(&told, sizeof(told));
 +        return;
 +    }
++    for (i = 0; smooth && i < ZT_FINGERS; i++)
++        changed |= !told.finger[i].down != !is->finger[i].down;
++    if (smooth && !changed) {
++        soft = *is;
++        for (i = 0; frame && i < ZT_FINGERS; i++)
++            if (is->finger[i].down && way[i].n) {
++                soft.finger[i] = way_now(i, (uint32_t) touch_us());
++                soft.finger[i].down = is->finger[i].down;
++            }
++        is = &soft;
++    }
++    changed = 0;
 +    for (i = 0; i < ZT_FINGERS; i++) {
 +        const struct zt_finger *a = &told.finger[i], *b = &is->finger[i], *p = b->down ? b : a;
 +
@@ -3729,7 +3817,15 @@
 +        moved |= b->down && (a->x != b->x || a->y != b->y);
 +    }
 +    /* A finger that rests is told of as well, ten times a second, as Apple's panels do: iOS waits for it when something is held. */
-+    if ((changed || (moved && now - before >= 14) || (now - before >= 100 && (is->finger[0].down || is->finger[1].down))) && SC6820i_hid_fingers(f)) {
++    if ((changed || (moved && (smooth ? frame : now - before >= 14)) || (now - before >= 100 && (is->finger[0].down || is->finger[1].down))) && SC6820i_hid_fingers(f)) {
++        uint32_t us = (uint32_t) touch_us();
++
++        if (is->finger[0].down && !told.finger[0].down)
++            SC6820i_finger[0] = us, SC6820i_finger[1] = SC6820i_finger[2] = 0;
++        else if (is->finger[0].down && moved && !SC6820i_finger[1])
++            SC6820i_finger[1] = us;
++        else if (!is->finger[0].down && told.finger[0].down)
++            SC6820i_finger[2] = us;
 +        bcopy(is->finger, told.finger, sizeof(told.finger));
 +        before = now;
 +    }
@@ -3761,7 +3857,6 @@
 +    int i;
 +
 +    for (i = 0; i < ZT_FINGERS; i++) {
-+#define FAR(a, b, d) ((a).x > (b).x + (d) || (b).x > (a).x + (d) || (a).y > (b).y + (d) || (b).y > (a).y + (d))
 +        uint32_t away = t[i].gone ? now - t[i].gone : 0;
 +        int over = 0;
 +
@@ -3813,7 +3908,7 @@
 +                t[i].sub = zt.sub[i];
 +                away = 0;
 +            }
-+            if (away <= (t[i].carries ? BRIDGE_CARRY : slow ? BRIDGE_LONG : BRIDGE_SHORT))
++            if (away <= (t[i].carries ? BRIDGE_CARRY : slow ? BRIDGE_LONG : (uint32_t) bridge_short))
 +                is->finger[i] = last[i];
 +            else
 +                over = 1;
@@ -4046,6 +4141,7 @@
 +
 +    bzero(&was, sizeof(was));
 +    bzero(&is, sizeof(is));
++    bzero(&ios, sizeof(ios));
 +    for (tries = 0; !touch_sim; tries++) {
 +        if (!(step = touch_start()))
 +            break;
@@ -4075,8 +4171,11 @@
 +                answer();
 +            touch_go = 0;
 +        }
-+        if (!tick && (touch_sim || !touch_irq_low()))
++        if (!tick && (touch_sim || !touch_irq_low())) {
++            if (!touch_sim && smooth_due())
++                tell_ios(&ios, now, 1);
 +            continue;
++        }
 +        if (tick)
 +            looked = now;
 +        if (!touch_sim && !map_lines) {
@@ -4144,10 +4243,14 @@
 +                busy = zt.mode ? 60 : 500;             /* looks, a second */
 +            else if (busy)
 +                busy--;
++            if (is.finger[0].down)
++                SC6820i_finger[3] = (uint32_t) touch_us();
 +            bridge(&ios, now);
 +        }
 +        ghost(&ios);
-+        tell_ios(&ios, now);
++        if (r > 0 || !(ios.finger[0].down || ios.finger[1].down))
++            way_add(&ios, (uint32_t) touch_us());
++        tell_ios(&ios, now, !touch_sim && smooth_due());
 +    }
 +}
 +
@@ -9419,7 +9522,7 @@
 +#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
-@@ -0,0 +1,1164 @@
+@@ -0,0 +1,1178 @@
 +/*
 + * What iOS 6 needs to show something on the Samsung GT-S7262:
 + *
@@ -10133,6 +10236,8 @@
 +
 +/* ---- The screen. ---- */
 +
++extern "C" { extern volatile uint32_t SC6820i_finger[4]; volatile uint32_t SC6820i_refresh, SC6820i_refresh_at; }
++
 +/* What the library sends for a frame. Layers it did not touch keep what they had. */
 +struct Rect { int x, y, w, h; };
 +struct Swap {
@@ -10312,7 +10417,7 @@
 +    showing += t[2] - t[1];
 +    {
 +        /* How long each frame stood: something that moves should get a new one every 16.7 ms. */
-+        static uint32_t before, late[4], worst;
++        static uint32_t before, late[4], worst, told;
 +        uint32_t gap = t[2] - before;
 +
 +        before = t[2];
@@ -10323,6 +10428,16 @@
 +            late[3] += gap > 150000;
 +            if (gap > worst)
 +                worst = gap;
++            if (gap > 42000 && told < 400) {
++                /* What the finger did meanwhile: times from the last frame, - when it was before that. */
++                uint32_t from = t[2] - gap;
++
++                told++;
++                SC6820i_log("screen: stood %u ms; finger down %d, moved %d, last seen %d, lifted %d; called %d, drawn %d", gap / 1000,
++                            (int) (SC6820i_finger[0] - from) / 1000, SC6820i_finger[1] ? (int) (SC6820i_finger[1] - from) / 1000 : -9999,
++                            (int) (SC6820i_finger[3] - from) / 1000, SC6820i_finger[2] ? (int) (SC6820i_finger[2] - from) / 1000 : -9999,
++                            (int) (SC6820i_refresh_at - from) / 1000, (int) (t[0] - from) / 1000);
++            }
 +        }
 +        if (timed == 49) {
 +            SC6820i_log("screen: frames that stood for two %u, up to four %u, up to nine %u, more %u, the longest %u ms", late[0], late[1],
@@ -10436,6 +10551,8 @@
 +    }
 +    due = now + period;
 +    ticks++;
++    SC6820i_refresh_at = (uint32_t) SC6820i_get_timebase();
++    SC6820i_refresh++;
 +    args[0] = (uint32_t) ticks;
 +    args[1] = (uint32_t) (ticks >> 32);
 +    args[2] = (uint32_t) now;
