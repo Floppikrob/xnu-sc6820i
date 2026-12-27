@@ -258,7 +258,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,1066 @@
+@@ -0,0 +1,1067 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN, /dev/ios0 and /dev/ios1 for the SC6820i. Only the last two can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -279,6 +279,7 @@
 +#include <sys/disk.h>
 +#include <sys/stat.h>
 +#include <sys/uio_internal.h>
++#include <sys/sysctl.h>
 +#include <libkern/libkern.h>
 +#include <kern/locks.h>
 +#include <kern/thread.h>
