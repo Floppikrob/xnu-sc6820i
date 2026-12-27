@@ -9159,6 +9159,47 @@
 +}
 +#endif
 +#endif /* BOARD_CONFIG_SC6820I */
+--- base4/bsd/kern/kern_descrip.c
++++ work/bsd/kern/kern_descrip.c
+@@ -1756,6 +1756,38 @@
+ 		break;
+ 	}
+ 	
++#else /* !CONFIG_PROTECT */
++
++	/*
++	 * This phone has no hardware file encryption, but programs written for an iPhone 3GS mark their
++	 * files as protected and give up when that fails (sqlite does not open such a database at all).
++	 * So the mark is checked and accepted; the file is then stored as every other file is.
++	 */
++	case F_GETPROTECTIONCLASS:
++	case F_SETPROTECTIONCLASS: {
++		tmp = CAST_DOWN_EXPLICIT(uint32_t, uap->arg);
++
++		if (fp->f_type != DTYPE_VNODE) {
++			error = EBADF;
++			goto out;
++		}
++		vp = (struct vnode *)fp->f_data;
++		proc_fdunlock(p);
++
++		if (vnode_getwithref(vp)) {
++			error = ENOENT;
++			goto outdrop;
++		}
++		if (uap->cmd == F_GETPROTECTIONCLASS)
++			*retval = 4;			/* class D: readable at any time, which is true */
++		else if (tmp < 1 || tmp > 6)
++			error = EINVAL;
++		else if (vnode_authorize(vp, NULLVP, (KAUTH_VNODE_ACCESS | KAUTH_VNODE_WRITE_DATA), vfs_context_current()) != 0)
++			error = EBADF;
++		vnode_put(vp);
++		break;
++	}
++
+ #endif /* CONFIG_PROTECT */
+ 
+ 	case F_MOVEDATAEXTENTS: {
 --- base4/bsd/kern/kern_exec.c
 +++ work/bsd/kern/kern_exec.c
 @@ -1454,6 +1454,10 @@
@@ -9689,6 +9730,20 @@
  		/* Let close know that we're about to do an upcall */
  		so->so_upcallusecount++;
  
+--- base4/bsd/sys/attr.h
++++ work/bsd/sys/attr.h
+@@ -357,8 +357,9 @@
+  */
+ #define ATTR_CMN_RETURNED_ATTRS			0x80000000
+ 
+-#define ATTR_CMN_VALIDMASK			0x9FE7FFFF
+-#define ATTR_CMN_SETMASK			0x01C7FF00
++#define ATTR_CMN_DATA_PROTECT_FLAGS		0x40000000
++#define ATTR_CMN_VALIDMASK			0xDFE7FFFF
++#define ATTR_CMN_SETMASK			0x41C7FF00
+ #define ATTR_CMN_VOLSETMASK			0x00006700
+ 
+ #define ATTR_VOL_FSTYPE				0x00000001
 --- base4/bsd/sys/spawn_internal.h
 +++ work/bsd/sys/spawn_internal.h
 @@ -54,6 +54,7 @@
@@ -9760,6 +9815,53 @@
  			threadsignal(th_act, ux_signal, code[0]);
  	    }
  	    if (p != NULL) 
+--- base4/bsd/vfs/vfs_attrlist.c
++++ work/bsd/vfs/vfs_attrlist.c
+@@ -396,6 +396,7 @@
+ 	{ATTR_CMN_PARENTID,	VATTR_BIT(va_parentid),		sizeof(uint64_t),		KAUTH_VNODE_READ_ATTRIBUTES},
+ 	{ATTR_CMN_FULLPATH, 0, 	sizeof(struct attrreference),	KAUTH_VNODE_READ_ATTRIBUTES	},
+ 	{ATTR_CMN_ADDEDTIME, VATTR_BIT(va_addedtime), ATTR_TIME_SIZE,	KAUTH_VNODE_READ_ATTRIBUTES}, 
++	{ATTR_CMN_DATA_PROTECT_FLAGS, 0,			sizeof(uint32_t),		KAUTH_VNODE_READ_ATTRIBUTES},
+ 	{ATTR_CMN_RETURNED_ATTRS, 0,				sizeof(attribute_set_t),	0},
+ 	{0, 0, 0, 0}
+ };
+@@ -1772,6 +1773,10 @@
+ 		ATTR_PACK_TIME(ab, va.va_addedtime, proc_is64);
+ 		ab.actual.commonattr |= ATTR_CMN_ADDEDTIME;
+ 	}
++	if (al.commonattr & ATTR_CMN_DATA_PROTECT_FLAGS) {
++		ATTR_PACK4(ab, (uint32_t) 4);		/* see F_GETPROTECTIONCLASS */
++		ab.actual.commonattr |= ATTR_CMN_DATA_PROTECT_FLAGS;
++	}
+ 
+ 	/* directory attributes *********************************************/
+ 	if (al.dirattr && (vtype == VDIR)) {
+@@ -2286,6 +2291,15 @@
+ 		ATTR_UNPACK(va.va_guuid);
+ 		VATTR_SET_ACTIVE(&va, va_guuid);
+ 	}
++	if (al.commonattr & ATTR_CMN_DATA_PROTECT_FLAGS) {
++		uint32_t class;				/* see F_SETPROTECTIONCLASS: checked and accepted */
++
++		ATTR_UNPACK(class);
++		if (class < 1 || class > 6) {
++			error = EINVAL;
++			goto out;
++		}
++	}
+ 
+ 	/* volume */
+ 	if (al.volattr & ATTR_VOL_INFO) {
+@@ -2334,6 +2348,9 @@
+ 		}
+ 	}
+ 
++	if (al.commonattr & ATTR_CMN_DATA_PROTECT_FLAGS)
++		action |= KAUTH_VNODE_WRITE_ATTRIBUTES;
++
+ 	if ((action != 0) && ((error = vnode_authorize(vp, NULL, action, ctx)) != 0)) {
+ 		VFS_DEBUG(ctx, vp, "ATTRLIST - ERROR: authorization failed");
+ 		goto out;
 --- base4/bsd/vfs/vfs_syscalls.c
 +++ work/bsd/vfs/vfs_syscalls.c
 @@ -3290,6 +3290,45 @@
