@@ -1,6 +1,6 @@
 --- base4/bsd/conf/files
 +++ work/bsd/conf/files
-@@ -151,6 +151,14 @@
+@@ -151,6 +151,15 @@
  bsd/dev/random/YarrowCoreLib/src/yarrowUtils.c		standard
  
  bsd/dev/memdev.c			standard
@@ -9,6 +9,7 @@
 +bsd/dev/sc6820i_mali.c		standard
 +bsd/dev/sc6820i_wifi.c		standard
 +bsd/dev/sc6820i_bt.c		standard
++bsd/dev/sc6820i_cam.c		standard
 +bsd/dev/sc6820i_wlan.c		standard
 +bsd/dev/sc6820i_touch.c		standard
 +bsd/dev/sc6820i_usb.c		standard
@@ -740,6 +741,556 @@
 +}
 +
 +#endif /* BOARD_CONFIG_SC6820I */
+--- base4/bsd/dev/sc6820i_cam.c
++++ work/bsd/dev/sc6820i_cam.c
+@@ -0,0 +1,152 @@
++/*
++ * The camera of the SC6820i for the kernel: the hardware part is in sc6820i_cam_core.h, what iOS sees of it in
++ * SC6820iCamera.cpp. One user at a time, all calls from one thread.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/vnode.h>
++#include <sys/kauth.h>
++#include <sys/fcntl.h>
++#include <sys/sysctl.h>
++#include <libkern/libkern.h>
++#include <machine/machine_routines.h>
++#include <mach/vm_param.h>
++#include <kern/kalloc.h>
++#include <vm/vm_kern.h>
++
++extern void SC6820i_log(const char *fmt, ...);
++extern uint64_t SC6820i_get_timebase(void);
++extern uint32_t SC6820i_ana(uint32_t off, uint32_t mask, uint32_t value);
++extern vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t bytes);
++extern void IOSleep(unsigned int ms);
++extern void delay(int us);
++extern void SC6820i_flush_all(void);
++extern unsigned int pmap_find_phys(void *pmap, uint64_t va);
++extern void *kernel_pmap;
++
++int SC6820i_cam_open(int full, uint32_t *w, uint32_t *h);
++void SC6820i_cam_close(void);
++const uint8_t *SC6820i_cam_picture(uint32_t ms);
++void SC6820i_cam_said(const char *what);
++
++#include "sc6820i_cam_core.h"
++
++#define TABLES          8192
++#define SMALL           (640 * 480 * 3 / 2)
++#define LARGE           (1600 * 1200 * 3 / 2)
++
++static vm_offset_t memory[2];                   /* for the pictures of each size, one piece; kept once it is there */
++static int size_now;
++
++static int table_get(void)
++{
++    static const char path[] = "/usr/local/share/firmware/hi255.bin";
++    vfs_context_t ctx = vfs_context_kernel();
++    struct vnode *vp = NULL;
++    int error, left = 0;
++
++    if (cam.table)
++        return 0;
++    if ((error = vnode_open(path, FREAD, 0, 0, &vp, ctx))) {
++        SC6820i_log("camera: %s cannot be read: %d", path, error);
++        return error;
++    }
++    if (!(cam.table = (uint8_t *) kalloc(TABLES)))
++        error = ENOMEM;
++    else if (!(error = vn_rdwr(UIO_READ, vp, (caddr_t) cam.table, TABLES, 0, UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), &left, vfs_context_proc(ctx))))
++        cam.table_size = TABLES - (uint32_t) left;
++    (void) vnode_close(vp, FREAD, ctx);
++    if (error && cam.table) {
++        kfree(cam.table, TABLES);
++        cam.table = NULL;
++    }
++    return error;
++}
++
++/* Switches the camera on. 0 if pictures of *w x *h are on their way. */
++int SC6820i_cam_open(int full, uint32_t *w, uint32_t *h)
++{
++    uint32_t step = (full ? LARGE : SMALL) + PAGE_MASK, from = (uint32_t) SC6820i_get_timebase();
++    int e;
++
++    step &= ~PAGE_MASK;
++    if ((e = table_get()))
++        return e;
++    if (!memory[full] && kmem_alloc_contig(kernel_map, &memory[full], step * CAM_BUFFERS, PAGE_MASK, 0, 0, 0)) {
++        memory[full] = 0;
++        SC6820i_log("camera: no memory in one piece, %u bytes", step * CAM_BUFFERS);
++        return ENOMEM;
++    }
++    size_now = full;
++    *w = full ? 1600 : 640;
++    *h = full ? 1200 : 480;
++    bzero((void *) memory[full], step * CAM_BUFFERS);
++    SC6820i_flush_all();                        /* nothing of ours may be written over a picture later */
++    if (cam_on())
++        return EIO;
++    if (cam_start(*w, *h, (pmap_find_phys(kernel_pmap, memory[full]) << PAGE_SHIFT) | (memory[full] & PAGE_MASK), step)) {
++        cam_off();
++        return EIO;
++    }
++    SC6820i_log("camera: on after %u ms, %ux%u at %x", ((uint32_t) SC6820i_get_timebase() - from) / 1000, *w, *h, cam.place);
++    return 0;
++}
++
++void SC6820i_cam_close(void)
++{
++    SC6820i_log("camera: off, %u pictures, %u bad", cam.done, cam.bad);
++    cam_stop();
++    cam_off();
++}
++
++/* The next picture, or NULL if none comes within ms. */
++const uint8_t *SC6820i_cam_picture(uint32_t ms)
++{
++    uint32_t from = (uint32_t) SC6820i_get_timebase();
++    int n;
++
++    while ((n = cam_ready()) < 0) {
++        if ((uint32_t) SC6820i_get_timebase() - from > ms * 1000)
++            return NULL;
++        IOSleep(3);
++    }
++    SC6820i_flush_all();                        /* what the cache still holds of the picture before */
++    return (const uint8_t *) memory[size_now] + (uint32_t) n * cam.step;
++}
++
++void SC6820i_cam_said(const char *what)
++{
++    uint32_t i;
++
++    SC6820i_log("camera: %s: pictures %u, bad %u, raw %x, frames %x, sensor %x", what, cam.done, cam.bad, CAM_REG(cam.dcam + 0x3C),
++                CAM_REG(cam.dcam + 0x12C), cam_get(4));
++    for (i = 0; i < 0x24; i += 0x10)
++        SC6820i_log("camera: bus %x: %x %x %x %x, link %x %x %x %x", i, CAM_REG(cam.ahb + i), CAM_REG(cam.ahb + i + 4), CAM_REG(cam.ahb + i + 8),
++                    CAM_REG(cam.ahb + i + 12), CAM_REG(cam.csi + i), CAM_REG(cam.csi + i + 4), CAM_REG(cam.csi + i + 8), CAM_REG(cam.csi + i + 12));
++    SC6820i_log("camera: clocks %x %x %x %x, supply %x %x", CAM_REG(cam.greg + 8), CAM_REG(cam.greg + 0x1C), CAM_REG(cam.greg + 0x5C),
++                CAM_REG(cam.greg + 0x70), SC6820i_ana(0x610, 0, 0), SC6820i_ana(0x620, 0, 0));
++}
++
++/* kern.camera = 1 shows the camera to iOS; 0 since the start: iOS does not know of it. */
++extern void SC6820i_camera_show(void);
++static int shown;
++
++static int camera(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++    int v = shown, e;
++
++    if ((e = sysctl_handle_int(oidp, &v, 0, req)) || !req->newptr)
++        return e;
++    if ((e = proc_suser(current_proc())))
++        return e;
++    if (v && !shown) {
++        shown = 1;
++        SC6820i_camera_show();
++    }
++    return 0;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, camera, CTLTYPE_INT | CTLFLAG_RW, 0, 0, camera, "I", "");
++#endif
+--- base4/bsd/dev/sc6820i_cam_core.h
++++ work/bsd/dev/sc6820i_cam_core.h
+@@ -0,0 +1,392 @@
++/*
++ * The camera of the GT-S7262: a Hynix Hi255 (2 megapixels) that sends finished YUV pictures over one MIPI lane into
++ * the capture block of the SC6820i, which writes them to memory.
++ *
++ * The includer supplies ml_io_map(), SC6820i_ana(), SC6820i_log(), IOSleep(), delay() and SC6820i_get_timebase()
++ * (microseconds). The same code runs as a program in the recovery system: logs/cam/ctest.c.
++ *
++ * What the sensor wants to be told comes from a file, see cam_load().
++ */
++#define CAM_REG(a)      (*(volatile uint32_t *) (a))
++#define CAM_LINE(n)     ((n) - 16)              /* Samsung counts these lines from 16 */
++#define CAM_RESET       CAM_LINE(41)
++#define CAM_STANDBY     CAM_LINE(43)            /* high: awake */
++#define CAM_ADDRESS     0x20
++#define CAM_CHIP        0xB4
++#define CAM_BUFFERS     3
++#define CAM_DONE        (1u << 4)               /* a whole picture is in memory */
++#define CAM_BAD         (1u << 5 | 1u << 6 | 1u << 7)   /* memory too slow, a line or a picture not whole */
++
++static struct {
++    vm_offset_t dcam, csi, i2c, ahb, greg, pin, gpio;
++    uint8_t *table;
++    uint32_t table_size;
++    uint32_t place, step, luma, next, current;  /* the ring of pictures in memory, physical */
++    uint32_t done, bad;
++    int powered, running;
++} cam;
++
++static void cam_set(vm_offset_t a, uint32_t clear, uint32_t set)
++{
++    boolean_t on = ml_set_interrupts_enabled(FALSE);
++
++    CAM_REG(a) = (CAM_REG(a) & ~clear) | set;
++    __asm__ volatile("dsb");
++    (void) ml_set_interrupts_enabled(on);
++}
++
++static void cam_line(uint32_t n, int high)
++{
++    vm_offset_t g = cam.gpio + n / 16 * 0x80;
++    uint32_t bit = 1u << n % 16;
++
++    cam_set(g + 0x28, bit, 0);                  /* no input */
++    cam_set(g + 0x04, 0, bit);
++    cam_set(g + 0x08, 0, bit);
++    cam_set(g + 0x00, high ? 0 : bit, high ? bit : 0);
++}
++
++/* ---- The bus to the sensor. ---- */
++
++static int cam_i2c_step(uint32_t cmd)
++{
++    int spin = 4000;
++
++    CAM_REG(cam.i2c + 4) = cmd;
++    __asm__ volatile("dsb");
++    while (!(CAM_REG(cam.i2c) & 1) && --spin)
++        delay(1);
++    while ((CAM_REG(cam.i2c + 4) & 0x80) && spin && --spin)
++        delay(1);
++    if (!spin)
++        return -1;
++    if ((cmd & 4) && (CAM_REG(cam.i2c + 4) & 0x40))
++        return -2;                              /* nobody answered */
++    return 0;
++}
++
++static void cam_i2c_ack(void) { CAM_REG(cam.i2c + 4) = (CAM_REG(cam.i2c + 4) & 0xFF00) | 1; __asm__ volatile("dsb"); }
++
++static void cam_i2c_reset(void)
++{
++    CAM_REG(cam.i2c) = 0;
++    CAM_REG(cam.i2c + 0x10) = 1;
++    CAM_REG(cam.i2c + 0x10) = 0;
++    CAM_REG(cam.i2c + 8) = 26000000 / (4 * 100000) - 1;
++    CAM_REG(cam.i2c + 0xC) = 0;
++    CAM_REG(cam.i2c) = 0x18;
++    CAM_REG(cam.i2c + 4) = 1;
++    __asm__ volatile("dsb");
++}
++
++static int cam_put(uint32_t reg, uint32_t value)
++{
++    int e, tries;
++
++    for (tries = 0; tries < 3; tries++) {
++        if (!(e = cam_i2c_step((CAM_ADDRESS << 1) << 8 | 0x20 | 4))) {
++            cam_i2c_ack();
++            if (!(e = cam_i2c_step(reg << 8 | 4))) {
++                cam_i2c_ack();
++                if (!(e = cam_i2c_step(value << 8 | 4 | 0x10))) {
++                    cam_i2c_ack();
++                    return 0;
++                }
++            }
++        }
++        cam_i2c_reset();
++        delay(100);
++    }
++    return e;
++}
++
++static int cam_get(uint32_t reg)
++{
++    int e;
++
++    if ((e = cam_i2c_step((CAM_ADDRESS << 1) << 8 | 0x20 | 4)))
++        goto bad;
++    cam_i2c_ack();
++    if ((e = cam_i2c_step(reg << 8 | 4 | 0x10)))
++        goto bad;
++    cam_i2c_ack();
++    if ((e = cam_i2c_step((CAM_ADDRESS << 1 | 1) << 8 | 0x20 | 4)))
++        goto bad;
++    cam_i2c_ack();
++    if ((e = cam_i2c_step(8 | 0x10 | 2)))
++        goto bad;
++    e = CAM_REG(cam.i2c + 4) >> 8 & 0xFF;
++    cam_i2c_ack();
++    return e;
++bad:
++    cam_i2c_reset();
++    return e;
++}
++
++/* The file: for each of three tables (start, 640x480, 1600x1200) a count in 2 bytes, then register and value. FF: a pause in ms, FF FF the end. */
++static int cam_table(uint32_t which)
++{
++    uint32_t at = 0, i, n, bad = 0;
++
++    for (;; which--) {
++        if (at + 2 > cam.table_size)
++            return -1;
++        n = cam.table[at] | cam.table[at + 1] << 8;
++        at += 2;
++        if (at + n * 2 > cam.table_size)
++            return -1;
++        if (!which)
++            break;
++        at += n * 2;
++    }
++    for (i = 0; i < n; i++, at += 2) {
++        uint32_t r = cam.table[at], v = cam.table[at + 1];
++
++        if (r != 0xFF)
++            bad += cam_put(r, v) != 0;
++        else if (v == 0xFF)
++            break;
++        else
++            IOSleep(v);
++        if (bad > 5)
++            return -2;
++    }
++    return bad ? -2 : 0;
++}
++
++/* ---- Clocks and supplies. ---- */
++
++static void cam_off(void)
++{
++    if (cam.powered) {
++        cam_line(CAM_RESET, 0);
++        IOSleep(1);
++        cam_set(cam.greg + 0x08, 1u << 14, 0);
++        cam_line(CAM_STANDBY, 0);
++        (void) SC6820i_ana(0x610, 3u << 8 | 3u << 12, 1u << 8 | 1u << 12);
++        IOSleep(1);
++        (void) SC6820i_ana(0x610, 3u << 10, 1u << 10);
++    }
++    cam_set(cam.ahb + 0x1C, 1u << 1, 0);
++    cam_set(cam.ahb + 0x08, 1u << 5, 0);
++    cam_set(cam.ahb + 0x00, 1u << 1 | 1u << 2 | 1u << 9 | 1u << 10, 0);
++    cam.powered = 0;
++}
++
++static int cam_on(void)
++{
++    static const uint16_t pads[][2] = { { 0xE4, 0x300 }, { 0x108, 0x130 }, { 0x10C, 0x130 }, { 0x110, 0x130 }, { 0x114, 0x188 }, { 0x118, 0x188 } };
++    uint32_t i;
++    int id;
++
++    if (!cam.dcam) {
++        cam.dcam = ml_io_map(0x20200000, 0x1000);
++        cam.csi = ml_io_map(0x60101000, 0x1000);
++        cam.i2c = ml_io_map(0x46001000, 0x1000);
++        cam.ahb = ml_io_map(0x20900000, 0x1000) + 0x200;
++        cam.greg = ml_io_map(0x4B000000, 0x1000);
++        cam.pin = ml_io_map(0x4C000000, 0x1000);
++        cam.gpio = ml_io_map(0x4A000000, 0x1000);
++    }
++    for (i = 0; i < sizeof(pads) / sizeof(pads[0]); i++)
++        CAM_REG(cam.pin + pads[i][0]) = pads[i][1];
++    cam_set(cam.pin + 0x04, 0, 3u << 29);
++
++    cam_set(cam.ahb + 0x08, 0, 1u << 10);                       /* the way to memory, then the blocks on it */
++    cam_set(cam.ahb + 0x00, 0, 1u << 13);
++    cam_set(cam.greg + 0x70, 3u << 4 | 3u << 18 | 3u << 20 | 3u << 22, 2u << 18);
++    cam_set(cam.greg + 0x1C, 7u << 24, 1u << 24);               /* 48 MHz / 2 for the sensor */
++    cam_set(cam.ahb + 0x00, 0, 1u << 1 | 1u << 2 | 1u << 9 | 1u << 10);
++    cam_set(cam.ahb + 0x08, 0, 1u << 5);
++    cam_set(cam.ahb + 0x1C, 0, 1u << 1);                        /* the MIPI receiver */
++    cam_set(cam.greg + 0x08, 0, 1u << 29);                      /* the bus */
++    cam_set(cam.greg + 0x4C, 0, 1u << 2);
++    delay(10);
++    cam_set(cam.greg + 0x4C, 1u << 2, 0);
++    cam_i2c_reset();
++
++    cam.powered = 1;
++    cam_line(CAM_RESET, 0);
++    cam_line(CAM_STANDBY, 0);
++    (void) SC6820i_ana(0x620, 0xFFF, 0xA99);              /* 2.8 V, 1.8 V, 1.8 V: each bit of the choice has a second one with its opposite */
++    (void) SC6820i_ana(0x610, 3u << 10, 2u << 10);
++    IOSleep(1);
++    (void) SC6820i_ana(0x610, 3u << 12, 2u << 12);
++    IOSleep(1);
++    (void) SC6820i_ana(0x610, 3u << 8, 2u << 8);
++    IOSleep(5);
++    cam_line(CAM_STANDBY, 1);
++    IOSleep(10);
++    cam_set(cam.greg + 0x08, 0, 1u << 14);
++    IOSleep(40);
++    cam_line(CAM_RESET, 0);
++    IOSleep(10);
++    cam_line(CAM_RESET, 1);
++    IOSleep(2);
++    if ((id = cam_put(3, 0)) || (id = cam_get(4)) != CAM_CHIP) {
++        SC6820i_log("camera: the sensor says %d, supply %x %x", id, SC6820i_ana(0x610, 0, 0), SC6820i_ana(0x620, 0, 0));
++        cam_off();
++        return -1;
++    }
++    if ((id = cam_table(0))) {
++        SC6820i_log("camera: the first table failed, %d", id);
++        cam_off();
++        return -1;
++    }
++    return 0;
++}
++
++/* ---- The receiver. ---- */
++
++static void cam_phy_bits(uint32_t off, uint32_t clear, uint32_t set)
++{
++    CAM_REG(cam.csi + off) = (CAM_REG(cam.csi + off) & ~clear) | set;
++    __asm__ volatile("dsb");
++    delay(1);
++}
++
++static void cam_phy(uint32_t code, uint32_t data)
++{
++    cam_phy_bits(0x34, 1u << 16, 0);
++    cam_phy_bits(0x30, 0, 2);
++    cam_phy_bits(0x34, 0xFF, code);
++    cam_phy_bits(0x34, 0, 1u << 16);
++    cam_phy_bits(0x30, 2, 0);
++    cam_phy_bits(0x34, 1u << 16, 0);
++    cam_phy_bits(0x34, 0xFF, data);
++    cam_phy_bits(0x30, 0, 2);
++}
++
++static void cam_link(void)
++{
++    uint32_t i;
++
++    cam_set(cam.ahb + 0x10, 0, 1u << 27);
++    delay(1);
++    cam_set(cam.ahb + 0x10, 1u << 27, 0);
++    cam_phy_bits(0x08, 1, 0);
++    cam_phy_bits(0x0C, 1, 0);
++    cam_phy_bits(0x30, 0, 1);
++    cam_phy_bits(0x30, 1, 0);
++    cam_phy_bits(0x34, 1u << 16, 0);
++    cam_phy_bits(0x30, 0, 2);
++    for (i = 0x34; i <= 0x74; i += 0x10)
++        cam_phy(i, 0x14);
++    cam_phy_bits(0x34, 1u << 16, 0);
++    cam_phy_bits(0x30, 0, 2);
++    cam_phy_bits(0x34, 0xFF, 0);
++    cam_phy_bits(0x34, 0, 1u << 16);
++    cam_phy_bits(0x30, 2, 0);
++    cam_phy_bits(0x04, 3, 0);                   /* one lane */
++    cam_phy_bits(0x08, 0, 1);
++    cam_phy_bits(0x0C, 1, 0);
++    cam_phy_bits(0x0C, 0, 1);
++    cam_phy_bits(0x10, 1, 0);
++    cam_phy_bits(0x10, 0, 1);
++    CAM_REG(cam.csi + 0x28) = ~0u;
++    CAM_REG(cam.csi + 0x2C) = ~0u;
++}
++
++/* ---- Capture. ---- */
++
++static void cam_to(uint32_t n)
++{
++    CAM_REG(cam.dcam + 0x6C) = cam.place + n * cam.step;
++    CAM_REG(cam.dcam + 0x70) = cam.place + n * cam.step + cam.luma;
++    __asm__ volatile("dsb");
++}
++
++static void cam_reset_block(void)
++{
++    int spin = 1000;
++
++    cam_set(cam.dcam + 0x60, 0, 1u << 18);
++    while ((CAM_REG(cam.dcam + 0x68) & 1) && --spin)
++        delay(10);
++    cam_set(cam.ahb + 0x10, 0, 1u << 1 | 1u << 2);
++    delay(1);
++    cam_set(cam.ahb + 0x10, 1u << 1 | 1u << 2, 0);
++    cam_set(cam.dcam + 0x60, 1u << 18, 0);
++}
++
++static void cam_stop(void)
++{
++    if (cam.running) {
++        cam_set(cam.dcam + 0x04, 1, 0);
++        IOSleep(20);
++        cam_set(cam.dcam, 1, 0);
++        cam_reset_block();
++        cam_phy_bits(0x08, 1, 0);
++        (void) cam_put(3, 0);
++        (void) cam_put(1, 0x31);
++    }
++    cam.running = 0;
++}
++
++/* Pictures of w x h come into CAM_BUFFERS places, step bytes apart, from the physical address on: w * h bytes light, half as much colour. */
++static int cam_start(uint32_t w, uint32_t h, uint32_t place, uint32_t step)
++{
++    int e;
++
++    if ((e = cam_table(w > 640 ? 2 : 1))) {
++        SC6820i_log("camera: the table for %d failed, %d", w, e);
++        return e;
++    }
++    cam.place = place;
++    cam.luma = w * h;
++    cam.step = step;
++    (void) cam_put(3, 0);
++    (void) cam_put(1, 0x31);                    /* quiet while the receiver starts */
++    IOSleep(50);
++    cam_link();
++    cam_reset_block();
++    CAM_REG(cam.dcam + 0x00) = 0x200;           /* from MIPI */
++    CAM_REG(cam.dcam + 0x04) = 0x28;            /* two planes, no scaling */
++    CAM_REG(cam.dcam + 0x08) = h << 16 | w;
++    CAM_REG(cam.dcam + 0x0C) = h << 16 | w;
++    CAM_REG(cam.dcam + 0x10) = 0;
++    CAM_REG(cam.dcam + 0x14) = h << 16 | w;
++    CAM_REG(cam.dcam + 0x64) = 0x500;
++    CAM_REG(cam.dcam + 0x128) = 0x40;           /* 8 bits, YUYV, one after the other */
++    CAM_REG(cam.dcam + 0x12C) = 2;              /* the first pictures are thrown away */
++    CAM_REG(cam.dcam + 0x130) = 0;
++    CAM_REG(cam.dcam + 0x134) = (h - 1) << 16 | (w - 1);
++    CAM_REG(cam.dcam + 0x138) = 0;
++    CAM_REG(cam.dcam + 0x34) = 0;
++    CAM_REG(cam.dcam + 0x38) = 0x1FFF;
++    cam_to(0);
++    cam_set(cam.dcam, 0, 1);
++    cam_set(cam.dcam + 0x04, 0, 1u << 30);
++    cam_set(cam.dcam + 0x04, 1u << 30, 0);
++    cam_set(cam.dcam + 0x04, 0, 1);
++    cam_to(1);
++    cam_set(cam.dcam + 0x04, 0, 1u << 31);
++    cam.current = 0;
++    cam.next = 2;
++    cam.done = cam.bad = 0;
++    cam.running = 1;
++    (void) cam_put(3, 0);
++    (void) cam_put(1, 0x30);
++    return 0;
++}
++
++/* Which picture is ready, or -1. To be asked at least once a picture; it stays whole for two pictures more. */
++static int cam_ready(void)
++{
++    uint32_t s = CAM_REG(cam.dcam + 0x3C);
++    int n;
++
++    if (s & CAM_BAD) {
++        cam.bad++;
++        CAM_REG(cam.dcam + 0x38) = s & CAM_BAD;
++    }
++    if (!(s & CAM_DONE))
++        return -1;
++    CAM_REG(cam.dcam + 0x38) = CAM_DONE;
++    cam_to(cam.next);
++    cam.next = (cam.next + 1) % CAM_BUFFERS;
++    n = (int) cam.current;
++    cam.current = (cam.current + 1) % CAM_BUFFERS;
++    cam.done++;
++    return n;
++}
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
 @@ -0,0 +1,1073 @@
@@ -10374,9 +10925,425 @@
 +}
 +
 +#endif
+--- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iCamera.cpp
++++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iCamera.cpp
+@@ -0,0 +1,413 @@
++/*
++ * AppleH2CamIn: the camera as iOS 6 knows it from the iPhone 3GS. There a picture processor with a program of its own
++ * does the work; here the sensor sends finished pictures, and this driver copies them into the surfaces that the
++ * library (H2ISPServices, a copy of it is in H2ISP.mediacapture) hands in, one request a picture.
++ *
++ * Command numbers and structures follow from the way that library calls the driver.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++
++struct SC6820iView { uint8_t *at; uint32_t row, width, height; };
++
++extern "C" {
++void SC6820i_log(const char *fmt, ...);
++uint64_t SC6820i_get_timebase(void);
++int SC6820i_cam_open(int full, uint32_t *w, uint32_t *h);
++void SC6820i_cam_close(void);
++const uint8_t *SC6820i_cam_picture(uint32_t ms);
++void SC6820i_cam_said(const char *what);
++void SC6820i_camera_show(void);
++}
++/* In SC6820iDisplay.cpp, with the surfaces. */
++void *SC6820i_surface_hold(uint32_t id, SC6820iView view[2], uint32_t *format);
++void SC6820i_surface_drop(void *surface, const char *key, const void *data, uint32_t n);
++
++enum { k420v = 0x34323076, k420f = 0x34323066, k2vuy = 0x32767579 };
++
++/* What the library sends for each picture it wants. */
++struct Want { uint64_t callback, reference; uint32_t surface, width, height, form, still, zero; };
++
++/* What it wants to know of a finished one, 0xB4 bytes; from 0x6C on it does its own sums there. */
++struct Told {
++    uint32_t zero;
++    uint32_t exposure, rest;                    /* in lines, with 10000 lines times the next a second */
++    uint16_t line, gain, sensor, isp, average, red, green, blue;
++    uint8_t more[0x54 - 0x1C];
++    uint32_t module;                            /* 0x54 */
++    uint8_t overflow, focus, focusing, exposed, binned, focused, white, light, limits, pad;     /* 0x58 */
++    uint16_t bias;                              /* 0x62, 0x100: none */
++    uint32_t single, number;                    /* 0x64, 0x68 */
++    uint8_t sums[0xB4 - 0x6C];
++};
++
++class AppleH2CamIn : public IOService {
++    OSDeclareDefaultStructors(AppleH2CamIn);
++ public:
++    static AppleH2CamIn *root;
++    virtual bool start(IOService *provider);
++};
++AppleH2CamIn *AppleH2CamIn::root;
++#define super IOService
++OSDefineMetaClassAndStructors(AppleH2CamIn, IOService);
++
++bool AppleH2CamIn::start(IOService *provider)
++{
++    uint32_t kind = 1;                          /* the first sensor of the 3GS */
++
++    if (!super::start(provider))
++        return false;
++    setProperty("sensor-type", &kind, sizeof(kind));
++    setProperty("IOUserClientClass", "AppleH2CamInUserClient");
++    setName("AppleH2CamIn");
++    root = this;                                /* and nobody hears of it before it is asked for */
++    return true;
++}
++
++void SC6820i_camera_show(void)
++{
++    if (AppleH2CamIn::root)
++        AppleH2CamIn::root->registerService();
++}
++
++class AppleH2CamInUserClient : public IOUserClient {
++    OSDeclareDefaultStructors(AppleH2CamInUserClient);
++    enum { kRequests = 16 };
++    struct Request { Want want; OSAsyncReference64 whom; } queue[kRequests];
++    IOLock *lock;
++    mach_port_t port;
++    uint32_t in, out;                           /* counters; the difference is how many wait */
++    uint32_t full, number, focusing, space, calls, copied, slowest;
++    volatile bool wanted, on, thread;
++
++    static void run(void *me);
++    void work(void);
++    void fill(const uint8_t *from, uint32_t sw, uint32_t sh, SC6820iView *v, uint32_t format);
++    void answer(Request *r, IOReturn result, uint64_t when);
++    void abort(void);
++    IOReturn call(uint32_t selector, IOExternalMethodArguments *a);
++ public:
++    virtual bool start(IOService *provider);
++    virtual void free(void);
++    virtual IOReturn clientClose(void);
++    virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon);
++    virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++                                    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference);
++};
++#undef super
++#define super IOUserClient
++OSDefineMetaClassAndStructors(AppleH2CamInUserClient, IOUserClient);
++
++bool AppleH2CamInUserClient::start(IOService *provider)
++{
++    space = 1;
++    return OSDynamicCast(AppleH2CamIn, provider) && super::start(provider) && (lock = IOLockAlloc()) != NULL;
++}
++
++void AppleH2CamInUserClient::free(void)
++{
++    if (port)
++        releaseNotificationPort(port);
++    if (lock)
++        IOLockFree(lock);
++    super::free();
++}
++
++IOReturn AppleH2CamInUserClient::clientClose(void)
++{
++    wanted = false;
++    abort();
++    terminate();
++    return kIOReturnSuccess;
++}
++
++IOReturn AppleH2CamInUserClient::registerNotificationPort(mach_port_t newPort, UInt32 type, UInt32 refCon)
++{
++    mach_port_t old;
++
++    IOLockLock(lock);
++    old = port;
++    port = newPort;
++    IOLockUnlock(lock);
++    if (old)
++        releaseNotificationPort(old);
++    return kIOReturnSuccess;
++}
++
++/* The time of the picture goes as two numbers, the upper half first. */
++void AppleH2CamInUserClient::answer(Request *r, IOReturn result, uint64_t when)
++{
++    io_user_reference_t args[2] = { (uint32_t) (when >> 32), (uint32_t) when };
++    IOReturn e = kIOReturnNotOpen;
++
++    IOLockLock(lock);
++    if (port) {
++        setAsyncReference64(r->whom, port, (mach_vm_address_t) r->want.callback, r->want.reference);
++        e = sendAsyncResult64(r->whom, result, args, 2);
++    }
++    IOLockUnlock(lock);
++    if (e)
++        SC6820i_log("camera: a finished picture was not taken: %x", e);
++}
++
++void AppleH2CamInUserClient::abort(void)
++{
++    Request r;
++
++    for (;;) {
++        IOLockLock(lock);
++        if (in == out) {
++            IOLockUnlock(lock);
++            return;
++        }
++        r = queue[out++ % kRequests];
++        IOLockUnlock(lock);
++        answer(&r, kIOReturnAborted, mach_absolute_time());
++    }
++}
++
++/* From the sensor's picture (light, then blue and red in turn) to whatever size and form is asked for: the middle of it, if the shape differs. */
++void AppleH2CamInUserClient::fill(const uint8_t *from, uint32_t sw, uint32_t sh, SC6820iView *v, uint32_t format)
++{
++    static uint8_t light[256], colour[256], had;
++    const uint8_t *chroma = from + sw * sh;
++    uint32_t w = v[0].width, h = v[0].height, cw = sw, ch = sh, x, y, sx, sy, left, top;
++
++    if (!had) {                                 /* 420v wants 16-235 and 16-240 */
++        for (x = 0; x < 256; x++) {
++            light[x] = (uint8_t) (16 + x * 219 / 255);
++            colour[x] = (uint8_t) (16 + x * 224 / 255);
++        }
++        had = 1;
++    }
++    if (w * sh > h * sw)
++        ch = h * sw / w;
++    else
++        cw = w * sh / h;
++    left = (sw - cw) / 2 & ~1u;
++    top = (sh - ch) / 2 & ~1u;
++    sx = (cw << 16) / w;
++    sy = (ch << 16) / h;
++    if (format == k2vuy) {
++        for (y = 0; y < h; y++) {
++            uint32_t line = top + (y * sy >> 16), at = left << 16;
++            const uint8_t *l = from + line * sw, *c = chroma + line / 2 * sw;
++            uint8_t *d = v[0].at + y * v[0].row;
++
++            for (x = 0; x + 1 < w; x += 2, d += 4, at += 2 * sx) {
++                uint32_t p = at >> 16;
++
++                d[0] = colour[c[p & ~1u]];
++                d[1] = light[l[p]];
++                d[2] = colour[c[p | 1]];
++                d[3] = light[l[(at + sx) >> 16]];
++            }
++        }
++        return;
++    }
++    for (y = 0; y < h; y++) {
++        const uint8_t *l = from + (top + (y * sy >> 16)) * sw + left;
++        uint8_t *d = v[0].at + y * v[0].row;
++        uint32_t at = 0;
++
++        if (format == k420f && w == cw)
++            bcopy(l, d, w);
++        else if (w == cw)
++            for (x = 0; x + 3 < w; x += 4)
++                *(uint32_t *) (d + x) = light[l[x]] | light[l[x + 1]] << 8 | light[l[x + 2]] << 16 | (uint32_t) light[l[x + 3]] << 24;
++        else if (format == k420f)
++            for (x = 0; x < w; x++, at += sx)
++                d[x] = l[at >> 16];
++        else
++            for (x = 0; x < w; x++, at += sx)
++                d[x] = light[l[at >> 16]];
++    }
++    for (y = 0; y < v[1].height && y < h / 2; y++) {
++        const uint8_t *c = chroma + (top / 2 + (y * sy >> 16)) * sw + left;
++        uint8_t *d = v[1].at + y * v[1].row;
++        uint32_t at = 0;
++
++        if (format == k420f && w == cw)
++            bcopy(c, d, w);
++        else
++            for (x = 0; x + 1 < w; x += 2, at += sx) {
++                const uint8_t *p = c + (at >> 16) * 2;
++
++                d[x] = format == k420f ? p[0] : colour[p[0]];
++                d[x + 1] = format == k420f ? p[1] : colour[p[1]];
++            }
++    }
++}
++
++void AppleH2CamInUserClient::run(void *me)
++{
++    AppleH2CamInUserClient *c = (AppleH2CamInUserClient *) me;
++
++    c->work();
++    c->on = false;
++    c->thread = false;
++    c->release();
++}
++
++void AppleH2CamInUserClient::work(void)
++{
++    uint32_t w, h, missing = 0, form;
++    const uint8_t *picture;
++    SC6820iView view[2];
++    Request r;
++    Told told;
++
++    if (SC6820i_cam_open(full, &w, &h)) {
++        wanted = false;
++        return;
++    }
++    copied = slowest = 0;
++    on = true;
++    while (wanted && missing < 3) {
++        uint64_t when;
++        uint32_t t;
++        bool some;
++        void *s;
++
++        if (!(picture = SC6820i_cam_picture(1000))) {
++            SC6820i_cam_said("no picture for a second");
++            missing++;
++            continue;
++        }
++        missing = 0;
++        when = mach_absolute_time();
++        IOLockLock(lock);
++        if ((some = in != out))
++            r = queue[out++ % kRequests];
++        IOLockUnlock(lock);
++        if (!some)
++            continue;
++        t = (uint32_t) SC6820i_get_timebase();
++        if (!(s = SC6820i_surface_hold(r.want.surface, view, &form))) {
++            SC6820i_log("camera: no surface %u", r.want.surface);
++            answer(&r, kIOReturnBadArgument, when);
++            continue;
++        }
++        if (copied < 3)
++            SC6820i_log("camera: picture %u for surface %u: %ux%u form %x, rows %u %u, still %u", copied, r.want.surface, view[0].width,
++                        view[0].height, form, view[0].row, view[1].row, r.want.still);
++        fill(picture, w, h, view, form);
++        bzero(&told, sizeof(told));
++        told.exposure = 30000;
++        told.rest = 3000;
++        told.line = 100;
++        told.gain = told.sensor = told.isp = told.red = told.green = told.blue = told.bias = 0x100;
++        told.average = 128;
++        told.module = 0x3650;
++        told.focusing = focusing ? 2 : 3;
++        told.focused = told.white = told.light = 1;
++        told.number = ++number;
++        if (focusing)
++            focusing--;
++        SC6820i_surface_drop(s, "H2ISPFrameMetaData", &told, sizeof(told));
++        t = (uint32_t) SC6820i_get_timebase() - t;
++        if (t > slowest)
++            slowest = t;
++        copied++;
++        answer(&r, kIOReturnSuccess, when);
++    }
++    SC6820i_log("camera: %u pictures given, the slowest copy took %u us", copied, slowest);
++    SC6820i_cam_close();
++}
++
++IOReturn AppleH2CamInUserClient::call(uint32_t selector, IOExternalMethodArguments *a)
++{
++    uint32_t i;
++
++    switch (selector) {
++    case 8:                                     /* on: size (a row of the library's table), form, pictures a second */
++        if (a->scalarInputCount < 3)
++            return kIOReturnBadArgument;
++        for (i = 0; thread && !wanted && i < 200; i++)
++            IOSleep(10);
++        if (thread)
++            return kIOReturnSuccess;
++        full = a->scalarInput[0] == 5 || a->scalarInput[0] == 7;
++        number = 0;
++        wanted = thread = true;
++        retain();
++        if (!IOCreateThread(run, this)) {
++            wanted = thread = false;
++            release();
++            return kIOReturnNoResources;
++        }
++        return kIOReturnSuccess;
++    case 9:
++        wanted = false;
++        abort();
++        for (i = 0; thread && i < 200; i++)
++            IOSleep(10);
++        return kIOReturnSuccess;
++    case 0xA:
++        if (a->scalarOutputCount < 1)
++            return kIOReturnBadArgument;
++        a->scalarOutput[0] = on;
++        return kIOReturnSuccess;
++    case 0xB:
++        if (a->structureInputSize != sizeof(Want))
++            return kIOReturnBadArgument;
++        IOLockLock(lock);
++        if (in - out >= kRequests) {
++            IOLockUnlock(lock);
++            return kIOReturnNoResources;
++        }
++        bcopy(a->structureInput, &queue[in % kRequests].want, sizeof(Want));
++        in++;
++        IOLockUnlock(lock);
++        return kIOReturnSuccess;
++    case 0xC:
++        abort();
++        return kIOReturnSuccess;
++    case 0xD:
++        focusing = 3;                           /* the lens is fixed: it only looks busy for a moment */
++        return kIOReturnSuccess;
++    case 0x25: {
++        static const uint8_t module[6] = { 0x50, 0x36, 1, 0, 0, 0 };    /* the name of the 3GS's sensor: iOS has settings for it */
++
++        if (a->structureOutputSize < sizeof(module))
++            return kIOReturnBadArgument;
++        bcopy(module, a->structureOutput, sizeof(module));
++        a->structureOutputSize = sizeof(module);
++        return kIOReturnSuccess;
++    }
++    case 0x29:
++        if (a->scalarInputCount)
++            space = (uint32_t) a->scalarInput[0];
++        return kIOReturnSuccess;
++    case 0x2A:
++        if (a->scalarOutputCount < 1)
++            return kIOReturnBadArgument;
++        a->scalarOutput[0] = space;
++        return kIOReturnSuccess;
++    }
++    /* Settings of the picture processor: taken, and asked for they are all 0. */
++    for (i = 0; i < a->scalarOutputCount; i++)
++        a->scalarOutput[i] = 0;
++    if (a->structureOutput && a->structureOutputSize)
++        bzero(a->structureOutput, a->structureOutputSize);
++    return kIOReturnSuccess;
++}
++
++IOReturn AppleH2CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++                                                IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
++{
++    IOReturn r = isInactive() ? kIOReturnNotAttached : call(selector, a);
++
++    if (r || (calls < 80 && selector != 0xA && !(selector == 0xB && number > 3))) {
++        calls++;
++        SC6820i_log("camera: command %x (%d: %x %x %x, %d bytes): %x", selector, a->scalarInputCount, a->scalarInputCount ? (uint32_t) a->scalarInput[0] : 0,
++                    a->scalarInputCount > 1 ? (uint32_t) a->scalarInput[1] : 0, a->scalarInputCount > 2 ? (uint32_t) a->scalarInput[2] : 0,
++                    a->structureInputSize, r);
++    }
++    return r;
++}
++
++#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iDisplay.cpp
-@@ -0,0 +1,1180 @@
+@@ -0,0 +1,1245 @@
 +/*
 + * What iOS 6 needs to show something on the Samsung GT-S7262:
 + *
@@ -11086,6 +12053,71 @@
 +                    a->structureInputSize, a->structureOutputSize, r);
 +    }
 +    return r;
++}
++
++/* ---- For the camera, which fills surfaces from inside the kernel. ---- */
++
++struct SC6820iView { uint8_t *at; uint32_t row, width, height; };
++
++/* Whole pictures only: every part has to lie inside. */
++void *SC6820i_surface_hold(uint32_t id, SC6820iView view[2], uint32_t *format)
++{
++    IOCoreSurfaceRoot *root = IOCoreSurfaceRoot::root;
++    SC6820iSurface *s = root ? root->holdLocked(id) : NULL;
++    uint8_t *p;
++    uint32_t i;
++
++    if (!s)
++        return NULL;
++    IOLockLock(root->lock);
++    p = (uint8_t *) (uintptr_t) s->pixels();
++    IOLockUnlock(root->lock);
++    bzero(view, 2 * sizeof(view[0]));
++    if (p && s->planes >= 2) {
++        for (i = 0; i < 2; i++) {
++            SC6820iSurface::Plane *a = &s->plane[i];
++
++            view[i].at = p + a->offset;
++            view[i].row = a->row;
++            view[i].width = a->width;
++            view[i].height = a->height;
++            if ((uint64_t) a->offset + (uint64_t) a->row * a->height > s->size || a->row < a->width * (i ? 2 : 1))
++                p = NULL;
++        }
++        if (view[1].width * 2 < view[0].width || !view[0].height || !view[0].width)
++            p = NULL;
++    } else if (p) {
++        view[0].at = p + s->offset;
++        view[0].row = s->row;
++        view[0].width = s->width;
++        view[0].height = s->height;
++        if (s->format != 0x32767579 || !s->width || !s->height || s->row < s->width * 2 || (uint64_t) s->offset + (uint64_t) s->row * s->height > s->size)
++            p = NULL;
++    }
++    if (!p) {
++        SC6820i_log("surface: %u is not for a camera: %ux%u form %x, %u planes, %u bytes", id, s->width, s->height, s->format, s->planes, s->size);
++        root->dropLocked(s);
++        return NULL;
++    }
++    *format = s->format;
++    return s;
++}
++
++void SC6820i_surface_drop(void *surface, const char *key, const void *data, uint32_t n)
++{
++    IOCoreSurfaceRoot *root = IOCoreSurfaceRoot::root;
++    SC6820iSurface *s = (SC6820iSurface *) surface;
++    OSData *d = OSData::withBytes(data, n);
++
++    IOLockLock(root->lock);
++    if (d) {
++        s->values->setObject(key, d);
++        d->release();
++        s->valuesChanged();
++    }
++    s->changed();
++    root->drop(s);
++    IOLockUnlock(root->lock);
 +}
 +
 +/* ---- The screen. ---- */
@@ -12884,7 +13916,7 @@
          * messages the kernel after the in-kernel linker has been
 --- base4/iokit/KernelConfigTables.cpp
 +++ work/iokit/KernelConfigTables.cpp
-@@ -47,6 +47,116 @@
+@@ -47,6 +47,121 @@
  "     'IOProviderClass' = IOPlatformExpertDevice;"
  "     'IOProbeScore'    = 1000:32;"
  "   },"
@@ -12940,6 +13972,11 @@
 +"     'IOClass'         = AppleCLCD;"
 +"     'IOProviderClass' = IOCoreSurfaceRoot;"
 +"     'IOMatchCategory' = AppleCLCD;"
++"   },"
++"   {"
++"     'IOClass'         = AppleH2CamIn;"
++"     'IOProviderClass' = IOCoreSurfaceRoot;"
++"     'IOMatchCategory' = AppleH2CamIn;"
 +"   },"
 +"   {"
 +"     'IOClass'         = IOHIDEventService;"
@@ -13043,7 +14080,7 @@
  //
 --- base4/iokit/conf/files.arm
 +++ work/iokit/conf/files.arm
-@@ -16,6 +16,16 @@
+@@ -16,6 +16,17 @@
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMNMI.cpp        optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMCHRPNVRAM.cpp  optional iokitcpp
  iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iPE.cpp         optional iokitcpp
@@ -13054,6 +14091,7 @@
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBattery.cpp    optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iTilt.cpp    optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp      optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iCamera.cpp     optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iNetworkStack.cpp optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iIdentity.cpp   optional iokitcpp
 +iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iBacklight.cpp  optional iokitcpp
@@ -14261,7 +15299,7 @@
  void sleh_fatal_exception(abort_information_context_t * arm_ctx, char *message)
  {
      debug_mode = TRUE;
-@@ -161,6 +167,488 @@
+@@ -161,6 +167,489 @@
   * Handle prefetch and data aborts. (EXC_BAD_ACCESS IS NOT HERE YET)
   */
  static int __abort_count = 0;
@@ -14443,6 +15481,7 @@
 +static uint32_t pulse_all, pulse_idle, pulse_kernel, pulse_by[128];
 +static void SC6820i_sample_all(arm_saved_state_t *regs, int user, int pid);
 +extern int snprintf(char *, size_t, const char *, ...);
++extern uint64_t SC6820i_get_timebase(void);
 +
 +/* Since the last call: page faults, those that wanted an empty page, those that copied one, and pages read in. */
 +void SC6820i_faults(uint32_t *out)
@@ -14750,7 +15789,7 @@
  void sleh_abort(void *context, int reason)
  {
      uint32_t dfsr = 0, dfar = 0, ifsr = 0, ifar = 0, cpsr, exception_type =
-@@ -185,6 +673,11 @@
+@@ -185,6 +674,11 @@
          sleh_fatal_exception(arm_ctx, "sleh_abort: weird abort");
      }
  
@@ -14762,7 +15801,7 @@
      /*
       * We do not want anything entering sleh_abort recursively.
       */
-@@ -196,7 +689,20 @@
+@@ -196,7 +690,20 @@
      /*
       * Panic if it's an alignment fault?
       */
@@ -14784,7 +15823,7 @@
          sleh_fatal_exception(arm_ctx, "sleh_abort: alignment fault");
      }
  
-@@ -371,6 +877,8 @@
+@@ -371,6 +878,8 @@
                   */
                  assert(get_preemption_level() == 0);
                  __abort_count--;
@@ -14793,7 +15832,7 @@
                  code =
                      vm_fault(map, vm_map_trunc_page(arm_ctx->pc),
                               (VM_PROT_EXECUTE | VM_PROT_READ), FALSE,
-@@ -412,7 +920,7 @@
+@@ -412,7 +921,7 @@
                             arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
                             arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
                      printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -14802,7 +15841,7 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -442,6 +950,8 @@
+@@ -442,6 +951,8 @@
                   */
                  assert(get_preemption_level() == 0);
                  __abort_count--;
@@ -14811,7 +15850,7 @@
                  code =
                      vm_fault(map, vm_map_trunc_page(dfar),
                               (dfsr & 0x800) ? (VM_PROT_READ | VM_PROT_WRITE)
-@@ -471,7 +981,7 @@
+@@ -471,7 +982,7 @@
                             arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
                             arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
                      printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
@@ -14820,7 +15859,7 @@
                  } else {
                      /*
                       * Retry execution of instruction.
-@@ -568,6 +1078,7 @@
+@@ -568,6 +1079,7 @@
       * See if the abort was in Kernel or User mode. 
       */
      cpsr = arm_ctx->cpsr & 0x1F;
@@ -14828,7 +15867,7 @@
  
      /*
       * Kernel mode. (ARM Supervisor) 
-@@ -589,50 +1100,20 @@
+@@ -589,50 +1101,20 @@
                        arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                        arm_ctx->pc, arm_ctx->cpsr);
      } else if (cpsr == 0x10) {
@@ -14888,7 +15927,7 @@
              return;
          }
  
-@@ -651,7 +1132,7 @@
+@@ -651,7 +1133,7 @@
                 arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp, arm_ctx->lr,
                 arm_ctx->pc, arm_ctx->cpsr);
          printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
