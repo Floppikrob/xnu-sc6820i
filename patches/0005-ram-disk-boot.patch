@@ -262,7 +262,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_bt.c
 +++ work/bsd/dev/sc6820i_bt.c
-@@ -0,0 +1,482 @@
+@@ -0,0 +1,485 @@
 +/*
 + * Bluetooth of the Samsung GT-S7262: the same BCM4330 as the Wi-Fi, but on the first serial port. iOS's own
 + * programs do everything above the port: BlueTool loads the chip's program, BTServer is the Bluetooth itself.
@@ -691,6 +691,9 @@
 +SYSCTL_INT(_kern, OID_AUTO, snd_most, CTLFLAG_RW, &SC6820i_snd_most, 0, "");
 +SYSCTL_INT(_kern, OID_AUTO, snd_amp, CTLFLAG_RW, &SC6820i_snd_amp, 0, "");
 +int SC6820i_mic;
++/* What the sound service is told about the phone. Its rules, which ports there are and what may record, hang on it. */
++char SC6820i_sound_model[16] = "SC6820iAP";
++SYSCTL_STRING(_kern, OID_AUTO, sound_model, CTLFLAG_RW, SC6820i_sound_model, sizeof(SC6820i_sound_model), "");
 +SYSCTL_INT(_kern, OID_AUTO, mic, CTLFLAG_RW, &SC6820i_mic, 0, "");
 +
 +void SC6820i_bt_start(void)
@@ -9171,7 +9174,15 @@
  	 * called exit(), then halt any others
 --- base4/bsd/kern/kern_mib.c
 +++ work/bsd/kern/kern_mib.c
-@@ -278,6 +278,20 @@
+@@ -101,6 +101,7 @@
+ #include <kern/pms.h>
+ 
+ extern vm_map_t bsd_pageable_map;
++extern char SC6820i_sound_model[16];
+ 
+ #include <sys/mount_internal.h>
+ #include <sys/kdebug.h>
+@@ -278,6 +279,20 @@
  		bzero(dummy, sizeof(dummy));
  		if(!PEGetModelName(dummy,64))
  			return(EINVAL);
@@ -9187,7 +9198,7 @@
 +		 * it needs the loudspeaker's converter only.
 +		 */
 +		if (!strncmp(current_proc()->p_comm, "mediaserverd", sizeof(current_proc()->p_comm)))
-+			strlcpy(dummy, "SC6820iAP", sizeof(dummy));
++			strlcpy(dummy, SC6820i_sound_model, sizeof(dummy));
 +#endif
  		dummy[64] = 0;
  		return(SYSCTL_OUT(req, dummy, strlen(dummy) + 1));
