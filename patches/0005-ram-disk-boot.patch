@@ -3474,9 +3474,367 @@
 +}
 +
 +#endif /* BOARD_CONFIG_SC6820I */
+--- base4/bsd/dev/sc6820i_gl_core.h
++++ work/bsd/dev/sc6820i_gl_core.h
+@@ -0,0 +1,355 @@
++/*
++ * The Mali for programs: OpenGL ES. Part of sc6820i_mali.c.
++ *
++ * A program opens one of the devices /dev/gl0 ... and gets a view of memory of its own (a page directory). It puts its
++ * own memory there, held in place by mlock(), and hands over jobs: geometry (vertices, sorting into tiles) and pixels.
++ * Each job runs to its end within the call; between jobs the Mali serves the screen as before. How a job is started and
++ * what the answers mean follows ARM's driver for this chip (GPL) and Lima (MIT).
++ */
++#define GL_DEVICES      12
++#define GL_FROM         0x00400000              /* what a program may use of its view: 1 GB, as in Samsung's system */
++#define GL_TO           0x40000000
++
++struct gl_map { uint32_t user, at, bytes, flags; };             /* flags 1: the Mali may write there */
++struct gl_geometry { uint32_t reg[6], resume, result, heap, events; };
++struct gl_pixels { uint32_t frame[23], more_list[7], more_stack[7], out[3][12], parts, result, events[2]; };
++struct gl_about { uint32_t geometry, pixels, cores, from, bytes; };
++
++#define GL_ABOUT        _IOR('G', 1, struct gl_about)
++#define GL_MAP          _IOW('G', 2, struct gl_map)
++#define GL_UNMAP        _IOW('G', 3, struct gl_map)
++#define GL_GEOMETRY     _IOWR('G', 4, struct gl_geometry)
++#define GL_PIXELS       _IOWR('G', 5, struct gl_pixels)
++
++#define GL_DONE         (1u << 16)              /* ARM's words for how a job ended */
++#define GL_NO_ROOM      (1u << 17)
++#define GL_GIVEN_UP     (1u << 18)
++#define GL_TOO_LONG     (1u << 19)
++#define GL_BAD_ADDRESS  (1u << 21)
++#define GL_BAD_JOB      (1u << 23)
++
++static struct gl_view { int used, pid, bad; uint32_t *dir, phys, pages; uint32_t *table[GL_TO >> 22]; } gl_view[GL_DEVICES];
++static struct gl_view *gl_waits;                /* its geometry stands still until the program brings more room */
++static uint32_t gl_since, gl_jobs[2], gl_us[2], gl_failed;
++
++extern void *IOMallocAligned(vm_size_t bytes, vm_size_t align);
++extern void IOFreeAligned(void *at, vm_size_t bytes);
++extern void *get_task_pmap(task_t t);
++
++static uint32_t gl_now(void) { return (uint32_t) SC6820i_get_timebase(); }
++
++static void gl_see(uint32_t core, uint32_t dir)
++{
++    REG(gpu + MMU(core)) = dir;
++    REG(gpu + MMU(core) + 8) = 4;               /* forget what it knew */
++}
++
++static int gl_reset_geometry(void)
++{
++    REG(gpu + 0x2C) = 0;
++    REG(gpu + 0x28) = ~0u;
++    REG(gpu + 0x20) = 1u << 10;
++    if (!until(gpu + 0x24, 1u << 19, 1u << 19, 10000))
++        return 0;
++    REG(gpu + 0x28) = ~0u;
++    return 1;
++}
++
++/* For everyone who wants the Mali: a program that lets its geometry wait too long has lost it. */
++static void gl_take(struct gl_view *v)
++{
++    for (;;) {
++        lck_mtx_lock(two.lock);
++        if (!gl_waits || gl_waits == v)
++            return;
++        if (gl_now() - gl_since > 30000) {
++            (void) gl_reset_geometry();
++            (void) mmu_on(0);
++            gl_waits = NULL;
++            return;
++        }
++        lck_mtx_unlock(two.lock);
++        IOSleep(1);
++    }
++}
++
++/* Waits for the wanted bits, an error or the end of the time; lets others run meanwhile. */
++static uint32_t gl_wait(vm_offset_t reg, uint32_t want, uint32_t stop, uint32_t core, uint32_t *events)
++{
++    uint32_t start = gl_now(), e;
++
++    for (;;) {
++        e = REG(reg);
++        *events = e;
++        if (e & stop)
++            return GL_BAD_JOB;
++        if ((e & want) == want)
++            return GL_DONE;
++        if (REG(gpu + MMU(core) + 0x14) & 3)
++            return GL_BAD_ADDRESS;
++        if (gl_now() - start > 3000000)
++            return GL_TOO_LONG;
++        if (gl_now() - start > 250)
++            IOSleep(1);
++    }
++}
++
++static void gl_tell(struct gl_view *v, const char *what, uint32_t core, uint32_t result, uint32_t events)
++{
++    if (gl_failed++ < 40)
++        SC6820i_log("gl: %s of %d ended with %x, events %x, translation %x event %x address %x", what, v->pid, result, events,
++                    REG(gpu + MMU(core) + 4), REG(gpu + MMU(core) + 0x14), REG(gpu + MMU(core) + 0x0C));
++}
++
++static int gl_geometry(struct gl_view *v, struct gl_geometry *g)
++{
++    uint32_t t = gl_now(), start = (g->reg[0] != g->reg[1] ? 1 : 0) | (g->reg[2] != g->reg[3] ? 2 : 0), i;
++
++    gl_take(v);
++    if (g->resume && gl_waits != v) {           /* too late */
++        lck_mtx_unlock(two.lock);
++        g->result = GL_GIVEN_UP;
++        return 0;
++    }
++    if (!g->resume && gl_waits == v) {
++        (void) gl_reset_geometry();
++        gl_waits = NULL;
++    }
++    if (!g->resume)
++        finish2();
++    SC6820i_clean_all();
++    if (g->resume) {
++        gl_waits = NULL;
++        gl_see(0, v->phys);
++        REG(gpu + 0x28) = 1u << 2 | 1u << 5;
++        REG(gpu + 0x10) = g->reg[4];
++        REG(gpu + 0x14) = g->reg[5];
++        forget();
++        if (g->resume == 2) {                   /* the program has no more room either */
++            g->result = GL_GIVEN_UP;
++            goto end;
++        }
++        REG(gpu + 0x20) = 1u << 4;
++    } else {
++        if (!start || !gl_reset_geometry()) {
++            g->result = GL_BAD_JOB;
++            goto end;
++        }
++        gl_see(0, v->phys);
++        for (i = 0; i < 6; i++)
++            REG(gpu + i * 4) = g->reg[i];
++        forget();
++        REG(gpu + 0x20) = 1u << 4;
++        REG(gpu + 0x20) = start;
++    }
++    __asm__ volatile("dsb");
++    g->result = gl_wait(gpu + 0x24, start, 1u << 2 | 1u << 9 | 1u << 11 | 1u << 13 | 1u << 14 | 7u << 20, 0, &g->events);
++    g->heap = REG(gpu + 0x10);
++    if (g->events & 1u << 2 && !(g->events & 1u << 1)) {
++        g->result = GL_NO_ROOM;
++        gl_waits = v;
++        gl_since = gl_now();
++        SC6820i_flush_all();
++        lck_mtx_unlock(two.lock);
++        return 0;
++    }
++    if (g->result != GL_DONE)
++        gl_tell(v, "geometry", 0, g->result, g->events);
++end:
++    if (g->result != GL_DONE) {
++        (void) gl_reset_geometry();
++        (void) mmu_on(0);
++    } else
++        gl_see(0, MEM + DIR);
++    forget();
++    SC6820i_flush_all();
++    gl_jobs[0]++;
++    gl_us[0] += gl_now() - t;
++    lck_mtx_unlock(two.lock);
++    return 0;
++}
++
++static int gl_pixels(struct gl_view *v, struct gl_pixels *g)
++{
++    uint32_t t = gl_now(), i, k, w, done = 0, n, r;
++
++    if (!g->parts || g->parts > 8)
++        return EINVAL;
++    gl_take(NULL);
++    finish2();
++    SC6820i_clean_all();
++    g->result = GL_DONE;
++    while (done < g->parts && g->result == GL_DONE) {
++        n = MIN(g->parts - done, 2);
++        for (k = 0; k < n; k++) {
++            vm_offset_t p = gpu + PP(k);
++
++            if (!pp_reset(k)) {
++                g->result = GL_BAD_JOB;
++                break;
++            }
++            gl_see(k + 1, v->phys);
++            for (i = 0; i < 23; i++)
++                if (i != 2 || g->frame[i])
++                    REG(p + i * 4) = g->frame[i];
++            if (done + k) {
++                REG(p) = g->more_list[done + k - 1];
++                REG(p + 0x30) = g->more_stack[done + k - 1];
++            }
++            for (w = 0; w < 3; w++)
++                for (i = 0; i < 12 && g->out[w][0]; i++)
++                    REG(p + 0x100 + w * 0x100 + i * 4) = g->out[w][i];
++        }
++        if (g->result != GL_DONE)
++            break;
++        forget();
++        __asm__ volatile("dsb");
++        for (k = 0; k < n; k++)
++            REG(gpu + PP(k) + 0x100C) = 1u << 6;
++        for (k = 0; k < n; k++)
++            if ((r = gl_wait(gpu + PP(k) + 0x1020, 1, 0xF10, k + 1, &g->events[k])) != GL_DONE) {
++                g->result = r;
++                gl_tell(v, "pixels", k + 1, r, g->events[k]);
++            }
++        done += n;
++    }
++    for (k = 0; k < 2; k++)
++        if (g->result != GL_DONE) {
++            (void) pp_reset(k);
++            (void) mmu_on(k + 1);
++        } else
++            gl_see(k + 1, MEM + DIR);
++    forget();
++    SC6820i_flush_all();
++    gl_us[1] += gl_now() - t;
++    if (++gl_jobs[1] % 500 == 0) {
++        SC6820i_log("gl: 500 pictures, on average %u us, and %u geometries, %u us; %u failed", gl_us[1] / 500, gl_jobs[0],
++                    gl_jobs[0] ? gl_us[0] / gl_jobs[0] : 0, gl_failed);
++        gl_us[0] = gl_us[1] = gl_jobs[0] = 0;
++    }
++    lck_mtx_unlock(two.lock);
++    return 0;
++}
++
++/* Memory of the program into its view, or out of it (user 0). */
++static int gl_map(struct gl_view *v, const struct gl_map *m, int in)
++{
++    void *map = get_task_pmap(current_task());
++    uint32_t a, p;
++
++    if ((m->user | m->at | m->bytes) & 0xFFF || m->at < GL_FROM || m->at >= GL_TO || m->bytes > GL_TO - m->at)
++        return EINVAL;
++    for (a = 0; a < m->bytes; a += PAGE_SIZE) {
++        uint32_t at = m->at + a, **t = &v->table[at >> 22];
++
++        if (!in) {
++            if (*t && (*t)[at >> 12 & 1023])
++                (*t)[at >> 12 & 1023] = 0, v->pages--;
++            continue;
++        }
++        if (!*t) {
++            if (!(*t = IOMallocAligned(PAGE_SIZE, PAGE_SIZE)))
++                return ENOMEM;
++            bzero(*t, PAGE_SIZE);
++            v->dir[at >> 22] = pmap_find_phys(kernel_pmap, (uint64_t) (uintptr_t) *t) << 12 | 1;
++        }
++        if (!(p = pmap_find_phys(map, (uint64_t) (m->user + a)))) {
++            uint8_t c;
++
++            if (copyin((user_addr_t) (m->user + a), &c, 1) || !(p = pmap_find_phys(map, (uint64_t) (m->user + a))))
++                return EFAULT;
++        }
++        if (!(*t)[at >> 12 & 1023])
++            v->pages++;
++        (*t)[at >> 12 & 1023] = p << 12 | (m->flags & 1 ? 7 : 3);
++    }
++    return 0;
++}
++
++static int gl_open(dev_t dev, __unused int flags, __unused int type, struct proc *p)
++{
++    struct gl_view *v = &gl_view[minor(dev) % GL_DEVICES];
++
++    if (!two.on)
++        return ENXIO;
++    lck_mtx_lock(two.lock);
++    if (v->used) {
++        lck_mtx_unlock(two.lock);
++        return EBUSY;
++    }
++    bzero(v, sizeof(*v));
++    v->used = 1;
++    lck_mtx_unlock(two.lock);
++    if (!(v->dir = IOMallocAligned(PAGE_SIZE, PAGE_SIZE))) {
++        v->used = 0;
++        return ENOMEM;
++    }
++    bzero(v->dir, PAGE_SIZE);
++    v->phys = pmap_find_phys(kernel_pmap, (uint64_t) (uintptr_t) v->dir) << 12;
++    v->pid = proc_pid(p);
++    return 0;
++}
++
++static int gl_close(dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++    struct gl_view *v = &gl_view[minor(dev) % GL_DEVICES];
++    uint32_t i;
++
++    gl_take(v);
++    if (gl_waits == v) {
++        (void) gl_reset_geometry();
++        (void) mmu_on(0);
++        gl_waits = NULL;
++    }
++    lck_mtx_unlock(two.lock);
++    for (i = 0; i < GL_TO >> 22; i++)
++        if (v->table[i])
++            IOFreeAligned(v->table[i], PAGE_SIZE);
++    IOFreeAligned(v->dir, PAGE_SIZE);
++    v->dir = NULL;
++    v->used = 0;
++    return 0;
++}
++
++static int gl_ioctl(dev_t dev, u_long what, caddr_t data, __unused int flags, struct proc *p)
++{
++    struct gl_view *v = &gl_view[minor(dev) % GL_DEVICES];
++    struct gl_about *a = (struct gl_about *) data;
++    int r;
++
++    if (v->pid != proc_pid(p))                  /* the view is of the memory of the one who opened it */
++        return EPERM;
++    switch (what) {
++    case GL_ABOUT:
++        a->geometry = REG(gpu + GP_VERSION);
++        a->pixels = REG(gpu + PP(0) + 0x1000);
++        a->cores = 2;
++        a->from = GL_FROM;
++        a->bytes = GL_TO - GL_FROM;
++        return 0;
++    case GL_MAP:
++    case GL_UNMAP:
++        lck_mtx_lock(two.lock);
++        r = gl_map(v, (struct gl_map *) data, what == GL_MAP);
++        lck_mtx_unlock(two.lock);
++        return r;
++    case GL_GEOMETRY:
++        return gl_geometry(v, (struct gl_geometry *) data);
++    case GL_PIXELS:
++        return gl_pixels(v, (struct gl_pixels *) data);
++    }
++    return ENOTTY;
++}
++
++static struct cdevsw gl_switch = {
++    gl_open, gl_close, eno_rdwrt, eno_rdwrt, gl_ioctl, eno_stop, eno_reset, 0, eno_select, eno_mmap, eno_strat, eno_getc, eno_putc, 0
++};
++
++static void gl_start(void)
++{
++    int major = cdevsw_add(-1, &gl_switch), i;
++
++    for (i = 0; i < GL_DEVICES && major >= 0; i++)
++        (void) devfs_make_node(makedev(major, i), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "gl%d", i);
++    SC6820i_log("gl: ready for programs: %d", major);
++}
 --- base4/bsd/dev/sc6820i_mali.c
 +++ work/bsd/dev/sc6820i_mali.c
-@@ -0,0 +1,1345 @@
+@@ -0,0 +1,1354 @@
 +/*
 + * The graphics processor of the SC6820i: a Mali-400 with one geometry core and two pixel cores.
 + * Switched on and tried at the start: its version numbers, its address translation, and a whole screen filled with
@@ -3488,6 +3846,11 @@
 +
 +#include <sys/param.h>
 +#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/ioccom.h>
++#include <sys/proc.h>
++#include <miscfs/devfs/devfs.h>
 +#include <libkern/libkern.h>
 +#include <machine/machine_routines.h>
 +#include <mach/vm_param.h>
@@ -4277,11 +4640,13 @@
 +    two.at = two.user = 0;
 +}
 +
++#include "sc6820i_gl_core.h"
++
 +void SC6820i_mali_finish(void)
 +{
 +    if (!two.on)
 +        return;
-+    lck_mtx_lock(two.lock);
++    gl_take(NULL);
 +    finish2();
 +    lck_mtx_unlock(two.lock);
 +}
@@ -4573,7 +4938,7 @@
 +
 +    if (!two.on)
 +        return 0;
-+    lck_mtx_lock(two.lock);
++    gl_take(NULL);
 +    two.asked++;
 +    r = shape2(job, poly, colour, slide);
 +    if (!r)
@@ -4740,6 +5105,8 @@
 +    __asm__ volatile("dsb");
 +    two.lock = lck_mtx_alloc_init(lck_grp_alloc_init("mali", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
 +    two.on = two.lock != NULL;
++    if (two.on)
++        gl_start();
 +    SC6820i_log("mali: shapes: %s", two.on ? "the Mali draws them" : "no lock");
 +}
 +
@@ -4749,7 +5116,7 @@
 +
 +    if (!two.on)
 +        return show(picture, frame);
-+    lck_mtx_lock(two.lock);
++    gl_take(NULL);
 +    finish2();
 +    r = show(picture, frame);
 +    lck_mtx_unlock(two.lock);
