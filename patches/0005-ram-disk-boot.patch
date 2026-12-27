@@ -3447,7 +3447,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
-@@ -0,0 +1,785 @@
+@@ -0,0 +1,786 @@
 +/*
 + * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
 + * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
@@ -3749,6 +3749,7 @@
 +#define BRIDGE_TAP      150             /* ms: until then it may be a tap */
 +#define BRIDGE_SHORT    50
 +#define BRIDGE_LONG     250
++#define BRIDGE_CARRY    500             /* and while it carries: seen gone for up to 272 in a quick move */
 +#define BRIDGE_HELD     400             /* held for this long, a finger carries something */
 +
 +static void bridge(struct zt_state *is, uint32_t now)
@@ -3812,7 +3813,7 @@
 +                t[i].sub = zt.sub[i];
 +                away = 0;
 +            }
-+            if (away <= (t[i].carries || slow ? BRIDGE_LONG : BRIDGE_SHORT))
++            if (away <= (t[i].carries ? BRIDGE_CARRY : slow ? BRIDGE_LONG : BRIDGE_SHORT))
 +                is->finger[i] = last[i];
 +            else
 +                over = 1;
@@ -4662,7 +4663,7 @@
 +#endif
 --- base4/bsd/dev/sc6820i_usb.c
 +++ work/bsd/dev/sc6820i_usb.c
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,432 @@
 +/*
 + * The cable: the phone shows itself to a computer as an iPhone 3GS, and what the
 + * computer opens through usbmux ends at the ports of this phone. The controller is
@@ -4691,6 +4692,8 @@
 +#include <pexpert/pexpert.h>
 +
 +#define REG(a)          (*(volatile uint32_t *)(a))
++
++extern void SC6820i_thread_where(thread_t thread);
 +
 +extern uint32_t SC6820i_ana(uint32_t off, uint32_t mask, uint32_t value);
 +extern uint64_t SC6820i_get_timebase(void);
@@ -4726,6 +4729,26 @@
 +    int local;
 +} usb_sock[2 * 24];
 +
++/*
++ * On 2026-12-27 the thread went to sleep in one of the calls below and never woke
++ * up, while both computers' programs were loading; the cable was dead until the
++ * next start. So another thread looks after it: it says where the first one is
++ * stuck and puts a new one in its place. Should the first one ever come back, it
++ * finds that it is no longer the owner and stays out of the way.
++ */
++static thread_t volatile usb_owner;
++static volatile uint64_t usb_beat;
++static const char *volatile usb_where = "";
++static volatile int usb_slot;
++
++static void usb_back(void)
++{
++    while (usb_owner && usb_owner != current_thread())
++        IOSleep(3600000);
++    usb_where = "";
++}
++#define GO(slot, what)  (usb_slot = (slot), usb_where = (what))
++
 +static void usb_wake(void)
 +{
 +    usb_event = 1;
@@ -4743,6 +4766,7 @@
 +
 +    usb_sock[s].so = NULL;
 +    usb_sock[s].local = local;
++    GO(s, "open");
 +    if ((e = sock_socket(local ? PF_LOCAL : PF_INET, SOCK_STREAM, 0, usb_upcall, NULL, &usb_sock[s].so))) {
 +        U_LOG("usb: no socket, error %d", e);
 +        usb_sock[s].so = NULL;
@@ -4764,6 +4788,7 @@
 +        in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 +        e = sock_connect(usb_sock[s].so, (struct sockaddr *) &in, MSG_DONTWAIT);
 +    }
++    usb_back();
 +    if (e && e != EINPROGRESS) {
 +        U_LOG("usb: port %u, error %d", port, e);
 +        sock_close(usb_sock[s].so);
@@ -4775,9 +4800,12 @@
 +
 +static int m_ready(int s)
 +{
-+    int e = 0, n = sizeof(e);
++    int e = 0, n = sizeof(e), on;
 +
-+    if (sock_isconnected(usb_sock[s].so))
++    GO(s, "ready");
++    on = sock_isconnected(usb_sock[s].so);
++    usb_back();
++    if (on)
 +        return 1;
 +    if (sock_getsockopt(usb_sock[s].so, SOL_SOCKET, SO_ERROR, &e, &n) || e)
 +        return -1;
@@ -4796,7 +4824,9 @@
 +    v.iov_len = n;
 +    m.msg_iov = &v;
 +    m.msg_iovlen = 1;
++    GO(s, "write");
 +    e = sock_send(usb_sock[s].so, &m, MSG_DONTWAIT, &sent);
++    usb_back();
 +    if (sent)
 +        return (int) sent;
 +    return !e || e == EWOULDBLOCK || e == ENOBUFS || e == EINTR ? 0 : -1;
@@ -4814,7 +4844,9 @@
 +    v.iov_len = n;
 +    m.msg_iov = &v;
 +    m.msg_iovlen = 1;
++    GO(s, "read");
 +    e = sock_receive(usb_sock[s].so, &m, MSG_DONTWAIT, &got);
++    usb_back();
 +    if (got)
 +        return (int) got;
 +    return e == EWOULDBLOCK || e == EINTR ? 0 : -1;
@@ -4826,9 +4858,13 @@
 +
 +    usb_sock[s].so = NULL;
 +    if (so) {
++        GO(s, "unhook");
 +        (void) sock_setupcall(so, NULL, NULL);
++        GO(s, "shut");
 +        (void) sock_shutdown(so, SHUT_RDWR);
++        GO(s, "close");
 +        sock_close(so);
++        usb_back();
 +    }
 +}
 +
@@ -4838,8 +4874,11 @@
 +
 +static uint8_t *m_room(int s)
 +{
-+    if (!usb_sock[s].room)
++    if (!usb_sock[s].room) {
++        GO(s, "room");
 +        usb_sock[s].room = _MALLOC(MUX_ROOM, M_TEMP, M_WAITOK);
++        usb_back();
++    }
 +    return usb_sock[s].room;
 +}
 +
@@ -4893,11 +4932,15 @@
 +    usb_wake();
 +}
 +
-+static void usb_thread(__unused void *arg, __unused wait_result_t w)
++static void usb_guard(void *arg, wait_result_t w);
++
++static void usb_thread(void *arg, __unused wait_result_t w)
 +{
++    thread_t guard;
 +    uint64_t last = 0, now, deadline;
 +    int step, did, p;
 +
++    usb_owner = current_thread();
 +    for (step = 0; !usb_named && step < 300; step++)    /* a phone without Wi-Fi gets on without it */
 +        IOSleep(100);
 +    usb_power();
@@ -4911,7 +4954,11 @@
 +    u_wr(U_DAINTMSK, 0xFFFFFFFF);
 +    u_wr(U_GINTMSK, 1u << 4 | 1u << 12 | 1u << 13 | 1u << 18 | 1u << 19);
 +    SC6820i_interrupt_enable(67);
++    usb_beat = SC6820i_get_timebase();
++    if (!arg && kernel_thread_start(usb_guard, NULL, &guard) == KERN_SUCCESS)
++        thread_deallocate(guard);
 +    for (;;) {
++        usb_beat = SC6820i_get_timebase();
 +        usb_event = 0;
 +        did = usb_look();
 +        did |= mux_work(0);
@@ -4939,6 +4986,42 @@
 +            clear_wait(current_thread(), THREAD_AWAKENED);
 +        thread_block(THREAD_CONTINUE_NULL);
 +        u_wr(U_GAHBCFG, 0);
++    }
++}
++
++static void usb_guard(__unused void *arg, __unused wait_result_t w)
++{
++    thread_t fresh;
++    int i, times = 0;
++
++    for (;;) {
++        uint64_t beat = usb_beat, now = SC6820i_get_timebase();
++
++        IOSleep(1000);
++        if (beat != usb_beat || now < beat || now - beat < 5000000)
++            continue;
++        U_LOG("usb: STUCK for %u ms in \"%s\", slot %d, port %u; interrupts %08x of %08x, state %08x", (unsigned)((now - beat) / 1000),
++              usb_where, usb_slot, mux_slot_all[usb_slot / MUX_SLOTS][usb_slot % MUX_SLOTS].port, u_rd(U_GINTSTS), u_rd(U_GINTMSK), u_rd(U_DSTS));
++        if (usb_owner)
++            SC6820i_thread_where(usb_owner);
++        if (++times > 20)
++            return;
++        usb_beat = SC6820i_get_timebase() + 60000000;
++        usb_owner = current_thread();           /* nobody's: the old one keeps out from here on */
++        /* What the old thread holds stays with it: its sockets are lost, the rest begins again. */
++        u_wr(U_GAHBCFG, 0);
++        usb_stop();
++        for (i = 0; i < USB_PIPES * MUX_SLOTS; i++) {
++            usb_sock[i].so = NULL;
++            usb_sock[i].room = NULL;
++        }
++        bzero(mux_slot_all, sizeof(mux_slot_all));
++        bzero(mux_all, sizeof(mux_all));
++        IOSleep(500);
++        if (kernel_thread_start(usb_thread, (void *) 1, &fresh) == KERN_SUCCESS) {
++            usb_owner = fresh;
++            thread_deallocate(fresh);
++        }
 +    }
 +}
 +
@@ -12281,6 +12364,40 @@
  
      return;
  }
+@@ -372,6 +376,33 @@
+     return;
+ }
+ 
++#ifdef BOARD_CONFIG_SC6820I
++/* Where a thread sleeps: all that looks like a return address on its stack. */
++void SC6820i_thread_where(thread_t thread)
++{
++    extern vm_offset_t vm_kernel_stext, vm_kernel_etext;
++    uint32_t at, top, v, n = 0;
++
++    printf("thread %p: state %x, waits for %x, continuation %p", thread, thread->state,
++           (uint32_t) thread->wait_event, thread->continuation);
++    if (!thread->kernel_stack || !thread->machine.iss) {
++        printf(", no stack\n");
++        return;
++    }
++    top = (uint32_t) STACK_IKS(thread->kernel_stack);
++    at = thread->machine.iss->sp & ~3;
++    printf(", lr %08x, sp %08x of %08x", thread->machine.iss->lr, at, top);
++    if (at < thread->kernel_stack)
++        at = top;
++    for (; at < top && n < 72; at += 4) {
++        v = *(uint32_t *) at;
++        if (v >= vm_kernel_stext && v < vm_kernel_etext)
++            printf("%s%08x", n++ % 8 ? " " : "\n  on its stack: ", v);
++    }
++    printf("\n");
++}
++#endif
++
+ /**
+  * machine_thread_destroy
+  *
 --- base4/osfmk/arm/pmap.c
 +++ work/osfmk/arm/pmap.c
 @@ -1111,7 +1111,7 @@
