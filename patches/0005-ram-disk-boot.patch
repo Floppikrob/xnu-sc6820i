@@ -1,6 +1,6 @@
 --- base4/bsd/conf/files
 +++ work/bsd/conf/files
-@@ -151,6 +151,15 @@
+@@ -151,6 +151,16 @@
  bsd/dev/random/YarrowCoreLib/src/yarrowUtils.c		standard
  
  bsd/dev/memdev.c			standard
@@ -9,6 +9,7 @@
 +bsd/dev/sc6820i_mali.c		standard
 +bsd/dev/sc6820i_wifi.c		standard
 +bsd/dev/sc6820i_bt.c		standard
++bsd/dev/sc6820i_modem.c		standard
 +bsd/dev/sc6820i_cam.c		standard
 +bsd/dev/sc6820i_wlan.c		standard
 +bsd/dev/sc6820i_touch.c		standard
@@ -1336,7 +1337,7 @@
 +}
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,1129 @@
+@@ -0,0 +1,1131 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN, /dev/ios0 and /dev/ios1 for the SC6820i. Only the last two can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -1378,6 +1379,7 @@
 +
 +extern uint64_t SC6820i_get_timebase(void);
 +void SC6820i_disk_init(void);
++extern void SC6820i_modem_start(void);
 +int SC6820i_disk_lookup(const char *name, dev_t *dev);
 +
 +static vm_offset_t emmc_base;
@@ -2436,6 +2438,7 @@
 +    disk_partitions();
 +    disk_find_ios();
 +    lck_mtx_unlock(disk_lock);
++    SC6820i_modem_start();
 +    if (log_places) {
 +        thread_t t;
 +
@@ -4811,6 +4814,102 @@
 +}
 +
 +#endif /* BOARD_CONFIG_SC6820I */
+--- base4/bsd/dev/sc6820i_modem.c
++++ work/bsd/dev/sc6820i_modem.c
+@@ -0,0 +1,93 @@
++/*
++ * The modem of the Samsung GT-S7262 is no chip of its own: it is a second system for the same processor, which
++ * the boot loader puts below our memory together with the small hypervisor (Red Bend VLX) that let the two take
++ * turns. Our loader leaves both as they were and writes down how the processor stood when it was entered.
++ * For now this only shows them: /dev/low reads that memory, the page after it is the loader's note.
++ */
++#ifdef BOARD_CONFIG_SC6820I
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/kauth.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <libkern/libkern.h>
++
++extern void SC6820i_log(const char *fmt, ...);
++extern vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t bytes);
++extern int SC6820i_simulated(void);
++void SC6820i_modem_start(void);
++
++#define LOW_PHYS        0x80000000
++#define LOW_SIZE        0x01600000      /* DSP, hypervisor, modem and what they share */
++#define NOTE_PHYS       0x85F00000      /* see the loader */
++#define NOTE_WORDS      256
++#define NOTE_MAGIC      0x31584C56      /* "VLX1" */
++
++static vm_offset_t low, note;
++
++static int low_open(__unused dev_t dev, int flags, __unused int type, struct proc *p)
++{
++    int error = proc_suser(p);
++
++    if (error)
++        return error;
++    if (flags & FWRITE)
++        return EPERM;
++    if (!low && !(low = ml_io_map(LOW_PHYS, LOW_SIZE)))
++        return ENOMEM;
++    return 0;
++}
++
++static int low_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++    return 0;
++}
++
++static int low_read(__unused dev_t dev, struct uio *uio, __unused int flag)
++{
++    uint32_t words[128], at, i, n;
++    int error = 0;
++
++    while (uio_resid(uio) > 0 && !error) {
++        if (uio_offset(uio) < 0 || uio_offset(uio) >= LOW_SIZE + PAGE_SIZE)
++            break;
++        at = (uint32_t) uio_offset(uio);
++        n = MIN(sizeof(words) - (at & 3), (uint32_t) uio_resid(uio));
++        for (i = 0; i < sizeof(words) / 4; i++) {       /* whole words only: this memory is mapped like a device */
++            uint32_t a = (at & ~3) + i * 4;
++
++            words[i] = a < LOW_SIZE ? *(volatile uint32_t *) (low + a)
++                : a < LOW_SIZE + PAGE_SIZE ? *(volatile uint32_t *) (note + a - LOW_SIZE) : 0;
++        }
++        n = MIN(n, LOW_SIZE + PAGE_SIZE - at);
++        error = uiomove((char *) words + (at & 3), n, uio);
++    }
++    return error;
++}
++
++static struct cdevsw low_switch = {
++    low_open, low_close, low_read, eno_rdwrt, eno_ioctl, eno_stop, eno_reset, 0, eno_select, eno_mmap, eno_strat, eno_getc, eno_putc, 0
++};
++
++void SC6820i_modem_start(void)
++{
++    volatile uint32_t *w;
++    int major, i;
++
++    if (SC6820i_simulated() || !(note = ml_io_map(NOTE_PHYS, PAGE_SIZE)))
++        return;
++    w = (volatile uint32_t *) note;
++    if (w[0] != NOTE_MAGIC) {
++        SC6820i_log("modem: the loader left no note (%x)", w[0]);
++        return;
++    }
++    for (i = 0; i < 104; i += 8)
++        SC6820i_log("VLX| %d: %x %x %x %x %x %x %x %x", i, w[i], w[i + 1], w[i + 2], w[i + 3], w[i + 4], w[i + 5], w[i + 6], w[i + 7]);
++    if ((major = cdevsw_add(-1, &low_switch)) >= 0)
++        (void) devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0400, "low");
++}
++#endif
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
 @@ -0,0 +1,926 @@

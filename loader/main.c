@@ -95,6 +95,25 @@ static void copy(u32 to, const u8 *from, u32 n){
 static void zero(u32 to, u32 n){ volatile u32 *d = (volatile u32 *)to; for (u32 i = 0; i < (n + 3) / 4; i++) d[i] = 0; }
 static u32 sum(const u32 *p, u32 n){ u32 a = 0; for (u32 i = 0; i < n / 4; i++) a = ((a << 1) | (a >> 31)) ^ p[i]; return a; }
 
+#ifndef SIM
+/*
+ * The hypervisor and the modem's system stay as they are in the memory below ours. What is about to be lost is
+ * written down for our kernel's sc6820i_modem.c: the state at our entry, and the interrupts as they were shared out.
+ */
+#define NOTE   0x85F00000u
+extern const u32 entry_words[];
+static void note(void){
+    volatile u32 *n = (volatile u32 *)P2L(NOTE); u32 i;
+    zero(P2L(NOTE), 0x1000);
+    for (i = 0; i < 18; i++) n[1 + i] = entry_words[i];
+    n[20] = R(GICD); n[21] = R(GICD + 4); n[22] = R(0x10400100); n[23] = R(0x10400104); n[24] = R(0x10400108);
+    for (i = 0; i < 4; i++){ n[28 + i] = R(GICD + 0x100 + i * 4); n[32 + i] = R(GICD + 0x200 + i * 4); n[36 + i] = R(GICD + 0x300 + i * 4); }
+    for (i = 0; i < 32; i++) n[40 + i] = R(GICD + 0x400 + i * 4);
+    for (i = 0; i < 32; i++) n[72 + i] = R(GICD + 0x800 + i * 4);
+    n[0] = 0x31584C56;
+}
+#endif
+
 #ifdef SIM                      /* QEMU: only memory exists, no SC6820i devices */
 #define map(pa) ((void)(pa))
 #define arm_wdt(s) ((void)0)
@@ -194,7 +213,7 @@ void cmain(void){
     puts_("RAM FILLED\n");
 #endif
 #ifndef SIM
-    map(0x10400000); map(0x41000000);
+    map(0x10400000); map(0x41000000); note();
     for (u32 i = 0; i < 3; i++) R(GICD + 0x180 + i * 4) = 0xFFFFFFFF;
     R(0x4100002C) = 8; R(0x41000028) = 0;
 #endif

@@ -35,6 +35,31 @@ fatal_vec:
     b       fatal
 entry:
     cpsid   if
+    ldr     r12, =entry_words       @ how the hypervisor handed over: first its context (sp), then the processor's state
+    str     sp, [r12]
+    str     lr, [r12, #4]
+    mrs     r0, cpsr
+    str     r0, [r12, #8]
+    mrs     r0, spsr
+    str     r0, [r12, #12]
+    .macro  KEEP at, op1, crn, crm, op2
+    mrc     p15, \op1, r0, \crn, \crm, \op2
+    str     r0, [r12, #\at]
+    .endm
+    KEEP    16, 0, c1, c0, 0        @ SCTLR
+    KEEP    20, 0, c1, c0, 1        @ ACTLR
+    KEEP    24, 0, c1, c0, 2        @ CPACR
+    KEEP    28, 0, c2, c0, 0        @ TTBR0
+    KEEP    32, 0, c2, c0, 1        @ TTBR1
+    KEEP    36, 0, c2, c0, 2        @ TTBCR
+    KEEP    40, 0, c3, c0, 0        @ DACR
+    KEEP    44, 0, c13, c0, 1       @ CONTEXTIDR
+    KEEP    48, 0, c12, c0, 0       @ VBAR
+    KEEP    52, 0, c10, c2, 0       @ PRRR
+    KEEP    56, 0, c10, c2, 1       @ NMRR
+    KEEP    60, 0, c13, c0, 2       @ thread registers
+    KEEP    64, 0, c13, c0, 3
+    KEEP    68, 0, c13, c0, 4
     ldr     r0, =vec_table
     mcr     p15, 0, r0, c12, c0, 0
     mrc     p15, 0, r0, c1, c0, 0
@@ -120,6 +145,9 @@ rootfs:
     .incbin "rootfs.bin"
     .balign 4
     .bss
+    .globl  entry_words
     .balign 8
+entry_words:
+    .space  0x80
     .space  0x4000
 stack_top:
