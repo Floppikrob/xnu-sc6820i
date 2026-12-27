@@ -258,7 +258,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,881 @@
+@@ -0,0 +1,884 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN, /dev/ios0 and /dev/ios1 for the SC6820i. Only the last two can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -898,7 +898,7 @@
 + */
 +static void sound_watch(void)
 +{
-+    static int first, given_up;
++    static int first, given_up, again;
 +    struct seen s = { 0, 0 };
 +    proc_t p;
 +
@@ -909,8 +909,11 @@
 +        first = s.home;
 +    if (!s.home || s.home == first)
 +        return;
++    first = s.home;                     /* backboardd itself starts it a second time when it comes up later */
++    if (++again < 4)
++        return;
 +    given_up = 1;
-+    printf("audio: the home screen started again (%d after %d), going on without sound\n", s.home, first);
++    printf("audio: the home screen started again for the fourth time (%d), going on without sound\n", s.home);
 +    SC6820i_audio_off();
 +    if (s.sound && (p = proc_find(s.sound))) {
 +        psignal(p, SIGKILL);
@@ -3444,7 +3447,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
-@@ -0,0 +1,683 @@
+@@ -0,0 +1,691 @@
 +/*
 + * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
 + * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
@@ -3824,6 +3827,7 @@
 +static int touch_start(void)
 +{
 +    static vm_offset_t glb, pin;
++    static uint32_t starts;
 +    int step;
 +
 +    if (!glb) {
@@ -3845,14 +3849,15 @@
 +    __asm__ volatile("dsb");
 +
 +    SC6820i_touch_power(0);
-+    IOSleep(50);
++    IOSleep(starts++ < 3 ? 50 : 500);   /* one that is stuck needs longer without its supply */
 +    SC6820i_touch_power(1);
 +    IOSleep(20);
 +    i2c_setup(26000000 / (4 * 100000) - 1);
 +    zt.mode = zt.whole = 0;
 +    if ((step = zt_start(WIDTH, HEIGHT)))
 +        return step;
-+    if (zt_set_mode(3, 0))
++    /* Mode 3 wants its map read: with the points alone the chip got stuck and only a restart helped. */
++    if ((held_kind || always) && zt_set_mode(3, (uint16_t) always))
 +        printf("touch0: mode 3 refused\n");
 +    i2c_wr(I2C_CTL, 0);
 +    i2c_wr(I2C_CLKD0, 0x13);            /* about 325 kHz; the vendor runs it at 400 */
@@ -3874,7 +3879,7 @@
 +static int touch_go;
 +SYSCTL_STRING(_kern, OID_AUTO, touch_ask, CTLFLAG_RW, touch_ask, sizeof(touch_ask), "");
 +SYSCTL_INT(_kern, OID_AUTO, touch_go, CTLFLAG_RW, &touch_go, 0, "");
-+static uint32_t map_lines, held_kind = 1, held_lazy;
++static uint32_t map_lines, held_kind, held_lazy, always;
 +
 +static uint32_t number(const char **p)
 +{
@@ -3914,11 +3919,17 @@
 +        map_lines = 0;
 +        e = zt_set_mode((uint16_t) a, 0);
 +        break;
++    case 'k':                           /* the map all the time, without a line for each */
++        always = a & 3;
++        map_lines = 0;
++        e = zt_set_mode(always ? 3 : 0, (uint16_t) always);
++        break;
 +    case 'h':
++        always = 0;
 +        held_kind = a & 3;
 +        held_lazy = a >> 4 & 1;
 +        map_lines = 0;
-+        e = zt_set_mode(held_lazy ? 0 : 3, 0);
++        e = zt_set_mode(held_lazy || !held_kind ? 0 : 3, 0);
 +        break;
 +    case 'm':
 +        e = zt_set_mode((uint16_t) a, 1);
@@ -4011,7 +4022,7 @@
 +            else if (held_lazy && !busy && zt.mode)
 +                (void) zt_set_mode(0, 0);
 +            /* A tap and a flick are over by then, and a finger that rests is not yet forgotten. */
-+            zt.whole = zt.mode && down && now - began >= 60 ? (uint16_t) held_kind : 0;
++            zt.whole = !zt.mode ? 0 : always ? (uint16_t) always : down && now - began >= 60 ? (uint16_t) held_kind : 0;
 +        }
 +        r = touch_sim ? sim_poll(&is) : zt_poll(&is, WIDTH, HEIGHT);
 +        if (r < 0 && ++errors >= 50) {
