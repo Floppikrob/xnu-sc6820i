@@ -898,12 +898,12 @@
 +#endif
 --- base4/bsd/dev/sc6820i_cam_core.h
 +++ work/bsd/dev/sc6820i_cam_core.h
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,401 @@
 +/*
 + * The camera of the GT-S7262: a Hynix Hi255 (2 megapixels) that sends finished YUV pictures over one MIPI lane into
 + * the capture block of the SC6820i, which writes them to memory.
 + *
-+ * The includer supplies ml_io_map(), SC6820i_ana(), SC6820i_log(), IOSleep(), delay() and SC6820i_get_timebase()
++ * The includer supplies ml_io_map(), SC6820i_ana(), SC6820i_log(), IOSleep() and SC6820i_get_timebase()
 + * (microseconds). The same code runs as a program in the recovery system: logs/cam/ctest.c.
 + *
 + * What the sensor wants to be told comes from a file, see cam_load().
@@ -926,6 +926,15 @@
 +    uint32_t done, bad;
 +    int powered, running;
 +} cam;
++
++/* Not delay(): in the kernel that sleeps a whole tick even for 1 us, and the first table alone took 15 s. */
++static void cam_wait(uint32_t us)
++{
++    uint32_t from = (uint32_t) SC6820i_get_timebase();
++
++    while ((uint32_t) SC6820i_get_timebase() - from < us)
++        ;
++}
 +
 +static void cam_set(vm_offset_t a, uint32_t clear, uint32_t set)
 +{
@@ -956,9 +965,9 @@
 +    CAM_REG(cam.i2c + 4) = cmd;
 +    __asm__ volatile("dsb");
 +    while (!(CAM_REG(cam.i2c) & 1) && --spin)
-+        delay(1);
++        cam_wait(1);
 +    while ((CAM_REG(cam.i2c + 4) & 0x80) && spin && --spin)
-+        delay(1);
++        cam_wait(1);
 +    if (!spin)
 +        return -1;
 +    if ((cmd & 4) && (CAM_REG(cam.i2c + 4) & 0x40))
@@ -996,7 +1005,7 @@
 +            }
 +        }
 +        cam_i2c_reset();
-+        delay(100);
++        cam_wait(100);
 +    }
 +    return e;
 +}
@@ -1102,7 +1111,7 @@
 +    cam_set(cam.ahb + 0x1C, 0, 1u << 1);                        /* the MIPI receiver */
 +    cam_set(cam.greg + 0x08, 0, 1u << 29);                      /* the bus */
 +    cam_set(cam.greg + 0x4C, 0, 1u << 2);
-+    delay(10);
++    cam_wait(10);
 +    cam_set(cam.greg + 0x4C, 1u << 2, 0);
 +    cam_i2c_reset();
 +
@@ -1143,7 +1152,7 @@
 +{
 +    CAM_REG(cam.csi + off) = (CAM_REG(cam.csi + off) & ~clear) | set;
 +    __asm__ volatile("dsb");
-+    delay(1);
++    cam_wait(1);
 +}
 +
 +static void cam_phy(uint32_t code, uint32_t data)
@@ -1163,7 +1172,7 @@
 +    uint32_t i;
 +
 +    cam_set(cam.ahb + 0x10, 0, 1u << 27);
-+    delay(1);
++    cam_wait(1);
 +    cam_set(cam.ahb + 0x10, 1u << 27, 0);
 +    cam_phy_bits(0x08, 1, 0);
 +    cam_phy_bits(0x0C, 1, 0);
@@ -1203,9 +1212,9 @@
 +
 +    cam_set(cam.dcam + 0x60, 0, 1u << 18);
 +    while ((CAM_REG(cam.dcam + 0x68) & 1) && --spin)
-+        delay(10);
++        cam_wait(10);
 +    cam_set(cam.ahb + 0x10, 0, 1u << 1 | 1u << 2);
-+    delay(1);
++    cam_wait(1);
 +    cam_set(cam.ahb + 0x10, 1u << 1 | 1u << 2, 0);
 +    cam_set(cam.dcam + 0x60, 1u << 18, 0);
 +}
@@ -9695,7 +9704,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,924 @@
+@@ -0,0 +1,1015 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -9734,7 +9743,10 @@
 +enum { kTop = 0x00, kDacControl = 0x0C, kSdm0 = 0x10, kSdm1 = 0x14 };
 +/* converter and amplifier in the power chip */
 +enum { kIfEnable = 0x700, kPmu1 = 0x740, kPmu2 = 0x744, kPmu3 = 0x748, kPmu6 = 0x754, kDac = 0x774, kSpeakerMix = 0x77C,
-+       kDrive1 = 0x784, kDrive2 = 0x788, kDrive3 = 0x78C, kGain3 = 0x79C, kClocks = 0x7AC };
++       kDrive1 = 0x784, kDrive2 = 0x788, kDrive3 = 0x78C, kGain3 = 0x79C, kClocks = 0x7AC,
++       kHeadMix = 0x778, kGain1 = 0x794, kPop = 0x7A0, kFlags = 0x7B0 };
++/* lines, counted from 0: Samsung counts them from 16 */
++enum { kGPIO = 0x4A000000, kJackLine = 139 - 16, kAmpLine = 200 - 16 };
 +/* data mover */
 +enum { kDmaConfig = 0x00, kDmaList = 0x08, kDmaSoftList = 0x0C, kDmaIntList = 0x40, kDmaIntBurst = 0x44, kDmaIntDone = 0x48,
 +       kDmaClrList = 0x70, kDmaClrBurst = 0x74, kDmaClrDone = 0x78, kDmaState = 0x84, kDmaUser = 0x98, kDmaOn = 0xC0, kDmaOff = 0xC4 };
@@ -9837,6 +9849,12 @@
 +    int soften(int x);
 +    void turn(void);
 +    void loudness(void);
++    void speaker(bool on);
++    void headphones(bool on);
++    bool plugged(void);
++    void jacked(void);
++    uint32_t jack, steady;
++    vm_offset_t gpio;
 +    void describe(void);
 +    static void thread(void *me, wait_result_t);
 +    void power(bool on);
@@ -9876,6 +9894,91 @@
 +    __asm__ volatile("dsb");
 +}
 +
++/* The loudspeaker's amplifier. */
++void SC6820iAudio::speaker(bool on)
++{
++    if (!on) {
++        SC6820i_ana(kPmu2, BIT(5) | BIT(6) | BIT(7), 0);
++        SC6820i_ana(kGain3, 0xF0, 0);
++        SC6820i_ana(kSpeakerMix, 0x0F, 0);
++        SC6820i_ana(kDrive1, BIT(4), 0);
++        return;
++    }
++    SC6820i_ana(kDrive1, BIT(4), ~0u);
++    SC6820i_ana(kPmu2, BIT(7), ~0u);
++    SC6820i_ana(kSpeakerMix, 0x0F, 0x0C);                       /* left only: the sum of both is too much for loud sounds */
++    loudness();
++    SC6820i_ana(kPmu6, 7 << 5, 5 << 5);                         /* the amplifier as the phone's settings have it */
++    SC6820i_ana(kDrive2, BIT(7), 0);
++    SC6820i_ana(kDrive2, BIT(4), ~0u);
++    SC6820i_ana(kDrive3, BIT(7) | BIT(6), ~0u);
++    SC6820i_ana(kPmu2, BIT(6), 0);
++    SC6820i_ana(kDrive2, 3 << 5, 3 << 5);
++    SC6820i_ana(kPmu2, BIT(5), ~0u);
++}
++
++/*
++ * The headphones: the left converter to the left ear and the right one to the right. Their capacitors are charged
++ * slowly first, or it cracks in the ears; jacked() below switches them on when that is done.
++ */
++void SC6820iAudio::headphones(bool on)
++{
++    uint32_t bit = 1u << kAmpLine % 16;
++    vm_offset_t g = gpio + kAmpLine / 16 * 0x80;
++
++    if (on) {
++        SC6820i_ana(kHeadMix, 0x0F, BIT(3) | BIT(0));
++        SC6820i_ana(kPop, 7 << 3, 4 << 3);
++        SC6820i_ana(kPop, 3 << 6, 1 << 6);
++        return;
++    }
++    bits(g, bit, 0);
++    SC6820i_ana(kGain1, 0xFF, 0);
++    SC6820i_ana(kDrive1, BIT(7) | BIT(6), 0);
++    SC6820i_ana(kPop, 3 << 6, 0);
++    SC6820i_ana(kHeadMix, 0x0F, 0);
++}
++
++/* The jack pulls its line down when something is in it. */
++bool SC6820iAudio::plugged(void)
++{
++    return !(REG(gpio + kJackLine / 16 * 0x80) & 1u << kJackLine % 16);
++}
++
++/* Fifty times a second while there is sound. jack: 0 loudspeaker, 1 to 50 charging, 51 headphones. */
++void SC6820iAudio::jacked(void)
++{
++    if (plugged() != (jack != 0)) {
++        if (++steady < 5)                                       /* it has to stay so for a tenth of a second */
++            return;
++        steady = 0;
++        SC6820i_log("audio: headphones %s", jack ? "out" : "in");
++        if (jack) {
++            jack = 0;
++            headphones(false);
++            speaker(true);
++        } else {
++            jack = 1;
++            speaker(false);
++            headphones(true);
++        }
++        loudness();
++        return;
++    }
++    steady = 0;
++    if (!jack || jack > 50)
++        return;
++    if ((SC6820i_ana(kFlags, 0, 0) >> 4 & 3) != 3 && ++jack <= 50)
++        return;
++    SC6820i_log("audio: headphones ready, flags %x, step %u", SC6820i_ana(kFlags, 0, 0), jack);
++    jack = 51;
++    SC6820i_ana(kPop, 3 << 6, 3 << 6);
++    SC6820i_ana(kDrive1, BIT(7) | BIT(6), ~0u);
++    SC6820i_ana(kPop, 3 << 6, 0);
++    bits(gpio + kAmpLine / 16 * 0x80, 1u << kAmpLine % 16, ~0u);
++    loudness();
++}
++
 +void SC6820iAudio::power(bool on)
 +{
 +    uint32_t i, n;
@@ -9883,10 +9986,8 @@
 +    if (!on) {
 +        bits(digital + kDacControl, BIT(14), BIT(14));          /* silent */
 +        IOSleep(20);
-+        SC6820i_ana(kPmu2, BIT(5) | BIT(6) | BIT(7), 0);        /* amplifier */
-+        SC6820i_ana(kGain3, 0xF0, 0);
-+        SC6820i_ana(kSpeakerMix, 0x0F, 0);
-+        SC6820i_ana(kDrive1, BIT(4), 0);
++        speaker(false);
++        headphones(false);
 +        SC6820i_ana(kDac, BIT(7) | BIT(6), 0);
 +        SC6820i_ana(kIfEnable, BIT(0), 0);
 +        bits(digital + kTop, BIT(0) | BIT(2), 0);
@@ -9944,18 +10045,9 @@
 +    bits(digital + kTop, BIT(0) | BIT(2), ~0u);
 +    SC6820i_ana(kIfEnable, BIT(0), ~0u);
 +    SC6820i_ana(kDac, BIT(7) | BIT(6), ~0u);
-+    SC6820i_ana(kDrive1, BIT(4), ~0u);
-+    SC6820i_ana(kPmu2, BIT(7), ~0u);
-+    SC6820i_ana(kSpeakerMix, 0x0F, 0x0C);                       /* left only: the sum of both is too much for loud sounds */
-+    loudness();
-+
-+    SC6820i_ana(kPmu6, 7 << 5, 5 << 5);                         /* the amplifier as the phone's settings have it */
-+    SC6820i_ana(kDrive2, BIT(7), 0);
-+    SC6820i_ana(kDrive2, BIT(4), ~0u);
-+    SC6820i_ana(kDrive3, BIT(7) | BIT(6), ~0u);
-+    SC6820i_ana(kPmu2, BIT(6), 0);
-+    SC6820i_ana(kDrive2, 3 << 5, 3 << 5);
-+    SC6820i_ana(kPmu2, BIT(5), ~0u);
++    jack = steady = 0;
++    if (!plugged())
++        speaker(true);
 +    loudness();
 +}
 +
@@ -10049,7 +10141,9 @@
 +        gain = 1;
 +    if (SC6820i_snd_amp > 0 && SC6820i_snd_amp < 9)
 +        gain = SC6820i_snd_amp;
-+    SC6820i_ana(kGain3, 0xF0, (uint32_t) gain << 4);
++    SC6820i_ana(kGain3, 0xF0, jack ? 0 : (uint32_t) gain << 4);
++    if (jack > 50)
++        SC6820i_ana(kGain1, 0xFF, (uint32_t) (gain > 6 ? 6 : gain) * 0x11);
 +    bits(digital + kDacControl, BIT(14), silent ? BIT(14) : 0);
 +}
 +
@@ -10175,7 +10269,7 @@
 +            }
 +        }
 +        left = soften(left) & 0xFFFF;
-+        play[filtered] = (uint32_t) left << 16 | (uint32_t) left;
++        play[filtered] = jack ? both : (uint32_t) left << 16 | (uint32_t) left;     /* headphones can do low notes, and both sides */
 +    }
 +    if (odd > 200 && oddShown < 3 && (now + kFrames - oddAt) % kFrames > kAhead + 600 && (now + kFrames - oddAt) % kFrames < kFrames / 2) {
 +        /* what came late still lies in the ring: how long are its pieces? */
@@ -10220,6 +10314,7 @@
 +        while (!a->powered)
 +            IOLockSleep(a->lock, &a->powered, THREAD_UNINT);
 +        a->turn();
++        a->jacked();
 +        if (a->amp != SC6820i_snd_amp) {
 +            a->amp = SC6820i_snd_amp;
 +            a->loudness();
@@ -10496,6 +10591,11 @@
 +    dma = ml_io_map(kDMA, PAGE_SIZE);
 +    vbc = ml_io_map(kVBC, PAGE_SIZE);
 +    digital = ml_io_map(kDigital, PAGE_SIZE);
++    gpio = ml_io_map(kGPIO, PAGE_SIZE);
++    bits(gpio + kJackLine / 16 * 0x80 + 0x04, 1u << kJackLine % 16, ~0u);
++    bits(gpio + kAmpLine / 16 * 0x80, 1u << kAmpLine % 16, 0);
++    bits(gpio + kAmpLine / 16 * 0x80 + 0x08, 1u << kAmpLine % 16, ~0u);
++    bits(gpio + kAmpLine / 16 * 0x80 + 0x04, 1u << kAmpLine % 16, ~0u);
 +    ring = ml_io_map(kRing, 0x10000);
 +    nodes = ml_io_map(kNodes, PAGE_SIZE);
 +    output = ml_io_map(kPlayed, 0x10000);
