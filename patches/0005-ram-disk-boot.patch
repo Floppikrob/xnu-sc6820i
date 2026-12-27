@@ -9135,7 +9135,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,891 @@
+@@ -0,0 +1,919 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -9264,6 +9264,8 @@
 +    int before;
 +    int amp;
 +    uint32_t odd, oddAt, oddShown;                              /* a look at a spoiled sound, for the log */
++    uint32_t quiet, holes, holeFrames, holeLines, longest;      /* silence in the middle of a sound: iOS did not get ready */
++    uint64_t turned;
 +    uint32_t late, slow, filtered;                              /* filtered: how far the second ring is ready */
 +    int32_t x1, x2, y1, y2, rest, gain, lowest;                 /* the filter's and the limiter's memory */
 +    struct limiter soft;
@@ -9532,6 +9534,13 @@
 +    now = position();
 +    host = mach_absolute_time();
 +    ml_set_interrupts_enabled(s);
++    if (turned) {
++        AbsoluteTime_to_scalar(&when) = host - turned;
++        absolutetime_to_nanoseconds(when, &ns);
++        if (ns / 1000000 > longest)
++            longest = (uint32_t) (ns / 1000000);
++    }
++    turned = host;
 +    /*
 +     * The mover's place jumps by a block, 3.6 ms, so a single look at it says too late a time. The earliest start
 +     * that fits all looks is the right one; it may creep up slowly, as the two clocks need not agree exactly.
@@ -9570,6 +9579,22 @@
 +
 +        to[filtered] = 0;
 +        before = left;
++        /*
++         * A piece that iOS leaves out altogether is not late, it is simply missing: 0.7 ms to half a second of
++         * complete silence with sound on both sides.
++         */
++        if (!both)
++            quiet++;
++        else {
++            if (quiet >= 32 && quiet < kRate / 2 && played) {
++                holes++;
++                holeFrames += quiet;
++                if (holeLines++ < 60 || holeLines % 50 == 0)
++                    SC6820i_log("audio: a hole of %u frames before %u, round %u, the mover at %u, sound next to it %d", quiet,
++                                filtered, rounds, now, (int) (int16_t) both);
++            }
++            quiet = 0;
++        }
 +        if (size) {
 +            played++;
 +            if ((uint32_t) size > loudest)
@@ -9611,8 +9636,9 @@
 +        play[cleared] = 0;
 +    }
 +    if (played >= 3 * kRate) {                                  /* a hoarse sound: is it so already when it comes? */
-+        SC6820i_log("audio: 3 s of sound: loudest %u, at the limit %u, jumps %u, late %u, slow %u, volume %u of %u, amplifier %x, turned down to %d%%, mode %d", loudest, atLimit, jumps, late, slow,
-+                    level, (uint32_t) kSteps, SC6820i_ana(kGain3, 0, 0) >> 4, (int) (lowest * 100 >> 15), SC6820i_snd_mode);
++        SC6820i_log("audio: 3 s of sound: loudest %u, at the limit %u, jumps %u, late %u, slow %u, volume %u of %u, amplifier %x, turned down to %d%%, mode %d, holes %u of %u frames, longest pause between looks %u ms", loudest, atLimit, jumps, late, slow,
++                    level, (uint32_t) kSteps, SC6820i_ana(kGain3, 0, 0) >> 4, (int) (lowest * 100 >> 15), SC6820i_snd_mode, holes, holeFrames, longest);
++        holes = holeFrames = longest = 0;
 +        lowest = 1 << 15;
 +        played = loudest = atLimit = jumps = late = slow = 0;
 +    }
@@ -9658,6 +9684,8 @@
 +            __asm__ volatile("dsb");
 +            last = rounds = cleared = filtered = 0;
 +            x1 = x2 = y1 = y2 = rest = before = 0;
++            quiet = 0;
++            turned = 0;
 +            gain = lowest = 1 << 15;
 +            bzero(&soft, sizeof(soft));
 +            soft.from = soft.to = kOne;
