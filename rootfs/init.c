@@ -642,8 +642,8 @@ static void unpack_once(void)
     sys(SYS_close, (u32)fd, 0, 0, 0, 0, 0);
 }
 
-/* Another program takes this one's place, with the volume writable. The loader's watchdog can be kept away
-   for ten minutes only, so a child does that and then restarts the phone in the proper way. */
+/* Another program takes this one's place, with the volume writable. A child stays and keeps the loader's
+   watchdog away, and restarts the phone in the proper way should nobody else do so. */
 static void hand_over(char *path)
 {
     static char *arg[2], *env[1];
@@ -675,7 +675,7 @@ static void hand_over(char *path)
         for (i = 3; i < 32; i++)
             if (i != alive)
                 sys(SYS_close, (u32)i, 0, 0, 0, 0, 0);
-        rest(480000);
+        rest(3 * 3600 * 1000);                      /* the kernel ends a run much earlier, see kern.stay; this is only for a kernel that forgets */
         host_restart();
         sys(SYS_exit, 0, 0, 0, 0, 0, 0);
     }

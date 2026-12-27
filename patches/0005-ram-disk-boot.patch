@@ -3447,7 +3447,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch.c
 +++ work/bsd/dev/sc6820i_touch.c
-@@ -0,0 +1,693 @@
+@@ -0,0 +1,718 @@
 +/*
 + * /dev/touch0: the Zinitix touch panel and the two touch keys of the GT-S7262.
 + * A kernel thread looks at the chip's interrupt pin every 10 ms and queues events.
@@ -3824,7 +3824,7 @@
 +}
 +
 +/* How the map is read, see touch_ask below. 0: the chip stays in its ordinary mode. */
-+static uint32_t map_lines, held_kind, held_lazy, always;
++static uint32_t map_lines, held_kind = 1, held_lazy = 1, always;
 +
 +/* Power, pins and clocks that Linux would have set up; then the chip itself. */
 +static int touch_start(void)
@@ -3860,7 +3860,7 @@
 +    if ((step = zt_start(WIDTH, HEIGHT)))
 +        return step;
 +    /* Mode 3 wants its map read: with the points alone the chip got stuck and only a restart helped. */
-+    if ((held_kind || always) && zt_set_mode(3, (uint16_t) always))
++    if (((held_kind && !held_lazy) || always) && zt_set_mode(3, (uint16_t) always))
 +        printf("touch0: mode 3 refused\n");
 +    i2c_wr(I2C_CTL, 0);
 +    i2c_wr(I2C_CLKD0, 0x13);            /* about 325 kHz; the vendor runs it at 400 */
@@ -3975,6 +3975,8 @@
 +{
 +    struct zt_state was, is, ios;
 +    uint32_t now, looked = 0, busy = 0, buttons = 0, began = 0;
++    uint32_t maps = 0, mapped = 0, rests = 0, stuck = 0;
++    struct zt_finger began_at = { 0 };
 +    int step = 0, tries, errors = 0, r, tick;
 +
 +    bzero(&was, sizeof(was));
@@ -4015,21 +4017,44 @@
 +        if (!touch_sim && !map_lines) {
 +            int down = is.finger[0].down || is.finger[1].down;
 +
-+            if (down && !began)
++            if (down && !began) {
 +                began = now ? now : 1;
-+            else if (!down)
++                rests = now;
++                began_at = is.finger[0];
++            } else if (!down)
 +                began = 0;
-+            if (held_lazy && down && !zt.mode)
-+                (void) zt_set_mode(3, 0);
-+            else if (held_lazy && !busy && zt.mode)
++            else if (FAR(is.finger[0], began_at, 12)) {
++                began_at = is.finger[0];
++                rests = now;
++            }
++            /*
++             * Reading the map costs half of the processor's time, so only a finger that rests gets it: taps and
++             * flicks stay in the ordinary mode. The points alone are not read in mode 3, the chip gets stuck.
++             */
++            if (held_lazy && down && !zt.mode && !is.finger[1].down && now - rests >= 80) {
++                r = zt_set_mode(3, 1);
++                mapped = now;
++                if (r)
++                    printf("touch0: mode 3 refused (%d)\n", r);
++            } else if (held_lazy && zt.mode && !busy)
 +                (void) zt_set_mode(0, 0);
++            if (zt.maps != maps || !zt.mode) {
++                maps = zt.maps;
++                mapped = now;
++            } else if (now - mapped > 1200)
++                errors = 1000;          /* not a single map: stuck */
 +            /* A tap and a flick are over by then, and a finger that rests is not yet forgotten. */
-+            zt.whole = !zt.mode ? 0 : always ? (uint16_t) always : down && now - began >= 60 ? (uint16_t) held_kind : 0;
++            zt.whole = !zt.mode ? 0 : always ? (uint16_t) always : held_lazy || (down && now - began >= 60) ? (uint16_t) held_kind : 0;
 +        }
 +        r = touch_sim ? sim_poll(&is) : zt_poll(&is, WIDTH, HEIGHT);
-+        if (r < 0 && ++errors >= 50) {
++        if ((r < 0 || errors >= 1000) && ++errors >= (zt.mode ? 15 : 50)) {
 +            errors = 0;
 +            bzero(&is, sizeof(is));
++            if (zt.mode && ++stuck >= 2) {
++                held_kind = held_lazy = always = 0;
++                printf("touch0: stuck again, from now on only the ordinary mode\n");
++            }
++            mapped = (uint32_t)(touch_us() / 1000);
 +            printf("touch0: no sense from the chip (%d), restarting it: %d\n", r, touch_start());
 +            r = 1;
 +        }
@@ -4048,7 +4073,7 @@
 +            if (is.finger[0].down || is.finger[1].down || (ios.buttons & ~(1u << 5)))
 +                used_at = SC6820i_get_timebase();
 +            if (is.finger[0].down || is.finger[1].down)
-+                busy = 500;             /* looks, a second */
++                busy = zt.mode ? 60 : 500;             /* looks, a second */
 +            else if (busy)
 +                busy--;
 +            bridge(&ios, now);
@@ -4143,7 +4168,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_touch_core.h
 +++ work/bsd/dev/sc6820i_touch_core.h
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,384 @@
 +/*
 + * Zinitix BT4xx touch controller on the Spreadtrum I2C block: polled, no interrupt.
 + *
@@ -4431,6 +4456,11 @@
 +    if ((e = i2c_receive(zt_map, size + n)))
 +        return e;
 +    touch_delay(10);
++    /* A chip that is stuck answers with one and the same word everywhere. */
++    for (i = 2; i < 32 && zt_map[i] == zt_map[i & 1]; i++)
++        ;
++    if (size && i == 32 && (zt_map[0] | zt_map[1]))
++        return -7;
 +    for (i = 0; i < n; i++)
 +        points[i] = zt_map[size + i];
 +    zt.maps++;
@@ -14147,7 +14177,7 @@
 +
 +/*
 + * A program that keeps drawing postpones the loader's watchdog, a minute at a
-+ * time. After ten minutes this stops, so the phone always returns to Android.
++ * time. After four hours this stops; a run ends much earlier by itself, see kern.stay.
 + */
 +static uint32_t gFeeds;
 +
@@ -14203,7 +14233,7 @@
 +    uint64_t now = SC6820i_get_timebase();
 +    boolean_t istate;
 +
-+    if (gQemu || now < last + 10 * 1000000ULL || now > 600 * 1000000ULL)
++    if (gQemu || now < last + 10 * 1000000ULL || now > 4 * 3600 * 1000000ULL)
 +        return;
 +    last = now;
 +    gFeeds++;
