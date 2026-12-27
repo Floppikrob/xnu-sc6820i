@@ -66,7 +66,7 @@
       * Call the trampoline.
 --- base4/bsd/dev/arm/unix_syscalls.c
 +++ work/bsd/dev/arm/unix_syscalls.c
-@@ -91,6 +91,80 @@
+@@ -91,6 +91,82 @@
  /* dynamically generated at build time based on syscalls.master */
  extern const char *syscallnames[];
  
@@ -96,7 +96,9 @@
 +extern int SC6820i_simulated(void);
 +static int traced_files(const char *name)
 +{
-+    return !strcmp(name, "SpringBoard") || !strcmp(name, "backboardd");
++    static int lines;                   /* the log has room for 2.5 MB: the start is enough */
++
++    return lines < 6000 && (!strcmp(name, "SpringBoard") || !strcmp(name, "backboardd")) && ++lines;
 +}
 +static void log_syscall(unsigned int code, uint32_t *a, int error, uint32_t result, int before)
 +{
@@ -147,7 +149,7 @@
  /*
   * Function:	unix_syscall
   *
-@@ -144,6 +218,20 @@
+@@ -144,6 +220,20 @@
      state->cpsr &= ~(1 << 29);  /* C-bit IIRC, turn this into a Define */
      code = state->r[12];
  
@@ -168,7 +170,7 @@
      /*
       * Delayed binding of thread credential to process credential, if we
       * are not running with an explicitly set thread credential.
-@@ -161,23 +249,21 @@
+@@ -161,23 +251,21 @@
          shift_args = TRUE;
      }
  
@@ -207,7 +209,7 @@
      }
  
      /*
-@@ -187,10 +273,24 @@
+@@ -187,10 +275,24 @@
      uthread->uu_rval[0] = 0;
      uthread->uu_rval[1] = 0;
  
@@ -233,7 +235,7 @@
  #if 0
      kprintf("SYSCALL: %s (%d, routine %p), args %p, return %x (%x, %x) pc 0x%08x\n", syscallnames[code >= NUM_SYSENT ? 63 : code], code, callp->sy_call, (void *) uthread->uu_arg, error, uthread->uu_rval[0], uthread->uu_rval[1], state->pc);
  #endif
-@@ -203,7 +303,9 @@
+@@ -203,7 +305,9 @@
          state->cpsr |= (1 << 29);  /* C-bit IIRC, turn this into a Define */
  
      if (error == ERESTART) {
@@ -244,7 +246,7 @@
      } else if(error != EJUSTRETURN) {
          if(error) {
              state->r[0] = error;
-@@ -283,9 +385,12 @@
+@@ -283,9 +387,12 @@
      AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
  
      if (error == ERESTART) {
@@ -260,7 +262,7 @@
              switch(callp->sy_return_type) {
 --- base4/bsd/dev/sc6820i_bt.c
 +++ work/bsd/dev/sc6820i_bt.c
-@@ -0,0 +1,480 @@
+@@ -0,0 +1,482 @@
 +/*
 + * Bluetooth of the Samsung GT-S7262: the same BCM4330 as the Wi-Fi, but on the first serial port. iOS's own
 + * programs do everything above the port: BlueTool loads the chip's program, BTServer is the Bluetooth itself.
@@ -688,6 +690,8 @@
 +SYSCTL_INT(_kern, OID_AUTO, snd_mode, CTLFLAG_RW, &SC6820i_snd_mode, 0, "");
 +SYSCTL_INT(_kern, OID_AUTO, snd_most, CTLFLAG_RW, &SC6820i_snd_most, 0, "");
 +SYSCTL_INT(_kern, OID_AUTO, snd_amp, CTLFLAG_RW, &SC6820i_snd_amp, 0, "");
++int SC6820i_mic;
++SYSCTL_INT(_kern, OID_AUTO, mic, CTLFLAG_RW, &SC6820i_mic, 0, "");
 +
 +void SC6820i_bt_start(void)
 +{
@@ -9758,7 +9762,7 @@
  __ZN18IOMemoryDescriptor18getPhysicalSegmentEmPm
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iAudio.cpp
-@@ -0,0 +1,1015 @@
+@@ -0,0 +1,1174 @@
 +/*
 + * The loudspeaker of the Samsung GT-S7262.
 + *
@@ -9792,13 +9796,14 @@
 +enum { kGen1 = 0x18, kBusClock = 0x44, kSoftReset = 0x4C };
 +enum { kAnaClocks = 0x67C };
 +/* sound block */
-+enum { kBufferSize = 0x10, kInControl = 0x14, kOutControl = 0x18, kDigitalGain = 0x44 };
++enum { kBufferSize = 0x10, kInControl = 0x14, kOutControl = 0x18, kDigitalGain = 0x44, kInGain = 0x84 };
 +/* converter, digital half */
-+enum { kTop = 0x00, kDacControl = 0x0C, kSdm0 = 0x10, kSdm1 = 0x14 };
++enum { kTop = 0x00, kDacControl = 0x0C, kSdm0 = 0x10, kSdm1 = 0x14, kAdcControl = 0x18 };
 +/* converter and amplifier in the power chip */
 +enum { kIfEnable = 0x700, kPmu1 = 0x740, kPmu2 = 0x744, kPmu3 = 0x748, kPmu6 = 0x754, kDac = 0x774, kSpeakerMix = 0x77C,
 +       kDrive1 = 0x784, kDrive2 = 0x788, kDrive3 = 0x78C, kGain3 = 0x79C, kClocks = 0x7AC,
-+       kHeadMix = 0x778, kGain1 = 0x794, kPop = 0x7A0, kFlags = 0x7B0 };
++       kHeadMix = 0x778, kGain1 = 0x794, kPop = 0x7A0, kFlags = 0x7B0,
++       kAdc = 0x75C, kAdcAmp = 0x760, kAdcFrom = 0x764, kAdcGain = 0x770 };
 +/* lines, counted from 0: Samsung counts them from 16 */
 +enum { kGPIO = 0x4A000000, kJackLine = 139 - 16, kAmpLine = 200 - 16 };
 +/* data mover */
@@ -9815,6 +9820,12 @@
 + * 9 ms three times a second. 15360 frames are 15 whole pages, 96 blocks and 15 of iOS's pieces of 1024.
 + */
 +enum { kRing = 0x9F600000, kNodes = 0x9F610000, kPlayed = 0x9F620000, kAhead = 1600, kSafety = 3840, kFrames = 15360, kRingSize = kFrames * 4, kBlock = 160, kFirstChannel = 4, kRate = 44100 };
++
++/*
++ * The microphone: a third channel of the mover brings one sample of 16 bits after the other into a ring of its own. The
++ * converter knows 44000 samples a second but not 44100, so they are stretched a little on their way to iOS's ring.
++ */
++enum { kHeard = 0x9F630000, kHeardFrames = 16000, kEarChannel = kFirstChannel + 2, kEarStep = 65387, kBehind = 3 * kBlock };
 +
 +struct node { uint32_t config, length, from, to, next, step, fromBlock, toBlock; };
 +
@@ -9879,13 +9890,16 @@
 +/* For comparing by ear while it plays: 0 as above, 1 the limiter it had before, 2 the bare sound at half its size. */
 +extern "C" int SC6820i_snd_mode, SC6820i_snd_most, SC6820i_snd_amp;
 +
++/* kern.mic: 0 the microphone listens while the camera films, 1 never, 2 to 17 always, with the gain 0 to 15. */
++extern "C" int SC6820i_mic, SC6820i_filming;
++
 +class SC6820iAudio : public IOAudio2Device {
 +    OSDeclareDefaultStructors(SC6820iAudio);
 +    vm_offset_t global, ahb, dma, vbc, digital, ring, nodes, output;
 +    IOLock *lock;
 +    IOBufferMemoryDescriptor *page;
 +    IOMemoryDescriptor *samples;
-+    IOBufferMemoryDescriptor *silence;                          /* what the microphone gives, until it has a driver */
++    IOBufferMemoryDescriptor *silence;                          /* what the microphone gives */
 +    volatile struct status *state;
 +    int users;
 +    bool powered;
@@ -9902,6 +9916,14 @@
 +    struct limiter soft;
 +    int soften(int x);
 +    void turn(void);
++    vm_offset_t heard;                                          /* the microphone */
++    bool listening;
++    uint32_t caught, heardAt, earLoud, earSum, earMade, earBehind, earSkips, earGain;
++    uint64_t made;                                              /* frames of iOS's time that are ready */
++    uint32_t from, part;                                        /* where in the ring, and 1/65536 of a sample */
++    int32_t base;                                               /* what does not change is no sound */
++    void ear(bool on);
++    void listen(uint32_t now);
 +    void loudness(void);
 +    void speaker(bool on);
 +    void headphones(bool on);
@@ -10233,6 +10255,142 @@
 +    return (int) ((int64_t) y * gain >> 15);
 +}
 +
++/* The order is that of the vendor's kernel again. The left converter alone, from the main microphone. */
++void SC6820iAudio::ear(bool on)
++{
++    uint32_t k, n = kEarChannel, shift = 8 * (n % 4);
++    volatile uint32_t *to;
++
++    if (on == listening)
++        return;
++    listening = on;
++    if (!on) {
++        bits(digital + kTop, BIT(1), 0);
++        SC6820i_ana(kIfEnable, BIT(1), 0);
++        SC6820i_ana(kAdcFrom, BIT(7) | BIT(6), 0);
++        SC6820i_ana(kAdcAmp, BIT(7), ~0u);
++        SC6820i_ana(kAdc, BIT(5), ~0u);
++        SC6820i_ana(kClocks, BIT(6), ~0u);
++        SC6820i_ana(kAdc, BIT(7), ~0u);
++        SC6820i_ana(kPmu1, BIT(1), 0);
++        bits(vbc + kOutControl, BIT(11), 0);
++        channelOff(n);
++        bits(global + kBusClock, BIT(4), 0);
++        bzero(silence->getBytesNoCopy(), kRingSize);
++        SC6820i_log("audio: the microphone is off");
++        return;
++    }
++    earGain = SC6820i_mic >= 2 && SC6820i_mic < 18 ? SC6820i_mic - 2 : 10;
++    SC6820i_ana(kPmu1, BIT(1), ~0u);
++    bits(digital + kAdcControl, 0x0F, 11);                      /* times 4000 */
++    SC6820i_ana(kAdc, BIT(7), 0);
++    SC6820i_ana(kClocks, BIT(6), 0);
++    SC6820i_ana(kAdc, BIT(5), 0);
++    SC6820i_ana(kAdcAmp, BIT(7), 0);
++    SC6820i_ana(kAdcFrom, 0xFF, BIT(7) | BIT(6));
++    SC6820i_ana(kAdcGain, 0xF0, earGain << 4);
++    SC6820i_ana(kIfEnable, BIT(1), ~0u);
++    bits(digital + kTop, BIT(1), ~0u);
++
++    for (k = 0; k < kHeardFrames / 2; k++)
++        ((volatile uint32_t *) heard)[k] = 0;
++    channelOff(n);
++    REG(dma + kDmaClrList) = BIT(n);
++    REG(dma + kDmaClrBurst) = BIT(n);
++    REG(dma + kDmaClrDone) = BIT(n);
++    bits(dma + kDmaIntList, BIT(n), 0);
++    bits(dma + kDmaIntBurst, BIT(n), 0);
++    bits(dma + kDmaIntDone, BIT(n), 0);
++    bits(dma + kDmaUser + n / 4 * 4, 0x1Fu << shift, 13u << shift);
++    struct node round = { 1u << 26 | 1u << 24 | kBlock * 2, kHeardFrames * 2, kVBC + 8, kHeard,
++                          kNodes + 2 * (uint32_t) sizeof(struct node), 2, 0, 0 };
++    to = (volatile uint32_t *) (nodes + 2 * sizeof(struct node));
++    for (k = 0; k < sizeof(round) / 4; k++)
++        to[k] = ((uint32_t *) &round)[k];
++    __asm__ volatile("dsb");
++    bits(dma + kDmaSoftList, BIT(n), 0);
++    bits(dma + kDmaList, BIT(n), BIT(n));
++    to = (volatile uint32_t *) (dma + 0x400 + 0x20 * n);
++    for (k = 0; k < 8; k++)
++        to[k] = k == 4 ? round.next : k == 0 ? 1u << 26 | 1u << 24 : 0;
++    __asm__ volatile("dsb");
++    REG(dma + kDmaOn) = BIT(n);
++    bits(vbc + kBufferSize, 0xFF, kBlock - 1);
++    bits(vbc + kInGain, 0x80, 0);
++    bits(global + kBusClock, BIT(4), ~0u);
++    bits(vbc + kOutControl, BIT(11), ~0u);
++    caught = heardAt = from = part = 0;
++    base = 0;
++    made = 0;
++    earLoud = earSum = earMade = earSkips = 0;
++    SC6820i_log("audio: the microphone listens: gain %u, supplies %x, converter %x %x %x %x, clocks %x %x, digital %x %x, block %x %x, users %x",
++                earGain, SC6820i_ana(kPmu1, 0, 0), SC6820i_ana(kAdc, 0, 0), SC6820i_ana(kAdcAmp, 0, 0), SC6820i_ana(kAdcFrom, 0, 0),
++                SC6820i_ana(kAdcGain, 0, 0), SC6820i_ana(kClocks, 0, 0), REG(global + kBusClock), REG(digital + kTop), REG(digital + kAdcControl),
++                REG(vbc + kBufferSize), REG(vbc + kOutControl), REG(dma + kDmaUser + n / 4 * 4));
++}
++
++/* What the microphone heard since the last time goes to the same places in iOS's ring as the sound that was played meanwhile. */
++void SC6820iAudio::listen(uint32_t now)
++{
++    bool want = SC6820i_mic >= 2 || (SC6820i_mic == 0 && SC6820i_filming);
++    volatile int16_t *in = (volatile int16_t *) heard;
++    uint32_t *out = (uint32_t *) silence->getBytesNoCopy(), at;
++    uint64_t until = (uint64_t) rounds * kFrames + now;
++    int32_t step, most;
++
++    if (want != listening)
++        ear(want);
++    if (!listening)
++        return;
++    at = REG(dma + 0x400 + 0x20 * kEarChannel + 0x0C) - kHeard;
++    at = at < kHeardFrames * 2 ? at / 2 : heardAt;
++    caught += (at + kHeardFrames - heardAt) % kHeardFrames;
++    heardAt = at;
++    if (!made || until < made || until - made > kFrames / 2) {  /* begins, or was away for long */
++        earSkips += made != 0;
++        made = until;
++        from = (at + kHeardFrames - (caught < kBehind ? caught : kBehind)) % kHeardFrames;
++        caught = caught < kBehind ? caught : kBehind;
++        return;
++    }
++    /* A little faster or slower, so that it stays three blocks behind. */
++    most = ((int32_t) caught - kBehind) / 4;
++    step = kEarStep + (most > 400 ? 400 : most < -400 ? -400 : most);
++    earBehind = caught;
++    for (; made < until; made++) {
++        int32_t a, b, y;
++
++        if (caught < 3) {
++            out[made % kFrames] = 0;
++            earSkips++;
++            continue;
++        }
++        a = in[from];
++        b = in[from + 1 == kHeardFrames ? 0 : from + 1];
++        y = (a << 8) + ((b - a) * (int32_t) (part >> 4) >> 4);
++        base += (y - base) >> 9;                                /* 14 Hz */
++        y = (y - base) >> 8;
++        y = y > 32767 ? 32767 : y < -32768 ? -32768 : y;
++        out[made % kFrames] = (uint32_t) (y & 0xFFFF) << 16 | (uint32_t) (y & 0xFFFF);
++        if (y < 0)
++            y = -y;
++        if ((uint32_t) y > earLoud)
++            earLoud = y;
++        earSum += y;
++        if (++earMade == kRate * 2) {
++            SC6820i_log("audio: 2 s heard: loudest %u, on average %u, constant %d, %u behind, step %d, %u left out", earLoud, earSum / earMade,
++                        base >> 8, earBehind, step, earSkips);
++            earLoud = earSum = earMade = earSkips = 0;
++        }
++        part += step;
++        if (part >= 65536) {
++            part -= 65536;
++            from = from + 1 == kHeardFrames ? 0 : from + 1;
++            caught--;
++        }
++    }
++}
++
 +/* Fifty times a second: notes when the ring came round, and clears what was played, so that nothing sounds twice. */
 +void SC6820iAudio::turn(void)
 +{
@@ -10368,6 +10526,7 @@
 +        while (!a->powered)
 +            IOLockSleep(a->lock, &a->powered, THREAD_UNINT);
 +        a->turn();
++        a->listen(a->last);
 +        a->jacked();
 +        if (a->amp != SC6820i_snd_amp) {
 +            a->amp = SC6820i_snd_amp;
@@ -10375,6 +10534,7 @@
 +        }
 +        a->idle = a->users ? 0 : a->idle + 1;
 +        if (a->idle > 150) {                                    /* silent for three seconds */
++            a->ear(false);
 +            a->power(false);
 +            a->powered = false;
 +        }
@@ -10586,7 +10746,7 @@
 +    setProperty("sample rate", fixed(kRate), 64);
 +    setProperty("input latency", kBlock, 32);
 +    setProperty("output latency", kBlock + kPiece * (kPieces + 1), 32);
-+    setProperty("input safety offset", 2 * kBlock, 32);
++    setProperty("input safety offset", kSafety, 32);             /* it is brought fifty times a second */
 +    setProperty("output safety offset", kSafety, 32);            /* the filter works ahead of the mover; the rest is for a busy processor */
 +    setProperty("io buffer frame size", kFrames, 32);
 +
@@ -10653,11 +10813,12 @@
 +    ring = ml_io_map(kRing, 0x10000);
 +    nodes = ml_io_map(kNodes, PAGE_SIZE);
 +    output = ml_io_map(kPlayed, 0x10000);
++    heard = ml_io_map(kHeard, 0x10000);
 +    lock = IOLockAlloc();
 +    page = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionOutIn | kIOMemoryKernelUserShared, PAGE_SIZE, PAGE_SIZE);
 +    silence = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionOutIn | kIOMemoryKernelUserShared, kRingSize, PAGE_SIZE);
 +    samples = IOMemoryDescriptor::withPhysicalAddress(kRing, kRingSize, kIODirectionOutIn);
-+    if (!global || !ahb || !dma || !vbc || !digital || !ring || !nodes || !output || !lock || !page || !samples || !silence)
++    if (!global || !ahb || !dma || !vbc || !digital || !ring || !nodes || !output || !heard || !lock || !page || !samples || !silence)
 +        return false;
 +    state = (volatile struct status *) page->getBytesNoCopy();
 +    bzero((void *) state, PAGE_SIZE);
@@ -10765,6 +10926,8 @@
 +        break;
 +    case 3:                                     /* there is one format only */
 +    case 6:                                     /* and one stream */
++        SC6820i_log("audio: command %u: %u numbers, %x %x", selector, a->scalarInputCount, a->scalarInputCount ? (uint32_t) in[0] : 0,
++                    a->scalarInputCount > 1 ? (uint32_t) in[1] : 0);
 +        r = kIOReturnSuccess;
 +        break;
 +    }
@@ -11090,7 +11253,7 @@
 +#endif
 --- base4/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iCamera.cpp
 +++ work/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/SC6820iCamera.cpp
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,464 @@
 +/*
 + * AppleH2CamIn: the camera as iOS 6 knows it from the iPhone 3GS. There a picture processor with a program of its own
 + * does the work; here the sensor sends finished pictures, and this driver copies them into the surfaces that the
@@ -11124,6 +11287,8 @@
 +enum { k420v = 0x34323076, k420f = 0x34323066, k2vuy = 0x32767579, kyuvs = 0x79757673, kyuvf = 0x79757666 };
 +
 +/* What the library sends for each picture it wants. */
++extern "C" { int SC6820i_filming; }          /* the microphone listens then */
++
 +struct Want { uint64_t callback, reference; uint32_t surface, width, height, form, still, zero; };
 +
 +/* What it wants to know of a finished one, 0xB4 bytes; from 0x6C on it does its own sums there. */
@@ -11471,6 +11636,7 @@
 +        if (thread)
 +            return kIOReturnSuccess;
 +        full = a->scalarInput[0] == 5 || a->scalarInput[0] == 7;
++        SC6820i_filming = a->scalarInput[1] == 1;
 +        number = 0;
 +        wanted = thread = true;
 +        retain();
@@ -11481,6 +11647,7 @@
 +        }
 +        return kIOReturnSuccess;
 +    case 9:
++        SC6820i_filming = 0;
 +        wanted = false;
 +        abort();
 +        for (i = 0; thread && i < 200; i++)
@@ -15604,7 +15771,7 @@
 +
 +#ifdef BOARD_CONFIG_SC6820I
 +    /* The two frames of the screen and the rings of the sound: not cached, but written in bursts. */
-+    if (pn >= (0x9F200000 >> PAGE_SHIFT) && pn < (0x9F630000 >> PAGE_SHIFT))
++    if (pn >= (0x9F200000 >> PAGE_SHIFT) && pn < (0x9F640000 >> PAGE_SHIFT))
 +        return ARM_L2_4KB_TEX(ARM_L2_TEX_001);
 +#endif
  
