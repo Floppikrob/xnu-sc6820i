@@ -3476,7 +3476,7 @@
 +#endif /* BOARD_CONFIG_SC6820I */
 --- base4/bsd/dev/sc6820i_gl_core.h
 +++ work/bsd/dev/sc6820i_gl_core.h
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,360 @@
 +/*
 + * The Mali for programs: OpenGL ES. Part of sc6820i_mali.c.
 + *
@@ -3516,10 +3516,22 @@
 +
 +static uint32_t gl_now(void) { return (uint32_t) SC6820i_get_timebase(); }
 +
-+static void gl_see(uint32_t core, uint32_t dir)
++/* The core stands still now; from here on it sees that memory. */
++static int gl_see(uint32_t core, uint32_t dir)
 +{
-+    REG(gpu + MMU(core)) = dir;
-+    REG(gpu + MMU(core) + 8) = 4;               /* forget what it knew */
++    vm_offset_t m = gpu + MMU(core);
++
++    if ((REG(m + 4) & 3) != 1)
++        return mmu_to(core, dir);
++    REG(m + 8) = 2;                             /* only then it takes a new directory */
++    if (!until(m + 4, 1u << 2, 1u << 2, 2000))
++        return mmu_to(core, dir);
++    REG(m) = dir;
++    REG(m + 8) = 4;                             /* forget what it knew */
++    REG(m + 8) = 3;
++    if (!until(m + 4, 1u << 2, 0, 2000) || REG(m) != dir)
++        return mmu_to(core, dir);
++    return 1;
 +}
 +
 +static int gl_reset_geometry(void)
@@ -3541,8 +3553,7 @@
 +        if (!gl_waits || gl_waits == v)
 +            return;
 +        if (gl_now() - gl_since > 30000) {
-+            (void) gl_reset_geometry();
-+            (void) mmu_on(0);
++            (void) core_afresh(0);
 +            gl_waits = NULL;
 +            return;
 +        }
@@ -3590,7 +3601,7 @@
 +        return 0;
 +    }
 +    if (!g->resume && gl_waits == v) {
-+        (void) gl_reset_geometry();
++        (void) core_afresh(0);
 +        gl_waits = NULL;
 +    }
 +    if (!g->resume)
@@ -3598,7 +3609,10 @@
 +    SC6820i_clean_all();
 +    if (g->resume) {
 +        gl_waits = NULL;
-+        gl_see(0, v->phys);
++        if (!gl_see(0, v->phys)) {
++            g->result = GL_BAD_JOB;
++            goto end;
++        }
 +        REG(gpu + 0x28) = 1u << 2 | 1u << 5;
 +        REG(gpu + 0x10) = g->reg[4];
 +        REG(gpu + 0x14) = g->reg[5];
@@ -3609,11 +3623,11 @@
 +        }
 +        REG(gpu + 0x20) = 1u << 4;
 +    } else {
-+        if (!start || !gl_reset_geometry()) {
++        if (!start || !gl_reset_geometry() || !gl_see(0, v->phys)) {
 +            g->result = GL_BAD_JOB;
++            gl_tell(v, "start of geometry", 0, start, REG(gpu + 0x24));
 +            goto end;
 +        }
-+        gl_see(0, v->phys);
 +        for (i = 0; i < 6; i++)
 +            REG(gpu + i * 4) = g->reg[i];
 +        forget();
@@ -3634,11 +3648,8 @@
 +    if (g->result != GL_DONE)
 +        gl_tell(v, "geometry", 0, g->result, g->events);
 +end:
-+    if (g->result != GL_DONE) {
-+        (void) gl_reset_geometry();
-+        (void) mmu_on(0);
-+    } else
-+        gl_see(0, MEM + DIR);
++    if (g->result != GL_DONE || !gl_see(0, MEM + DIR))
++        (void) core_afresh(0);
 +    forget();
 +    SC6820i_flush_all();
 +    gl_jobs[0]++;
@@ -3662,11 +3673,10 @@
 +        for (k = 0; k < n; k++) {
 +            vm_offset_t p = gpu + PP(k);
 +
-+            if (!pp_reset(k)) {
++            if (!pp_reset(k) || !gl_see(k + 1, v->phys)) {
 +                g->result = GL_BAD_JOB;
 +                break;
 +            }
-+            gl_see(k + 1, v->phys);
 +            for (i = 0; i < 23; i++)
 +                if (i != 2 || g->frame[i])
 +                    REG(p + i * 4) = g->frame[i];
@@ -3692,11 +3702,8 @@
 +        done += n;
 +    }
 +    for (k = 0; k < 2; k++)
-+        if (g->result != GL_DONE) {
-+            (void) pp_reset(k);
-+            (void) mmu_on(k + 1);
-+        } else
-+            gl_see(k + 1, MEM + DIR);
++        if (g->result != GL_DONE || !gl_see(k + 1, MEM + DIR))
++            (void) core_afresh(k + 1);
 +    forget();
 +    SC6820i_flush_all();
 +    gl_us[1] += gl_now() - t;
@@ -3775,8 +3782,7 @@
 +
 +    gl_take(v);
 +    if (gl_waits == v) {
-+        (void) gl_reset_geometry();
-+        (void) mmu_on(0);
++        (void) core_afresh(0);
 +        gl_waits = NULL;
 +    }
 +    lck_mtx_unlock(two.lock);
@@ -3833,7 +3839,7 @@
 +}
 --- base4/bsd/dev/sc6820i_mali.c
 +++ work/bsd/dev/sc6820i_mali.c
-@@ -0,0 +1,1354 @@
+@@ -0,0 +1,1449 @@
 +/*
 + * The graphics processor of the SC6820i: a Mali-400 with one geometry core and two pixel cores.
 + * Switched on and tried at the start: its version numbers, its address translation, and a whole screen filled with
@@ -4030,23 +4036,94 @@
 +    }
 +}
 +
-+static int mmu_on(uint32_t n)
++/* The view of memory of one core. Its registers only take a new one while it stands still. */
++static int mmu_to(uint32_t n, uint32_t dir)
 +{
 +    vm_offset_t m = gpu + MMU(n);
-+    uint32_t seen;
++    uint32_t seen, state = REG(m + 4);
 +
++    if ((state & 3) == 1) {
++        REG(m + 8) = 2;                         /* stand still */
++        (void) until(m + 4, 1u << 2, 1u << 2, 2000);
++    }
 +    REG(m) = 0xCAFEBABE;
 +    seen = REG(m);
 +    REG(m + 8) = 6;                             /* reset */
-+    if (seen != 0xCAFEB000 || !until(m, ~0u, 0, 1000)) {
-+        SC6820i_log("mali: translation %u does not answer: %x %x", n, seen, REG(m));
++    if (!until(m, ~0u, 0, 1000)) {
++        SC6820i_log("mali: translation %u does not answer: %x %x, was %x", n, seen, REG(m), state);
 +        return 0;
 +    }
 +    REG(m + 0x1C) = 0;
-+    REG(m) = MEM + DIR;
++    REG(m) = dir;
 +    REG(m + 8) = 4;                             /* forget old entries */
 +    REG(m + 8) = 0;                             /* on */
-+    return until(m + 4, 1, 1, 1000);
++    if (!until(m + 4, 1, 1, 1000) || REG(m) != dir) {
++        SC6820i_log("mali: translation %u does not start: %x %x", n, REG(m + 4), REG(m));
++        return 0;
++    }
++    return 1;
++}
++
++static int mmu_on(uint32_t n) { return mmu_to(n, MEM + DIR); }
++
++/* After a fault: the core's open accesses go to a page nobody needs, then core and translation start afresh (as ARM's driver does). */
++static uint32_t *nowhere;                       /* a directory, a table and a page */
++static uint32_t nowhere_at, afresh_count;
++
++static int core_afresh(uint32_t n)
++{
++    vm_offset_t m = gpu + MMU(n), core = n ? gpu + PP(n - 1) : gpu, order = core + (n ? 0x100C : 0x20),
++                bound = core + (n ? 0x1044 : 0x34);
++    uint32_t was = REG(m + 4), i;
++    int stopped, r;
++
++    if (afresh_count++ < 40)
++        SC6820i_log("mali: core %u starts afresh: translation %x %x at %x", n, was, REG(m), REG(m + 0x0C));
++    REG(order) = n ? 1u << 0 : 1u << 9;         /* the bus stops */
++    if (nowhere) {
++        if ((was & 3) == 1) {
++            REG(m + 8) = 2;
++            (void) until(m + 4, 1u << 2, 1u << 2, 2000);
++        }
++        REG(m) = nowhere_at;
++        REG(m + 8) = 4;
++        REG(m + 8) = (was & 2) ? 5 : 3;         /* the fault is dealt with, or: go on */
++    }
++    stopped = until(core + (n ? 0x1008 : 0x68), n ? 1u << 4 : 1u << 2, n ? 1u << 4 : 1u << 2, 2000);
++    REG(bound) = 0xC0FFE000;
++    REG(order) = 1u << 5;                       /* the hard reset */
++    for (i = 0; i < 100; i++) {
++        REG(bound) = 0xC01A0000;
++        if (REG(bound) == 0xC01A0000)
++            break;
++        delay(10);
++    }
++    REG(bound) = 0;
++    REG(core + (n ? 0x1028 : 0x2C)) = 0;
++    REG(core + (n ? 0x1024 : 0x28)) = ~0u;
++    r = mmu_on(n);
++    if (!stopped || i == 100 || !r)
++        SC6820i_log("mali: core %u: stopped %d, reset after %u, translation %d", n, stopped, i, r);
++    return i < 100 && r;
++}
++
++static void nowhere_make(void)
++{
++    extern void *IOMallocAligned(vm_size_t bytes, vm_size_t align);
++    uint32_t *p = IOMallocAligned(3 * PAGE_SIZE, PAGE_SIZE), at[3], i;
++
++    if (!p)
++        return;
++    bzero(p, 3 * PAGE_SIZE);
++    for (i = 0; i < 3; i++)
++        at[i] = pmap_find_phys(kernel_pmap, (uint64_t) ((uintptr_t) p + i * PAGE_SIZE)) << 12;
++    for (i = 0; i < 1024; i++) {
++        p[i] = at[1] | 1;
++        p[1024 + i] = at[2] | 7;
++    }
++    SC6820i_clean_all();
++    nowhere_at = at[0];
++    nowhere = p;
 +}
 +
 +static int pp_reset(uint32_t n)
@@ -4319,7 +4396,12 @@
 +    REG(gpu + MMU(2) + 8) = 4;
 +    target = frame;
 +    rest = 0;                                   /* a sleep of a millisecond takes three or four */
++    for (i = 0; i < 2; i++)                     /* the translation has to be there: without it the screen shows anybody's memory */
++        if ((REG(gpu + MMU(i + 1) + 4) & 3) != 1 || REG(gpu + MMU(i + 1)) != MEM + DIR)
++            (void) core_afresh(i + 1);
 +    us = draw(0xFF000000, 2, AGAIN);
++    if (!us && core_afresh(1) && core_afresh(2))
++        us = draw(0xFF000000, 2, AGAIN);
 +    if (!us) {
 +        SC6820i_log("mali: a picture did not get done, the processor does it from now on");
 +        return ready = 0;
@@ -4508,11 +4590,14 @@
 +    two.command += 7;                           /* room for shape 0 */
 +}
 +
++struct one_reg { uint16_t at; uint32_t value; };
++static int draw2_once(const struct one_reg *regs, uint32_t count);
++
 +static int draw2(void)
 +{
 +    const uint32_t wide = (two.width + 15) / 16, bw = (wide + 1) / 2;
 +    const uint32_t x0 = two.left / 16, y0 = two.top / 16, x1 = (two.right + 15) / 16, y1 = (two.bottom + 15) / 16;
-+    const struct { uint16_t at; uint32_t value; } regs[] = {
++    const struct one_reg regs[] = {
 +        { 0x04, MEM + STATE }, { 0x0C, 2 }, { 0x10, 0xFFFFFF }, { 0x14, 0 }, { 0x18, 0 }, { 0x1C, 0 }, { 0x20, 0 }, { 0x24, 0 },
 +        { 0x28, wide * 16 - 1 }, { 0x2C, (two.height + 15) / 16 * 16 - 1 },
 +        { 0x34, 0 }, { 0x38, 0 }, { 0x3C, 0 }, { 0x40, 1 }, { 0x44, (two.height + 15) / 16 * 32 - 1 }, { 0x48, 0x77 }, { 0x4C, 1 },
@@ -4521,7 +4606,7 @@
 +        { 0x11C, 0 }, { 0x120, 0 }, { 0x200, 0 }, { 0x300, 0 } };
 +    uint32_t at[2] = { 0, 0 }, x, y, i, k, end = two.command, n = two.n;
 +    struct shape s;
-+    int good;
++    int tries;
 +
 +    bzero(&s, sizeof(s));                       /* shape 0: what is there already */
 +    s.kind = 1;
@@ -4564,6 +4649,20 @@
 +        REG(mem + LIST2(k) + at[k] + 8) = REG(mem + LIST2(k) + at[k] + 12) = 0;
 +    }
 +    __asm__ volatile("dsb");
++    for (tries = 0; tries < 2; tries++) {
++        if (draw2_once(regs, sizeof(regs) / sizeof(regs[0])))
++            return 1;
++        for (k = 0; k < 3; k++)
++            (void) core_afresh(k);
++    }
++    return 0;
++}
++
++static int draw2_once(const struct one_reg *regs, uint32_t count)
++{
++    uint32_t i, k;
++    int good;
++
 +    for (k = 0; k < 3; k++)
 +        REG(gpu + MMU(k) + 8) = 4;
 +    REG(gpu + 0x2C) = 0;
@@ -4590,7 +4689,7 @@
 +
 +        if (!pp_reset(k))
 +            return 0;
-+        for (i = 0; i < sizeof(regs) / sizeof(regs[0]); i++)
++        for (i = 0; i < count; i++)
 +            REG(p + regs[i].at) = regs[i].value;
 +        REG(p) = MEM + LIST2(k);
 +        REG(p + 0x30) = MEM + STACK;
@@ -5104,8 +5203,10 @@
 +    __asm__ volatile("dsb");
 +    two.lock = lck_mtx_alloc_init(lck_grp_alloc_init("mali", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
 +    two.on = two.lock != NULL;
-+    if (two.on)
++    if (two.on) {
++        nowhere_make();
 +        gl_start();
++    }
 +    SC6820i_log("mali: shapes: %s", two.on ? "the Mali draws them" : "no lock");
 +}
 +
