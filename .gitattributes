@@ -1,0 +1,4 @@
+# The shell scripts have to keep their line ends when the repository is cloned on Windows
+* text=auto eol=lf
+patches/*.patch -text
+*.png binary

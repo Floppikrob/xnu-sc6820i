@@ -1,4 +1,21 @@
+# Never in this repository: firmware, dumps, Apple's or Samsung's files, or anything made out of them
 *.img
+*.img.gz
 *.elf
 *.bin
+*.ipsw
+*.zip
+*.deb
+*.dylib
+*.so
+*.hcd
+*.pkl
+*.old
+dyld_shared_cache*
+workspace/gl/mali_table.h
+workspace/fast_cam/table.c
+pages.json
 font.h
+imei.txt
+modem.txt
+__pycache__/
