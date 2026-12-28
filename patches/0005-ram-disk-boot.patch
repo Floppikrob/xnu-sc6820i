@@ -31509,7 +31509,7 @@
      } else {
          REG(gGicBase + gGicDistOff + GICD_ICENABLER + (id / 32) * 4) = 1 << (id % 32);
          kprintf(KPRINTF_PREFIX "unexpected interrupt %u disabled\n", id);
-@@ -248,25 +448,385 @@
+@@ -248,28 +448,425 @@
  static void adi_write(uint32_t off, uint32_t value)
  {
      int spin = 0x100000;
@@ -31893,11 +31893,59 @@
 +}
 +
  /*
-  * Restart by letting the watchdog expire after a second. A halt only stops
-  * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +839,9 @@
+- * Restart by letting the watchdog expire after a second. A halt only stops
+- * here: there is no power-off code yet, and the loader's watchdog still runs.
++ * Off, in the order of the vendor's sc8825_power_off(): first the supplies of the parts, then those of the chip itself.
++ * With a cable in, the power chip would start the phone again at once. So it waits dark until the cable is gone; the
++ * power button, held for a second, starts it again.
++ */
++extern const char *panicstr;
++extern void SC6820i_backlight(uint32_t level);
++
++static void SC6820i_power_off(void)
++{
++    uint32_t start, held = 0, gone = 0;
++
++    adi_write(WDG_LOCK, 0xE551);                /* the loader's watchdog has nothing more to watch */
++    adi_write(WDG_CTRL, 0);
++    adi_write(WDG_LOCK, 0x1AAE);
++    adi_write(ANA_RST_STATUS, 0x40);            /* the next start is a normal one */
++    SC6820i_backlight(0);
++    for (;;) {
++        start = (uint32_t) SC6820i_get_timebase();
++        while ((uint32_t) SC6820i_get_timebase() - start < 50000)
++            barrier();
++        gone = SC6820i_cable() ? 0 : gone + 1;
++        held = SC6820i_power_key(0) ? held + 1 : 0;
++        if (gone >= 6 && !held)
++            break;
++        if (gone < 6 && held >= 20)
++            return;                             /* starts again */
++    }
++    adi_write(ANA_LDO_PD_CTRL0 + 4, 0x5555);
++    adi_write(ANA_LDO_PD_CTRL0, 0x5555);
++    adi_write(0x60C, adi_read(0x60C) & ~0x3FFu);        /* the switches that hold the chip's own supplies */
++    adi_write(0x608, adi_read(0x608) | 0x3FF);
++    start = (uint32_t) SC6820i_get_timebase();
++    while ((uint32_t) SC6820i_get_timebase() - start < 3000000)
++        barrier();                              /* still here: a restart is better than a dead screen */
++}
++
++/*
++ * Restart by letting the watchdog expire after a second. A halt switches the phone off, but not after a panic: then
++ * the loader's watchdog restarts it, and the next start tells what happened.
+  */
+ int SC6820i_halt_restart(unsigned int type)
+ {
+@@ -278,7 +875,15 @@
+     if (gQemu)
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
++    if (type == kPEHaltCPU && !gQemu && !panicstr) {
++        SC6820i_power_off();
++        gRecovery = 0;
++        type = kPERestartCPU;
++    }
      if (type == kPERestartCPU) {
 +        boot_cells(1);
 +        /* The boot loader keeps the last boot mode while the battery is in: back to normal. */
@@ -31905,7 +31953,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +857,143 @@
+@@ -294,6 +899,143 @@
      return 0;
  }
  
