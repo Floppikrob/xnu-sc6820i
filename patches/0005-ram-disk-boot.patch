@@ -780,7 +780,7 @@
 +SYSCTL_PROC(_kern, OID_AUTO, sound_control, CTLTYPE_STRING | CTLFLAG_RW, 0, 0, sound_control, "A", "");
 --- base4/bsd/dev/sc6820i_cam.c
 +++ work/bsd/dev/sc6820i_cam.c
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,166 @@
 +/*
 + * The camera of the SC6820i for the kernel: the hardware part is in sc6820i_cam_core.h, what iOS sees of it in
 + * SC6820iCamera.cpp. One user at a time, all calls from one thread.
@@ -847,6 +847,18 @@
 +        cam.table = NULL;
 +    }
 +    return error;
++}
++
++/* One piece of this size is only sure to be there while the system starts; with some programs open there is none left. */
++void SC6820i_cam_reserve(void)
++{
++    uint32_t bytes = ((SMALL + PAGE_MASK) & ~PAGE_MASK) * CAM_BUFFERS;
++
++    if (memory[0])
++        return;
++    if (kmem_alloc_contig(kernel_map, &memory[0], bytes, PAGE_MASK, 0, 0, 0))
++        memory[0] = 0;
++    SC6820i_log("camera: %u bytes kept ready: %x", bytes, memory[0]);
 +}
 +
 +/* Switches the camera on. 0 if pictures of *w x *h are on their way. */
@@ -1344,7 +1356,7 @@
 +}
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,1159 @@
+@@ -0,0 +1,1164 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN, /dev/ios0 and /dev/ios1 for the SC6820i. Only the last two can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -2320,6 +2332,11 @@
 +    SC6820i_rest_test();
 +    while (log_flush(seq) == 1)
 +        continue;
++    if (!disk_sim) {
++        extern void SC6820i_cam_reserve(void);
++
++        SC6820i_cam_reserve();
++    }
 +    if (!mali && end != 8 && !disk_sim) {       /* it stretches the pictures of iOS, see SC6820i_mali_show() */
 +        for (i = 0; (r = SC6820i_mali_on(i)) == 1; i++)
 +            continue;
