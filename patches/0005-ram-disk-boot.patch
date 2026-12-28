@@ -1344,7 +1344,7 @@
 +}
 --- base4/bsd/dev/sc6820i_disk.c
 +++ work/bsd/dev/sc6820i_disk.c
-@@ -0,0 +1,1132 @@
+@@ -0,0 +1,1159 @@
 +/*
 + * /dev/emmc0, /dev/emmc0pN, /dev/ios0 and /dev/ios1 for the SC6820i. Only the last two can be written:
 + * writing the others fails here, and the core below asks emmc_may_write, which
@@ -2245,6 +2245,31 @@
 +    }
 +}
 +
++/*
++ * There is no swap here. When programs hold nearly everything, the pager finds nothing it may take away, and the whole
++ * phone stands still. iOS's own watch counts such memory as available, so it never acts. A second of that is enough:
++ * the program iOS can do without first has to go.
++ */
++extern unsigned int vm_page_free_count, vm_page_free_min;
++extern int memorystatus_kill_top_proc_from_VM(void);
++
++static void memory_watch(void)
++{
++    static uint32_t low, killed;
++
++    if (vm_page_free_count >= vm_page_free_min / 2) {
++        low = 0;
++        return;
++    }
++    if (++low < 4)
++        return;
++    low = 0;
++    if (killed++ < 100)
++        SC6820i_log("memory: %u pages free for a second, the limit is %u: a program has to go", vm_page_free_count, vm_page_free_min / 2);
++    if (memorystatus_kill_top_proc_from_VM() && killed < 100)
++        SC6820i_log("memory: there is no program to end");
++}
++
 +static void log_thread(__unused void *a, __unused wait_result_t w)
 +{
 +    uint32_t i, seq = 0, low = ~0u, at = 0, ticks = 0, longer = 0, end = disk_sim ? 25 * 4 : 420 * 4, first_done = 0, mali = 0, held = 0;
@@ -2326,6 +2351,8 @@
 +        (void) tsleep(&log_at, PZERO, "log", hz / 4);
 +        ticks++;
 +        SC6820i_log_stall();
++        if (!disk_sim)
++            memory_watch();
 +        if (ticks % (disk_sim ? 8 : 80) == 0)      /* 750 KB each: seldom, or programs wait for the disk */
 +            log_picture(end >= PIC_COUNT ? ticks / (end / PIC_COUNT) : ticks / 120);
 +        if (ticks == 60 && !disk_sim && end != 8)       /* 15 s in: the volume is there */
@@ -3552,7 +3579,7 @@
 +        lck_mtx_lock(two.lock);
 +        if (!gl_waits || gl_waits == v)
 +            return;
-+        if (gl_now() - gl_since > 30000) {
++        if (gl_now() - gl_since > 150000) {
 +            (void) core_afresh(0);
 +            gl_waits = NULL;
 +            return;
@@ -3578,8 +3605,8 @@
 +            return GL_BAD_ADDRESS;
 +        if (gl_now() - start > 3000000)
 +            return GL_TOO_LONG;
-+        if (gl_now() - start > 250)
-+            IOSleep(1);
++        if (gl_now() - start > 40)
++            nap(core, (want & ~e) | stop);
 +    }
 +}
 +
@@ -3839,7 +3866,7 @@
 +}
 --- base4/bsd/dev/sc6820i_mali.c
 +++ work/bsd/dev/sc6820i_mali.c
-@@ -0,0 +1,1449 @@
+@@ -0,0 +1,1504 @@
 +/*
 + * The graphics processor of the SC6820i: a Mali-400 with one geometry core and two pixel cores.
 + * Switched on and tried at the start: its version numbers, its address translation, and a whole screen filled with
@@ -3862,6 +3889,7 @@
 +#include <kern/clock.h>
 +#include <kern/locks.h>
 +#include <kern/task.h>
++#include <kern/thread.h>
 +
 +extern void IOSleep(unsigned ms);
 +extern void SC6820i_clean_all(void);
@@ -3949,6 +3977,60 @@
 +    while ((REG(reg) & mask) != value)
 +        if ((uint32_t) SC6820i_get_timebase() - start > us)
 +            return 0;
++    return 1;
++}
++
++/*
++ * Waiting for a core without keeping the processor: IOSleep(1) takes three or four milliseconds here, more than most
++ * pictures need. The Mali has one interrupt for all its cores; whoever sleeps looks at his own core afterwards.
++ */
++#define MALI_IRQ        70                      /* SCI_IRQ(38), G3D */
++extern void SC6820i_interrupt_enable(uint32_t id), SC6820i_interrupt_disable(uint32_t id);
++extern boolean_t ml_get_interrupts_enabled(void);
++void SC6820i_mali_interrupt(void);
++static uint32_t naps, naps_late;
++
++void SC6820i_mali_interrupt(void)
++{
++    if (gpu) {
++        REG(gpu + 0x2C) = 0;
++        REG(gpu + PP(0) + 0x1028) = 0;
++        REG(gpu + PP(1) + 0x1028) = 0;
++    }
++    SC6820i_interrupt_disable(MALI_IRQ);
++    thread_wakeup((event_t) &naps);
++}
++
++/* Until one of these events of the core comes, at most 10 ms. What is there already ends the sleep at once. */
++static void nap(uint32_t core, uint32_t events)
++{
++    vm_offset_t mask = core ? gpu + PP(core - 1) + 0x1028 : gpu + 0x2C;
++
++    if (!ml_get_interrupts_enabled() || get_preemption_level() || !events)
++        return;
++    naps++;
++    assert_wait_timeout((event_t) &naps, THREAD_UNINT, 10, 1000 * NSEC_PER_USEC);
++    REG(mask) = events;
++    __asm__ volatile("dsb");
++    SC6820i_interrupt_enable(MALI_IRQ);
++    if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT)
++        naps_late++;
++    REG(mask) = 0;
++    SC6820i_interrupt_disable(MALI_IRQ);
++}
++
++/* A pixel core is done. */
++static int pp_done(uint32_t k, uint32_t us)
++{
++    uint32_t start = (uint32_t) SC6820i_get_timebase(), t;
++
++    while (!(REG(gpu + PP(k) + 0x1020) & 1)) {
++        t = (uint32_t) SC6820i_get_timebase() - start;
++        if (t > us)
++            return 0;
++        if (t > 40)
++            nap(k + 1, 1 | 0xF10);
++    }
 +    return 1;
 +}
 +
@@ -4201,7 +4283,7 @@
 +    if (rest)                                   /* it takes about a millisecond: time for others */
 +        IOSleep(1);
 +    for (k = 0; k < (uint32_t) cores; k++)
-+        good &= (uint32_t) until(gpu + PP(k) + 0x1020, 1, 1, 200000);
++        good &= (uint32_t) pp_done(k, 200000);
 +    took = (uint32_t) SC6820i_get_timebase() - start;
 +    for (k = 0; k < (uint32_t) cores; k++)
 +        if (!good || (REG(gpu + PP(k) + 0x1020) & 0xF18)) {
@@ -4409,7 +4491,7 @@
 +    clean_us += t1 - t0;
 +    shown_us += (uint32_t) SC6820i_get_timebase() - t1;
 +    if (++shown % 200 == 0) {
-+        SC6820i_log("mali: 200 pictures, on average %u us to clean the caches, %u us to stretch", clean_us / 200, shown_us / 200);
++        SC6820i_log("mali: 200 pictures, on average %u us to clean the caches, %u us to stretch; %u naps, %u too long", clean_us / 200, shown_us / 200, naps, naps_late);
 +        clean_us = shown_us = 0;
 +    }
 +    return 1;
@@ -4699,7 +4781,7 @@
 +    for (k = 0; k < 2; k++)
 +        REG(gpu + PP(k) + 0x100C) = 1u << 6;
 +    for (good = 1, k = 0; k < 2; k++) {
-+        good &= until(gpu + PP(k) + 0x1020, 1, 1, 100000);
++        good &= pp_done(k, 100000);
 +        good &= !(REG(gpu + PP(k) + 0x1020) & 0xF18);
 +    }
 +    if (!good)
@@ -30930,7 +31012,7 @@
  void cnputc_unbuffered(char c) {
 --- base4/osfmk/ipc/mach_msg.c
 +++ work/osfmk/ipc/mach_msg.c
-@@ -110,6 +110,43 @@
+@@ -110,6 +110,47 @@
  
  #include <sys/kdebug.h>
  
@@ -30956,8 +31038,12 @@
 +			SC6820i_log("wifid sends %d: %d parts, %d and %d bytes", m[5], m[6], m[8], m[6] > 1 && size >= 52 ? m[11] : 0);
 +		}
 +	}
-+	if (m[5] != 118 || !(m[0] & MACH_MSGH_BITS_COMPLEX) || size < 40 || m[6] != 1)
++	static uint32_t told_all;
++
++	/* Enough to see how the system starts; a program that never stops talking must not fill the log. */
++	if (m[5] != 118 || !(m[0] & MACH_MSGH_BITS_COMPLEX) || size < 40 || m[6] != 1 || told_all > 400000)
 +		return;
++	told_all += m[8];
 +	for (at = 0; at < m[8] && at < 1600; at += n) {
 +		n = m[8] - at < sizeof(text) - 1 ? m[8] - at : sizeof(text) - 1;
 +		if (copyin((user_addr_t) m[7] + at, text, n))
@@ -30974,7 +31060,7 @@
  
  #ifndef offsetof
  #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
-@@ -329,11 +366,31 @@
+@@ -329,11 +370,31 @@
  		}
  		goto out;
  	}
@@ -31006,7 +31092,7 @@
  	return mr;
  }
  
-@@ -418,8 +475,25 @@
+@@ -418,8 +479,25 @@
  		if (mr != MACH_MSG_SUCCESS)
  			return mr;
  
@@ -31032,7 +31118,7 @@
  			ipc_kmsg_free(kmsg);
  			return mr;
  		}
-@@ -487,11 +561,16 @@
+@@ -487,11 +565,16 @@
  mach_msg_trap(
  	struct mach_msg_overwrite_trap_args *args)
  {
@@ -31367,7 +31453,7 @@
  }
  
 +extern void SC6820i_emmc_interrupt(void);
-+extern void SC6820i_usb_interrupt(void), SC6820i_touch_interrupt(void), SC6820i_bt_interrupt(void), SC6820i_sd_interrupt(void);
++extern void SC6820i_usb_interrupt(void), SC6820i_touch_interrupt(void), SC6820i_bt_interrupt(void), SC6820i_sd_interrupt(void), SC6820i_mali_interrupt(void);
 +
 +void SC6820i_interrupt_disable(uint32_t id)
 +{
@@ -31391,7 +31477,7 @@
  void SC6820i_timer_enabled(int enable)
  {
      if (gQemu) {
-@@ -230,14 +413,29 @@
+@@ -230,14 +413,31 @@
  
      if (id >= 1020)                         /* spurious */
          return;
@@ -31412,6 +31498,8 @@
 +        SC6820i_usb_interrupt();
 +    } else if (id == SC6820I_EMMC_IRQ && !gQemu) {
 +        SC6820i_emmc_interrupt();
++    } else if (id == 70 && !gQemu) {
++        SC6820i_mali_interrupt();
 +    } else if (id == 82 && !gQemu) {
 +        SC6820i_sd_interrupt();
 +    } else if (id == SC6820I_BT_IRQ && !gQemu) {
@@ -31421,7 +31509,7 @@
      } else {
          REG(gGicBase + gGicDistOff + GICD_ICENABLER + (id / 32) * 4) = 1 << (id % 32);
          kprintf(KPRINTF_PREFIX "unexpected interrupt %u disabled\n", id);
-@@ -248,25 +446,385 @@
+@@ -248,25 +448,385 @@
  static void adi_write(uint32_t off, uint32_t value)
  {
      int spin = 0x100000;
@@ -31807,7 +31895,7 @@
  /*
   * Restart by letting the watchdog expire after a second. A halt only stops
   * here: there is no power-off code yet, and the loader's watchdog still runs.
-@@ -279,6 +837,9 @@
+@@ -279,6 +839,9 @@
          type = kPEHaltCPU;
      ml_set_interrupts_enabled(FALSE);
      if (type == kPERestartCPU) {
@@ -31817,7 +31905,7 @@
          adi_write(ANA_CLOCK_ENABLE, adi_read(ANA_CLOCK_ENABLE) | 0x504);
          adi_write(WDG_LOCK, 0xE551);
          adi_write(WDG_CTRL, 0);
-@@ -294,6 +855,143 @@
+@@ -294,6 +857,143 @@
      return 0;
  }
  
